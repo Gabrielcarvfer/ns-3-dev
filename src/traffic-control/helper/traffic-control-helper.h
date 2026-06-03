@@ -131,6 +131,7 @@ class TrafficControlHelper
      * Helper function used to set a root queue disc of the given type and with the
      * given attributes. To set the InternalQueueList, PacketFilterList and ChildQueueDiscList
      * attributes, use the AddInternalQueue, AddPacketFilter and AddChildQueueDisc methods.
+     * Setting a new root queue disc discards any previously configured queue disc tree.
      *
      * @tparam Args @deduced Template type parameter pack for the sequence of name-value pairs.
      * @param type the type of queue disc
