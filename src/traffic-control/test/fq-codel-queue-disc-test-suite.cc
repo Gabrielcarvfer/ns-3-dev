@@ -247,6 +247,85 @@ FqCoDelQueueDiscIPFlowsSeparationAndPacketLimit::DoRun()
 /**
  * @ingroup traffic-control-test
  *
+ * This class tests that a single flow exceeding the packet limit causes
+ * FqCoDel to drop packets from the fat flow (@issueid{332}).
+ */
+class FqCoDelQueueDiscSingleFlowOverload : public TestCase
+{
+  public:
+    FqCoDelQueueDiscSingleFlowOverload();
+    ~FqCoDelQueueDiscSingleFlowOverload() override;
+
+  private:
+    void DoRun() override;
+    /**
+     * Enqueue a packet.
+     * @param queue The queue disc.
+     * @param hdr The IPv4 header.
+     */
+    void AddPacket(Ptr<FqCoDelQueueDisc> queue, Ipv4Header hdr);
+};
+
+FqCoDelQueueDiscSingleFlowOverload::FqCoDelQueueDiscSingleFlowOverload()
+    : TestCase("Test FqCoDel overlimit drops with a single flow")
+{
+}
+
+FqCoDelQueueDiscSingleFlowOverload::~FqCoDelQueueDiscSingleFlowOverload()
+{
+}
+
+void
+FqCoDelQueueDiscSingleFlowOverload::AddPacket(Ptr<FqCoDelQueueDisc> queue, Ipv4Header hdr)
+{
+    auto p = Create<Packet>(100);
+    Address dest;
+    auto item = Create<Ipv4QueueDiscItem>(p, dest, 0, hdr);
+    queue->Enqueue(item);
+}
+
+void
+FqCoDelQueueDiscSingleFlowOverload::DoRun()
+{
+    const uint32_t rootQueuePacketLimit = 4;
+
+    auto queueDisc = CreateObjectWithAttributes<FqCoDelQueueDisc>(
+        "MaxSize",
+        QueueSizeValue(QueueSize(QueueSizeUnit::PACKETS, rootQueuePacketLimit)));
+
+    queueDisc->SetQuantum(1500);
+    queueDisc->Initialize();
+
+    Ipv4Header hdr;
+    hdr.SetPayloadSize(100);
+    hdr.SetSource(Ipv4Address("10.10.1.1"));
+    hdr.SetDestination(Ipv4Address("10.10.1.2"));
+    hdr.SetProtocol(7);
+
+    for (uint32_t i = 0; i < rootQueuePacketLimit + 1; i++)
+    {
+        AddPacket(queueDisc, hdr);
+    }
+
+    // The fifth packet causes three packets to be dropped from the fat flow (max backlog = 600,
+    // threshold = 300)
+    NS_TEST_EXPECT_MSG_EQ(
+        queueDisc->GetStats().GetNDroppedPackets(FqCoDelQueueDisc::OVERLIMIT_DROP),
+        3,
+        "unexpected number of overlimit drops in the queue disc");
+    NS_TEST_EXPECT_MSG_EQ(queueDisc->QueueDisc::GetNPackets(),
+                          2,
+                          "unexpected number of packets in the queue disc");
+    NS_TEST_EXPECT_MSG_EQ(queueDisc->GetQueueDiscClass(0)->GetQueueDisc()->GetNPackets(),
+                          2,
+                          "unexpected number of packets in the flow queue");
+
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup traffic-control-test
+ *
  * This class tests the deficit per flow.
  */
 class FqCoDelQueueDiscDeficit : public TestCase
@@ -1761,6 +1840,7 @@ FqCoDelQueueDiscTestSuite::FqCoDelQueueDiscTestSuite()
 {
     AddTestCase(new FqCoDelQueueDiscNoSuitableFilter, TestCase::Duration::QUICK);
     AddTestCase(new FqCoDelQueueDiscIPFlowsSeparationAndPacketLimit, TestCase::Duration::QUICK);
+    AddTestCase(new FqCoDelQueueDiscSingleFlowOverload, TestCase::Duration::QUICK);
     AddTestCase(new FqCoDelQueueDiscDeficit, TestCase::Duration::QUICK);
     AddTestCase(new FqCoDelQueueDiscTCPFlowsSeparation, TestCase::Duration::QUICK);
     AddTestCase(new FqCoDelQueueDiscUDPFlowsSeparation, TestCase::Duration::QUICK);

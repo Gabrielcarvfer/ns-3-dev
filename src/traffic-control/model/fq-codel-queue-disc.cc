@@ -16,6 +16,8 @@
 #include "ns3/queue.h"
 #include "ns3/string.h"
 
+#include <limits>
+
 namespace ns3
 {
 
@@ -446,7 +448,11 @@ FqCoDelQueueDisc::InitializeParams()
     m_flowFactory.SetTypeId("ns3::FqCoDelFlow");
 
     m_queueDiscFactory.SetTypeId("ns3::CoDelQueueDisc");
-    m_queueDiscFactory.Set("MaxSize", QueueSizeValue(GetMaxSize()));
+    // Flow queues are not capped, so that FqCoDel enforces the overall limit
+    // by dropping from the fat flow, as in Linux fq_codel (@issueid{332})
+    m_queueDiscFactory.Set(
+        "MaxSize",
+        QueueSizeValue(QueueSize(GetMaxSize().GetUnit(), std::numeric_limits<uint32_t>::max())));
     m_queueDiscFactory.Set("Interval", StringValue(m_interval));
     m_queueDiscFactory.Set("Target", StringValue(m_target));
 }
