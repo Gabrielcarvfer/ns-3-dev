@@ -30,6 +30,7 @@
 #include "ns3/uinteger.h"
 #include "ns3/uniform-planar-array.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
@@ -3633,6 +3634,62 @@ ThreeGppChannelWrapAnglesTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * The UMa NLOS and O2I zenith offset of departure, TR 38.901 Table 7.5-7,
+ * carries a terminal-height term inside the exponent. The term vanishes for a
+ * terminal at 1.5 m, so the test also places the terminal on an upper floor.
+ */
+class ThreeGppUmaZodOffsetTest : public TestCase
+{
+  public:
+    ThreeGppUmaZodOffsetTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppUmaZodOffsetTest::ThreeGppUmaZodOffsetTest()
+    : TestCase("Check the terminal-height term of the UMa ZOD offset")
+{
+}
+
+void
+ThreeGppUmaZodOffsetTest::DoRun()
+{
+    // Above 6 GHz, where TR 38.901 evaluates the frequency terms at fc itself.
+    const double fcGHz = 7.0;
+    auto model = CreateObjectWithAttributes<ThreeGppChannelModel>("Frequency",
+                                                                  DoubleValue(fcGHz * 1e9),
+                                                                  "Scenario",
+                                                                  StringValue("UMa"));
+    auto bs = CreateObject<ConstantPositionMobilityModel>();
+    bs->SetPosition(Vector(0.0, 0.0, 25.0));
+    auto ut = CreateObject<ConstantPositionMobilityModel>();
+
+    const double d2D = 200.0;
+    const double afc = 0.208 * std::log10(fcGHz) - 0.782;
+    const double bfc = 25.0;
+    const double cfc = -0.13 * std::log10(fcGHz) + 2.03;
+    const double efc = 7.66 * std::log10(fcGHz) - 5.96;
+    for (double hUT : {1.5, 10.5, 22.5})
+    {
+        ut->SetPosition(Vector(d2D, 0.0, hUT));
+        const double expected =
+            efc - std::pow(10.0, afc * std::log10(std::max(bfc, d2D)) + cfc - 0.07 * (hUT - 1.5));
+        for (auto o2i : {ChannelCondition::O2O, ChannelCondition::O2I})
+        {
+            auto cond = CreateObject<ChannelCondition>(ChannelCondition::NLOS, o2i);
+            auto table = model->GetThreeGppTable(bs, ut, cond);
+            NS_TEST_ASSERT_MSG_EQ_TOL(table->m_offsetZOD,
+                                      expected,
+                                      1e-9,
+                                      "UMa ZOD offset at hUT " << hUT << " m");
+        }
+    }
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * Test that the RMa ZOD offset of TR 38.901 Table 7.5-9, given through
  * arctangents, is converted from radians to degrees, as required by
  * Equation 7.5-19, for the NLOS and O2I links.
@@ -3852,6 +3909,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppFloorSpatialConsistencyTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppIndoorLosLspOrderingTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppRmaZodOffsetTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppUmaZodOffsetTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppSubClusterMappingTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppLosBlockageAttenuationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppXprDistributionTest(), TestCase::Duration::QUICK);
