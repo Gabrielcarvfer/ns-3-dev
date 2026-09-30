@@ -394,9 +394,13 @@ Ptr<ChannelCondition>
 NeverLosChannelConditionModel::GetChannelCondition(Ptr<const MobilityModel> /* a */,
                                                    Ptr<const MobilityModel> /* b */) const
 {
-    Ptr<ChannelCondition> c = CreateObject<ChannelCondition>(ChannelCondition::NLOS);
-
-    return c;
+    // The condition never changes: one object for every pair (creating one per
+    // call was one of the top allocation sites of a run).
+    if (!m_condition)
+    {
+        m_condition = CreateObject<ChannelCondition>(ChannelCondition::NLOS);
+    }
+    return m_condition;
 }
 
 int64_t

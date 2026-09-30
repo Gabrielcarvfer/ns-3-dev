@@ -602,11 +602,10 @@ ThreeGppPropagationLossModel::GetO2iSub6GhzPenetrationLoss(
     bool notFound = false;     // indicates if the o2iLoss value has not been computed yet
     bool newCondition = false; // indicates if the channel condition has changed
 
-    auto it = m_o2iLossMap.end(); // the o2iLoss map iterator
-    if (m_o2iLossMap.find(key) != m_o2iLossMap.end())
+    auto it = m_o2iLossMap.find(key);
+    if (it != m_o2iLossMap.end())
     {
         // found the o2iLoss value in the map
-        it = m_o2iLossMap.find(key);
         newCondition = (it->second.m_condition != cond); // true if the condition changed
     }
     else
@@ -679,11 +678,10 @@ ThreeGppPropagationLossModel::GetO2iLowPenetrationLoss(
     bool notFound = false;     // indicates if the o2iLoss value has not been computed yet
     bool newCondition = false; // indicates if the channel condition has changed
 
-    auto it = m_o2iLossMap.end(); // the o2iLoss map iterator
-    if (m_o2iLossMap.find(key) != m_o2iLossMap.end())
+    auto it = m_o2iLossMap.find(key);
+    if (it != m_o2iLossMap.end())
     {
         // found the o2iLoss value in the map
-        it = m_o2iLossMap.find(key);
         newCondition = (it->second.m_condition != cond); // true if the condition changed
     }
     else
@@ -757,11 +755,10 @@ ThreeGppPropagationLossModel::GetO2iHighPenetrationLoss(
     bool notFound = false;     // indicates if the o2iLoss value has not been computed yet
     bool newCondition = false; // indicates if the channel condition has changed
 
-    auto it = m_o2iLossMap.end(); // the o2iLoss map iterator
-    if (m_o2iLossMap.find(key) != m_o2iLossMap.end())
+    auto it = m_o2iLossMap.find(key);
+    if (it != m_o2iLossMap.end())
     {
         // found the o2iLoss value in the map
-        it = m_o2iLossMap.find(key);
         newCondition = (it->second.m_condition != cond); // true if the condition changed
     }
     else
@@ -875,11 +872,10 @@ ThreeGppPropagationLossModel::GetShadowing(Ptr<MobilityModel> a,
     // the distance vector, that is not a distance but a difference; it is stored with a new
     // realization too, so that the next evaluation correlates with it
     const Vector newDistance = GetVectorDifference(a, b);
-    auto it = m_shadowingMap.end(); // the shadowing map iterator
-    if (m_shadowingMap.find(key) != m_shadowingMap.end())
+    auto it = m_shadowingMap.find(key);
+    if (it != m_shadowingMap.end())
     {
         // found the shadowing value in the map
-        it = m_shadowingMap.find(key);
         newCondition = (it->second.m_condition != cond); // true if the condition changed
     }
     else

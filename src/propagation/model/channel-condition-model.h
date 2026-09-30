@@ -438,6 +438,9 @@ class NeverLosChannelConditionModel : public ChannelConditionModel
      * @return the number of stream indices assigned by this model
      */
     int64_t AssignStreams(int64_t stream) override;
+
+  private:
+    mutable Ptr<ChannelCondition> m_condition; //!< The one NLOS condition object, created lazily
 };
 
 /**
