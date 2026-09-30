@@ -19,11 +19,15 @@
 
 #include <limits>
 #include <tuple>
+#include <vector>
 
 namespace ns3
 {
 
+class WraparoundModel;
+
 class MobilityModel;
+class SpectrumValue;
 
 /**
  * @ingroup spectrum
@@ -209,6 +213,228 @@ class MatrixBasedChannelModel : public Object
      */
     virtual Ptr<const ChannelParams> GetParams(Ptr<const MobilityModel> aMob,
                                                Ptr<const MobilityModel> bMob) const = 0;
+
+    /**
+     * One link of a wave, as seen by the propagation loss model.
+     */
+    struct LinkSpec
+    {
+        Ptr<const MobilityModel> a;           ///< first node mobility
+        Ptr<const MobilityModel> b;           ///< second node mobility
+        Ptr<const PhasedArrayModel> aAntenna; ///< first node antenna array
+        Ptr<const PhasedArrayModel> bAntenna; ///< second node antenna array
+    };
+
+    /**
+     * Prepare every link of a wave before the per-link GetChannel calls:
+     * a batching back-end generates or refreshes all of them in one pass,
+     * at the antenna geometry the wave will evaluate them with. Default:
+     * no-op (the per-link GetChannel generates lazily).
+     *
+     * @param links The distinct links of the wave, in first-encounter order.
+     */
+    virtual void PrepareLinks([[maybe_unused]] const std::vector<LinkSpec>& links)
+    {
+    }
+
+    /**
+     * Optional opt-in hook for back-ends that want to refresh many links'
+     * channel parameters in a single batch (e.g. a GPU pipeline) rather
+     * than regenerating them lazily inside `GetChannel`. The
+     * `ThreeGppSpectrumPropagationLossModel` calls this once at the top
+     * of `DoCalcRxPowerSpectralDensity` so a derived class that knows
+     * how to batch can refresh everything in one shot before the
+     * per-link `GetChannel` calls start running. Default implementation
+     * is a no-op so existing back-ends keep working unchanged.
+     */
+    virtual void EnsureBatchFresh()
+    {
+    }
+
+    /**
+     * Optional opt-in hook for back-ends that want to provide a
+     * pre-computed PRX-style long-term beamforming vector instead of
+     * forcing PRX::GetLongTerm to run CalcLongTerm on the CPU. The
+     * `ThreeGppSpectrumPropagationLossModel::GetLongTerm` checks this
+     * before computing; on a non-null return that matches the current
+     * (channelMatrix.m_generatedTime, sW, uW), PRX populates its
+     * m_longTermMap with the cached value and skips the CPU compute.
+     *
+     * Back-ends that don't implement this return nullptr (the default)
+     * and PRX falls through to its existing path. The Wgpu-mezzanine
+     * subclass overrides this to surface the result of its on-GPU
+     * gen_long_term_kernel.
+     *
+     * Returns nullptr when the back-end has nothing cached for this
+     * (sAnt, uAnt) pair, or when its snapshot's beam weights no longer
+     * match the caller's. The (sW, uW) arguments are passed by
+     * `Ptr<>` so callers don't pay a vector copy when the channel
+     * model can't accept the hook anyway.
+     */
+    virtual Ptr<const Complex3DVector> GetCachedLongTerm(
+        [[maybe_unused]] Ptr<const ChannelMatrix> channelMatrix,
+        [[maybe_unused]] Ptr<const PhasedArrayModel> sAnt,
+        [[maybe_unused]] Ptr<const PhasedArrayModel> uAnt,
+        [[maybe_unused]] const PhasedArrayModel::ComplexVector& sW,
+        [[maybe_unused]] const PhasedArrayModel::ComplexVector& uW) const
+    {
+        return nullptr;
+    }
+
+    /**
+     * Optional opt-in hook for back-ends that want to compute the
+     * per-RB spectrum channel matrix (PRX::GenSpectrumChannelMatrix
+     * output) on the GPU instead of forcing PRX to run the per-cluster
+     * outer-product on the CPU. The mezzanine WebGPU subclass overrides
+     * this to dispatch gen_spec_chan_kernel against the longTerm
+     * matrix that's already resident on GPU from gen_long_term_kernel.
+     *
+     * Inputs:
+     *   - channelMatrix / channelParams: provide cluster count + delays
+     *   - longTerm: the (rxPorts, txPorts, nCluster) reduced matrix
+     *     PRX just got from GetLongTerm
+     *   - sAnt / uAnt: the (sAntenna, uAntenna) PRX::GetLongTerm
+     *     selected (i.e. already swapped for isReverse)
+     *   - delayT: [nCluster * numRb] vec2<f64> = doppler * delaySincos,
+     *     packed by the caller because it's the smallest thing varying
+     *     per eval
+     *   - sqrtVit: [numRb] f64 = sqrt(inPsd[rb])
+     *   - numRb / numRxPorts / numTxPorts / isReverse
+     *
+     * Returns nullptr when the back-end has nothing to offer (no
+     * cached longTerm for this link, no GPU pipeline, etc.) and PRX
+     * falls through to the CPU GenSpectrumChannelMatrix.
+     */
+    virtual Ptr<Complex3DVector> TryGenSpectrumChannelMatrix(
+        [[maybe_unused]] Ptr<const ChannelMatrix> channelMatrix,
+        [[maybe_unused]] Ptr<const ChannelParams> channelParams,
+        [[maybe_unused]] Ptr<const Complex3DVector> longTerm,
+        [[maybe_unused]] Ptr<const SpectrumValue> inPsd,
+        [[maybe_unused]] const std::vector<std::complex<double>>& delayT,
+        [[maybe_unused]] const std::vector<double>& sqrtVit,
+        [[maybe_unused]] uint32_t numRb,
+        [[maybe_unused]] uint8_t numRxPorts,
+        [[maybe_unused]] uint8_t numTxPorts,
+        [[maybe_unused]] bool isReverse,
+        [[maybe_unused]] uint64_t sWBeamHash = 0,
+        [[maybe_unused]] uint64_t uWBeamHash = 0,
+        [[maybe_unused]] bool scalarPsdOk = false,
+        [[maybe_unused]] const std::vector<double>* dopplerPhase = nullptr) const
+    {
+        return nullptr;
+    }
+
+    /**
+     * @param ltPairKey key of the antenna pair of the long term
+     * @param ltBeamsKey key of the beam pair of the long term
+     * @param ltGeneratedTime generation time of the channel the long term belongs to
+     * @return true when a resident long-term entry exists for this
+     *         (pair, beams, generation) so the caller may defer without
+     *         materializing the flattened long-term matrix. Default: no.
+     */
+    virtual bool DeferLtProbe([[maybe_unused]] uint64_t ltPairKey,
+                              [[maybe_unused]] uint64_t ltBeamsKey,
+                              [[maybe_unused]] Time ltGeneratedTime) const
+    {
+        return false;
+    }
+
+    /**
+     * Offer the spectrum-matrix computation for DEFERRED, batched execution.
+     *
+     * When the back-end accepts (returns a matrix), it takes ownership of the
+     * packed inputs, fills the returned matrix and rewrites the values of
+     * @p psd (the no-precoding PSD reduction) at a same-timestamp flush event
+     * scheduled by the back-end -- before any value-sensitive consumer runs at
+     * a later simulation time. The caller must then SKIP its own contraction
+     * and PSD reduction and treat the matrix as pending. Default: decline.
+     *
+     * @param longTermT caller-oriented long term, c-fast [c * rxtx + i]
+     * @param clusterDelays cluster delays [s]
+     * @param doppler per-cluster Doppler phasors at the CURRENT eval time
+     * @param sqrtVit per-RB sqrt of the input PSD
+     * @param numRb number of resource blocks
+     * @param numRxPorts rows of the target matrix
+     * @param numTxPorts cols of the target matrix
+     * @param psd target PSD (caller writes the synchronous fast-path values)
+     * @param ltPairKey key of the antenna pair of a resident long term, or 0
+     * @param ltBeamsKey key of the beam pair of a resident long term, or 0
+     * @param ltGeneratedTime generation time of the channel of a resident long term
+     * @param ltLenOverride length of the resident long term when @p longTermT is empty
+     * @return the pending target matrix (filled at flush), or nullptr when the
+     *         request was declined and the caller must compute synchronously
+     */
+    virtual Ptr<Complex3DVector> TryDeferSpectrumChannelMatrix(
+        [[maybe_unused]] const std::vector<std::complex<double>>& longTermT,
+        [[maybe_unused]] const std::vector<double>& clusterDelays,
+        [[maybe_unused]] const std::vector<std::complex<double>>& doppler,
+        [[maybe_unused]] const std::vector<double>& sqrtVit,
+        [[maybe_unused]] uint32_t numRb,
+        [[maybe_unused]] uint8_t numRxPorts,
+        [[maybe_unused]] uint8_t numTxPorts,
+        [[maybe_unused]] Ptr<SpectrumValue> psd,
+        [[maybe_unused]] uint64_t ltPairKey = 0,
+        [[maybe_unused]] uint64_t ltBeamsKey = 0,
+        [[maybe_unused]] Time ltGeneratedTime = Time(),
+        [[maybe_unused]] uint32_t ltLenOverride = 0) const
+    {
+        return nullptr;
+    }
+
+    /**
+     * Whether @p mat is a deferred spectrum matrix whose fill has not run yet.
+     * Callers holding a pending matrix must not reduce/consume its values.
+     *
+     * @param mat matrix identity (PeekPointer of the Ptr handed out earlier)
+     * @return true while the matrix awaits its deferred fill
+     */
+    virtual bool IsDeferredSpecPending([[maybe_unused]] const void* mat) const
+    {
+        return false;
+    }
+
+    /**
+     * Tell the model which wraparound model the channel applies, if any.
+     *
+     * A model that keeps its own topology cannot recover a wrapped link
+     * geometry from a node's mobility, because the wrapping is a property of
+     * the pair: it has to ask the wraparound model for the transmitter's
+     * virtual position, receiver by receiver. The channel sets this so the
+     * model does not have to infer it from whichever handles it was last
+     * given, which depends on the order calls happen to arrive in.
+     *
+     * @param wraparound the channel's wraparound model, or nullptr for none
+     */
+    virtual void SetWraparoundModel([[maybe_unused]] Ptr<WraparoundModel> wraparound)
+    {
+    }
+
+    /**
+     * FNV-1a hash of a beamforming vector, used by beam-aware spectrum
+     * caches: a cached spectrum channel embeds the TX/RX beam pair it was
+     * computed with, and evals must only consume entries whose beams match
+     * (the beams change per scheduled UE, many times within a channel
+     * update period).
+     * @param v the beamforming vector
+     * @return 64-bit hash of the complex weights
+     */
+    static uint64_t HashBeamVector(const PhasedArrayModel::ComplexVector& v)
+    {
+        uint64_t h = 1469598103934665603ull;
+        const size_t n = v.GetSize();
+        for (size_t i = 0; i < n; ++i)
+        {
+            const auto c = v[i];
+            const double parts[2] = {c.real(), c.imag()};
+            const auto* bytes = reinterpret_cast<const unsigned char*>(parts);
+            for (size_t b = 0; b < sizeof(parts); ++b)
+            {
+                h ^= bytes[b];
+                h *= 1099511628211ull;
+            }
+        }
+        return h;
+    }
 
     /**
      * Generate a unique value for the pair of unsigned integer of 32 bits,

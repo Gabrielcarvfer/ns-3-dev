@@ -89,6 +89,22 @@ PhasedArraySpectrumPropagationLossModel::CalcRxPowerSpectralDensity(
     return rxParams;
 }
 
+void
+PhasedArraySpectrumPropagationLossModel::CalcRxPowerSpectralDensityBatch(
+    std::vector<ChannelEvalRequest>& wave) const
+{
+    for (auto& req : wave)
+    {
+        req.params = CalcRxPowerSpectralDensity(req.params,
+                                                req.txMobility,
+                                                req.rxMobility,
+                                                req.txAntenna,
+                                                req.rxAntenna,
+                                                *req.txBeamformingVector,
+                                                *req.rxBeamformingVector);
+    }
+}
+
 int64_t
 PhasedArraySpectrumPropagationLossModel::AssignStreams(int64_t stream)
 {

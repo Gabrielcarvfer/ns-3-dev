@@ -11,13 +11,54 @@
 #include "spectrum-value.h"
 
 #include "ns3/mobility-model.h"
+#include "ns3/nstime.h"
 #include "ns3/object.h"
 #include "ns3/phased-array-model.h"
+
+#include <memory>
+#include <vector>
 
 namespace ns3
 {
 
+class WraparoundModel;
+
 struct SpectrumSignalParameters;
+class SpectrumPhy;
+
+/// A beam vector shared by every request of one transmission.
+using SharedBeamVector = std::shared_ptr<const PhasedArrayModel::ComplexVector>;
+
+/**
+ * @ingroup spectrum
+ *
+ * One receiver's channel evaluation inside a wave: every transmission that
+ * starts at one simulator instant fans out to its receivers, and the channel
+ * hands the whole set to the loss model in one call
+ * (PhasedArraySpectrumPropagationLossModel::CalcRxPowerSpectralDensityBatch)
+ * instead of one call per receiver. The path-loss scaling, the spectrum
+ * conversion and the delivery delay are already resolved by the channel; the
+ * loss model only replaces @c params with the received parameters.
+ */
+struct ChannelEvalRequest
+{
+    Ptr<SpectrumSignalParameters> params;  ///< In: tx parameters (psd scaled by path loss); out: rx
+    Ptr<const MobilityModel> txMobility;   ///< Transmitter mobility (virtual under wraparound)
+    Ptr<const MobilityModel> rxMobility;   ///< Receiver mobility
+    Ptr<const PhasedArrayModel> txAntenna; ///< Transmitter phased array
+    Ptr<const PhasedArrayModel> rxAntenna; ///< Receiver phased array
+    SharedBeamVector txBeamformingVector; ///< Transmitter beam, as of the start of the transmission
+    SharedBeamVector rxBeamformingVector; ///< Receiver beam, as of the start of the transmission
+    Ptr<SpectrumPhy> receiver;            ///< Destination phy
+    Time delay;                           ///< Propagation delay of the delivery
+    /// Hash of the receiver beam the evaluation used, so that the delivery can
+    /// tell whether the receiver was re-steered while the signal was in flight.
+    uint64_t rxBeamHash{0};
+    /// Transmitted PSD in the receiver's spectrum model, already scaled by the
+    /// path loss, kept so that such a delivery can redo its own evaluation.
+    Ptr<const SpectrumValue> convertedPsd;
+    double pathLossLinear{1.0}; ///< path loss applied to convertedPsd
+};
 
 /**
  * @ingroup spectrum
@@ -36,6 +77,17 @@ class PhasedArraySpectrumPropagationLossModel : public Object
   public:
     PhasedArraySpectrumPropagationLossModel();
     ~PhasedArraySpectrumPropagationLossModel() override;
+
+    /**
+     * Pass the channel's wraparound model on to whatever computes the channel.
+     * The default does nothing; a model backed by its own topology needs it to
+     * wrap a link's geometry itself. Called by the channel.
+     *
+     * @param wraparound the channel's wraparound model, or nullptr for none
+     */
+    virtual void SetWraparoundModel([[maybe_unused]] Ptr<WraparoundModel> wraparound)
+    {
+    }
 
     /**
      * @brief Get the type ID.
@@ -89,6 +141,19 @@ class PhasedArraySpectrumPropagationLossModel : public Object
         Ptr<const PhasedArrayModel> bPhasedArrayModel,
         const PhasedArrayModel::ComplexVector& aBeamformingVector,
         const PhasedArrayModel::ComplexVector& bBeamformingVector) const;
+
+    /**
+     * Evaluate a whole wave of receiver requests at once.
+     *
+     * The default loops over the wave and calls CalcRxPowerSpectralDensity
+     * for each request, so every existing model behaves as before. A model
+     * may override it to prepare all links first and evaluate them in one
+     * pass (thread-parallel on the CPU, one dispatch on a GPU). Each
+     * request's @c params is replaced by the received parameters.
+     *
+     * @param wave The requests of one instant, in delivery order.
+     */
+    virtual void CalcRxPowerSpectralDensityBatch(std::vector<ChannelEvalRequest>& wave) const;
 
     /**
      * If this loss model uses objects of type RandomVariableStream,
