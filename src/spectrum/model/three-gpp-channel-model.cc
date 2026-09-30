@@ -1196,6 +1196,7 @@ ThreeGppChannelModel::DoDispose()
         m_channelConditionModel->Dispose();
     }
     m_channelMatrixMap.clear();
+    m_matrixSourceParams.clear();
     m_channelParamsMap.clear();
     m_fieldWindowCache.clear();
     m_channelConditionModel = nullptr;
@@ -2552,10 +2553,13 @@ ThreeGppChannelModel::NewChannelMatrixNeeded(const uint64_t channelMatrixKey,
         const Time paramsT = channelParams->m_generatedTime;
         const Time matrixT = itMatrix->second->m_generatedTime;
         const bool paramsNewer = paramsT > matrixT;
+        const auto source = m_matrixSourceParams.find(channelMatrixKey);
+        const bool paramsReplaced =
+            source != m_matrixSourceParams.end() && source->second != channelParams;
         const bool antennaChanged = AntennaSetupChanged(aAntenna, bAntenna, itMatrix->second);
 
         // channel parameters changed
-        if (paramsNewer || antennaChanged)
+        if (paramsNewer || paramsReplaced || antennaChanged)
         {
             NS_LOG_DEBUG("Generate a new channel matrix: paramsNewer="
                          << paramsNewer << " antennaChanged=" << antennaChanged << " paramsT="
@@ -2701,6 +2705,7 @@ ThreeGppChannelModel::GetChannel(Ptr<const MobilityModel> aMob,
                           bMob,
                           aAntenna,
                           bAntenna));
+        m_matrixSourceParams[channelMatrixKey] = m_channelParamsMap.find(channelParamsKey)->second;
     }
 
     NS_ASSERT(m_channelMatrixMap.contains(channelMatrixKey));

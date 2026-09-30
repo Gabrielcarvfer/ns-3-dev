@@ -3634,6 +3634,75 @@ ThreeGppChannelWrapAnglesTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * A channel matrix is rebuilt when the parameters it was generated from are
+ * replaced, also when the replacement happens at the instant the matrix was
+ * built. The model used to compare generation times only, so parameters
+ * redrawn within the same instant (a terminal seen more than a metre away by a
+ * second caller) left the old matrix in place, whose cluster count no longer
+ * matched the parameters: out-of-bounds reads in the beamforming gain.
+ */
+class ThreeGppChannelMatrixRegenerationTest : public TestCase
+{
+  public:
+    ThreeGppChannelMatrixRegenerationTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppChannelMatrixRegenerationTest::ThreeGppChannelMatrixRegenerationTest()
+    : TestCase("Check that a matrix follows parameters redrawn in the same instant")
+{
+}
+
+void
+ThreeGppChannelMatrixRegenerationTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto channel = CreateObjectWithAttributes<ThreeGppChannelModel>(
+        "Frequency",
+        DoubleValue(3.5e9),
+        "Scenario",
+        StringValue("UMa"),
+        "UpdatePeriod",
+        TimeValue(MilliSeconds(100)),
+        "ChannelConditionModel",
+        PointerValue(CreateObject<AlwaysLosChannelConditionModel>()));
+    auto makeEnd = [](const Vector& pos) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(pos);
+        node->AggregateObject(mob);
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(2),
+                                                                  "NumColumns",
+                                                                  UintegerValue(2));
+        return std::make_pair(Ptr<MobilityModel>(mob), ant);
+    };
+    auto [bsMob, bsAnt] = makeEnd(Vector(0.0, 0.0, 25.0));
+    uint32_t stale = 0;
+    uint32_t mismatched = 0;
+    for (uint32_t u = 0; u < 20; ++u)
+    {
+        auto [ueMob, ueAnt] = makeEnd(Vector(50.0 + 10.0 * u, 20.0, 1.5));
+        auto first = channel->GetChannel(bsMob, ueMob, bsAnt, ueAnt);
+        // The same instant, the terminal 5 m further: the parameters are redrawn.
+        ueMob->SetPosition(ueMob->GetPosition() + Vector(5.0, 0.0, 0.0));
+        auto second = channel->GetChannel(bsMob, ueMob, bsAnt, ueAnt);
+        auto params = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+            channel->GetParams(bsMob, ueMob));
+        stale += second == first;
+        mismatched += second->m_channel.GetNumPages() > params->m_alpha.size();
+    }
+    NS_TEST_ASSERT_MSG_EQ(stale, 0, "a matrix outlived the parameters it was built from");
+    NS_TEST_ASSERT_MSG_EQ(mismatched, 0, "a matrix has more clusters than its parameters");
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * The UMa NLOS and O2I zenith offset of departure, TR 38.901 Table 7.5-7,
  * carries a terminal-height term inside the exponent. The term vanishes for a
  * terminal at 1.5 m, so the test also places the terminal on an upper floor.
@@ -3913,6 +3982,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppSubClusterMappingTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppLosBlockageAttenuationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppXprDistributionTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppChannelMatrixRegenerationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppSpectrumPropagationLossModelTest(4, 4, 1, 1),
                 TestCase::Duration::QUICK);
 

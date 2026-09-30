@@ -1266,6 +1266,14 @@ class ThreeGppChannelModel : public MatrixBasedChannelModel
      * uniquely identifies a pair of PhasedAntennaArrays
      */
     std::unordered_map<uint64_t, Ptr<ChannelMatrix>> m_channelMatrixMap;
+
+    /**
+     * The channel parameters each matrix of m_channelMatrixMap was generated
+     * from, under the same key. Parameters regenerated at the instant their
+     * matrix was built carry the same generation time as the matrix, so only
+     * the object tells the two generations apart.
+     */
+    std::unordered_map<uint64_t, Ptr<const ThreeGppChannelParams>> m_matrixSourceParams;
     /**
      * map containing the common channel parameters per a pair of nodes, the
      * key of this map is reciprocal and uniquely identifies a pair of
