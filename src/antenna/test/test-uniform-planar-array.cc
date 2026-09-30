@@ -279,6 +279,60 @@ UpdateOnChangeTestCase::DoRun()
 /**
  * @ingroup antenna-tests
  *
+ * The cached beamforming-vector hash follows the vector: equal vectors hash
+ * equally, a changed vector re-hashes, and a hash supplied with the vector is
+ * the one returned.
+ */
+class BeamformingVectorHashTestCase : public TestCase
+{
+  public:
+    BeamformingVectorHashTestCase();
+
+  private:
+    void DoRun() override;
+};
+
+BeamformingVectorHashTestCase::BeamformingVectorHashTestCase()
+    : TestCase("Check the cached hash of the beamforming vector")
+{
+}
+
+void
+BeamformingVectorHashTestCase::DoRun()
+{
+    auto a = CreateObjectWithAttributes<UniformPlanarArray>("NumColumns",
+                                                            UintegerValue(4),
+                                                            "NumRows",
+                                                            UintegerValue(2));
+    auto b = CreateObjectWithAttributes<UniformPlanarArray>("NumColumns",
+                                                            UintegerValue(4),
+                                                            "NumRows",
+                                                            UintegerValue(2));
+    PhasedArrayModel::ComplexVector v1(a->GetNumElems());
+    PhasedArrayModel::ComplexVector v2(a->GetNumElems());
+    for (size_t i = 0; i < a->GetNumElems(); ++i)
+    {
+        v1[i] = std::polar(1.0 / std::sqrt(a->GetNumElems()), 0.3 * i);
+        v2[i] = std::polar(1.0 / std::sqrt(a->GetNumElems()), -0.3 * i);
+    }
+    a->SetBeamformingVector(v1);
+    b->SetBeamformingVector(v1);
+    const uint64_t h1 = a->GetBeamformingVectorHash();
+    NS_TEST_ASSERT_MSG_EQ(b->GetBeamformingVectorHash(), h1, "equal vectors hash differently");
+
+    a->SetBeamformingVector(v2);
+    const uint64_t h2 = a->GetBeamformingVectorHash();
+    NS_TEST_ASSERT_MSG_NE(h2, h1, "the hash did not follow a new vector");
+
+    a->SetBeamformingVector(v1, h1);
+    NS_TEST_ASSERT_MSG_EQ(a->GetBeamformingVectorHash(), h1, "the supplied hash was not kept");
+    a->SetBeamformingVector(v2);
+    NS_TEST_ASSERT_MSG_EQ(a->GetBeamformingVectorHash(), h2, "a stale supplied hash survived");
+}
+
+/**
+ * @ingroup antenna-tests
+ *
  * @brief UniformPlanarArray Test Suite
  */
 class UniformPlanarArrayTestSuite : public TestSuite
@@ -465,6 +519,7 @@ UniformPlanarArrayTestSuite::UniformPlanarArrayTestSuite()
                                            "Test IsChannelOutOfDate() and InvalidateChannels() for "
                                            "UniformPlanarArray with 3GPP antenna element"),
                 TestCase::Duration::QUICK);
+    AddTestCase(new BeamformingVectorHashTestCase(), TestCase::Duration::QUICK);
 }
 
 static UniformPlanarArrayTestSuite staticUniformPlanarArrayTestSuiteInstance;
