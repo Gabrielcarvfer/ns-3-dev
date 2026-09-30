@@ -318,6 +318,17 @@ class ChannelConditionModel : public Object
     virtual uint32_t GetSpatialConsistencyRegion(Ptr<const MobilityModel> terminal,
                                                  Ptr<const ChannelCondition> cond) const;
 
+    /**
+     * @brief Get the key of the spatially consistent random fields of a site.
+     *
+     * The fields are owned by the site endpoint of a link, see
+     * GetSiteAndTerminal(). By default every site node owns its fields.
+     *
+     * @param site mobility model of the site endpoint
+     * @return The field key.
+     */
+    virtual uint32_t GetSiteFieldKey(Ptr<const MobilityModel> site) const;
+
   private:
     /**
      * @brief Check whether a node is a site, i.e., whether it holds a net
@@ -647,6 +658,35 @@ class ThreeGppChannelConditionModel : public ChannelConditionModel
      */
     static uint32_t GetKey(Ptr<const MobilityModel> a, Ptr<const MobilityModel> b);
 
+  public:
+    /**
+     * Key of the site-terminal link that a pair belongs to: the higher endpoint
+     * is the site and is identified by GetSiteFieldId, so transmitters at the
+     * same site map to one key; the other endpoint by node id, in a separate
+     * bit field. Endpoints at the same height fall back to GetKey.
+     * @param a first endpoint
+     * @param b second endpoint
+     * @return the key
+     */
+    static uint32_t GetSiteKey(Ptr<const MobilityModel> a, Ptr<const MobilityModel> b);
+
+    /**
+     * @copydoc ChannelConditionModel::GetSiteFieldKey
+     *
+     * With SiteConsistentLargeScale, transmitters at the same position (the
+     * sectors of a site) own one set of fields, see GetSiteFieldId().
+     */
+    uint32_t GetSiteFieldKey(Ptr<const MobilityModel> site) const override;
+
+    /**
+     * Identifier of a site from its position, for per-site fields: positions
+     * within 5 m of each other (the sectors of a site) share one identifier.
+     * @param position the site position
+     * @return the identifier
+     */
+    static uint32_t GetSiteFieldId(const Vector& position);
+
+  private:
     /**
      * Struct to store the channel condition in the m_channelConditionMap
      */
@@ -664,6 +704,10 @@ class ThreeGppChannelConditionModel : public ChannelConditionModel
         0}; //!< the threshold for determining what is the ratio of channels with O2I
     double m_o2iLowLossThreshold{0}; //!< the threshold for determining what is the ratio of low -
                                      //!< high O2I building penetration losses
+    bool m_siteConsistent{false}; ///< co-located transmitters share the large-scale draws
+    /// O2I building-loss type per terminal node id (SiteConsistentLargeScale)
+    mutable std::unordered_map<uint32_t, ChannelCondition::O2iLowHighConditionValue>
+        m_o2iLowHighByTerminal;
     bool m_linkO2iConditionToAntennaHeight{
         false}; //!< the indicator that determines whether the O2I/O2O condition is determined based
                 //!< on the UE height

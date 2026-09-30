@@ -389,6 +389,15 @@ ThreeGppPropagationLossModel::GetTypeId()
                           MakeBooleanAccessor(&ThreeGppPropagationLossModel::m_shadowingEnabled),
                           MakeBooleanChecker())
             .AddAttribute(
+                "SiteConsistentLargeScale",
+                "Transmitters at the same position (within 5 m, e.g. the sectors of a site) "
+                "share the shadowing of their links to a terminal, and the O2I penetration "
+                "loss is drawn once per terminal. Pair it with the same attribute of "
+                "ThreeGppChannelConditionModel.",
+                BooleanValue(false),
+                MakeBooleanAccessor(&ThreeGppPropagationLossModel::m_siteConsistent),
+                MakeBooleanChecker())
+            .AddAttribute(
                 "ChannelConditionModel",
                 "Pointer to the channel condition model.",
                 PointerValue(),
@@ -633,7 +642,7 @@ ThreeGppPropagationLossModel::GetO2iSub6GhzPenetrationLoss(
     double lossNormalVariate = 0;
 
     // compute the channel key
-    uint32_t key = GetKey(a, b);
+    uint32_t key = m_siteConsistent ? GetTerminalKey(a, b) : GetKey(a, b);
 
     bool notFound = false;     // indicates if the o2iLoss value has not been computed yet
     bool newCondition = false; // indicates if the channel condition has changed
@@ -641,8 +650,10 @@ ThreeGppPropagationLossModel::GetO2iSub6GhzPenetrationLoss(
     auto it = m_o2iLossMap.find(key);
     if (it != m_o2iLossMap.end())
     {
-        // found the o2iLoss value in the map
-        newCondition = (it->second.m_condition != cond); // true if the condition changed
+        // found the o2iLoss value in the map. The loss belongs to the
+        // terminal alone under site consistency: its links to different
+        // sites have their own LOS states, none of which re-draws it.
+        newCondition = !m_siteConsistent && it->second.m_condition != cond;
     }
     else
     {
@@ -709,7 +720,7 @@ ThreeGppPropagationLossModel::GetO2iLowPenetrationLoss(
     double lowlossNormalVariate = 0;
 
     // compute the channel key
-    uint32_t key = GetKey(a, b);
+    uint32_t key = m_siteConsistent ? GetTerminalKey(a, b) : GetKey(a, b);
 
     bool notFound = false;     // indicates if the o2iLoss value has not been computed yet
     bool newCondition = false; // indicates if the channel condition has changed
@@ -717,8 +728,10 @@ ThreeGppPropagationLossModel::GetO2iLowPenetrationLoss(
     auto it = m_o2iLossMap.find(key);
     if (it != m_o2iLossMap.end())
     {
-        // found the o2iLoss value in the map
-        newCondition = (it->second.m_condition != cond); // true if the condition changed
+        // found the o2iLoss value in the map. The loss belongs to the
+        // terminal alone under site consistency: its links to different
+        // sites have their own LOS states, none of which re-draws it.
+        newCondition = !m_siteConsistent && it->second.m_condition != cond;
     }
     else
     {
@@ -786,7 +799,7 @@ ThreeGppPropagationLossModel::GetO2iHighPenetrationLoss(
     double highlossNormalVariate = 0;
 
     // compute the channel key
-    uint32_t key = GetKey(a, b);
+    uint32_t key = m_siteConsistent ? GetTerminalKey(a, b) : GetKey(a, b);
 
     bool notFound = false;     // indicates if the o2iLoss value has not been computed yet
     bool newCondition = false; // indicates if the channel condition has changed
@@ -794,8 +807,10 @@ ThreeGppPropagationLossModel::GetO2iHighPenetrationLoss(
     auto it = m_o2iLossMap.find(key);
     if (it != m_o2iLossMap.end())
     {
-        // found the o2iLoss value in the map
-        newCondition = (it->second.m_condition != cond); // true if the condition changed
+        // found the o2iLoss value in the map. The loss belongs to the
+        // terminal alone under site consistency: its links to different
+        // sites have their own LOS states, none of which re-draws it.
+        newCondition = !m_siteConsistent && it->second.m_condition != cond;
     }
     else
     {
@@ -884,7 +899,7 @@ ThreeGppPropagationLossModel::GetShadowing(Ptr<MobilityModel> a,
         // field at a moving terminal's successive positions reproduces the
         // temporal correlation automatically, so no map bookkeeping is needed.
         const auto [site, terminal] = m_channelConditionModel->GetSiteAndTerminal(a, b);
-        const uint32_t siteNodeId = site->GetObject<Node>()->GetId();
+        const uint32_t siteNodeId = m_channelConditionModel->GetSiteFieldKey(site);
         const Vector termPos = terminal->GetPosition();
         // O2I links own a third field with the O2I correlation distance of
         // Table 7.5-6, as the spec treats O2I as its own state.
@@ -901,13 +916,22 @@ ThreeGppPropagationLossModel::GetShadowing(Ptr<MobilityModel> a,
     double shadowingValue;
 
     // compute the channel key
-    uint32_t key = GetKey(a, b);
+    uint32_t key =
+        m_siteConsistent ? ThreeGppChannelConditionModel::GetSiteKey(a, b) : GetKey(a, b);
 
     bool notFound = false;     // indicates if the shadowing value has not been computed yet
     bool newCondition = false; // indicates if the channel condition has changed
     // the distance vector, that is not a distance but a difference; it is stored with a new
     // realization too, so that the next evaluation correlates with it
-    const Vector newDistance = GetVectorDifference(a, b);
+    Vector newDistance = GetVectorDifference(a, b);
+    // A site-keyed entry is shared by the sectors of the site, which sit a
+    // metre or two apart, so the displacement is that of the terminal alone:
+    // measured between sector antennas, each alternate evaluation would
+    // decorrelate the value by a few metres.
+    if (m_siteConsistent && std::abs(a->GetPosition().z - b->GetPosition().z) >= 1e-3)
+    {
+        newDistance = (a->GetPosition().z > b->GetPosition().z ? b : a)->GetPosition();
+    }
     auto it = m_shadowingMap.find(key);
     if (it != m_shadowingMap.end())
     {
@@ -1015,6 +1039,14 @@ ThreeGppPropagationLossModel::GetKey(Ptr<MobilityModel> a, Ptr<MobilityModel> b)
     uint32_t key = (((x1 + x2) * (x1 + x2 + 1)) / 2) + x2;
 
     return key;
+}
+
+uint32_t
+ThreeGppPropagationLossModel::GetTerminalKey(Ptr<MobilityModel> a, Ptr<MobilityModel> b)
+{
+    // The building penetration loss belongs to the terminal, the lower endpoint.
+    const Ptr<MobilityModel> terminal = a->GetPosition().z <= b->GetPosition().z ? a : b;
+    return terminal->GetObject<Node>()->GetId() | 0x40000000u;
 }
 
 Vector

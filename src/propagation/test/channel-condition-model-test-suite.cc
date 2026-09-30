@@ -6,14 +6,22 @@
  */
 
 #include "ns3/abort.h"
+#include "ns3/boolean.h"
 #include "ns3/channel-condition-model.h"
 #include "ns3/config.h"
 #include "ns3/constant-position-mobility-model.h"
 #include "ns3/double.h"
 #include "ns3/log.h"
 #include "ns3/node-container.h"
+#include "ns3/node.h"
+#include "ns3/pointer.h"
+#include "ns3/rng-seed-manager.h"
 #include "ns3/simulator.h"
 #include "ns3/test.h"
+#include "ns3/three-gpp-propagation-loss-model.h"
+
+#include <cmath>
+#include <vector>
 
 using namespace ns3;
 
@@ -269,6 +277,171 @@ ThreeGppChannelConditionModelTestCase::DoRun()
 /**
  * @ingroup propagation-tests
  *
+ * With SiteConsistentLargeScale, transmitters at the same position share the
+ * LOS state, the O2I state and the shadowing of their links to a terminal, and
+ * a terminal's O2I building-loss type is the same towards every site. Without
+ * it every link draws its own, which is what the negative control checks.
+ */
+class SiteConsistentLargeScaleTestCase : public TestCase
+{
+  public:
+    SiteConsistentLargeScaleTestCase();
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Run the scenario once.
+     * @param siteConsistent the attribute value under test
+     * @param losDiffers out: terminals whose LOS state differs between the two co-located sites
+     * @param o2iTypeDiffers out: O2I terminals whose loss type differs between sites
+     * @param shadowDiffers out: terminals whose received power differs between the co-located sites
+     * @param redraws out: evaluations of an unchanged link that returned another shadowing value,
+     *        or that moved by more than half a dB for a centimetre of terminal motion
+     */
+    void Run(bool siteConsistent,
+             uint32_t& losDiffers,
+             uint32_t& o2iTypeDiffers,
+             uint32_t& shadowDiffers,
+             uint32_t& redraws);
+};
+
+SiteConsistentLargeScaleTestCase::SiteConsistentLargeScaleTestCase()
+    : TestCase("Co-located transmitters share the large-scale state of a link")
+{
+}
+
+void
+SiteConsistentLargeScaleTestCase::Run(bool siteConsistent,
+                                      uint32_t& losDiffers,
+                                      uint32_t& o2iTypeDiffers,
+                                      uint32_t& shadowDiffers,
+                                      uint32_t& redraws)
+{
+    auto place = [](const Vector& p) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(p);
+        node->AggregateObject(mob);
+        return mob;
+    };
+    // Two sectors of one site, a metre from its centre as a hexagonal grid
+    // places them, and a second site.
+    Ptr<MobilityModel> sectorA = place(Vector(0.866, 0.5, 25.0));
+    Ptr<MobilityModel> sectorB = place(Vector(-0.866, 0.5, 25.0));
+    Ptr<MobilityModel> otherSite = place(Vector(300.0, 0.0, 25.0));
+
+    auto condModel =
+        CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>("O2iThreshold",
+                                                                     DoubleValue(0.8),
+                                                                     "O2iLowLossThreshold",
+                                                                     DoubleValue(0.5),
+                                                                     "SiteConsistentLargeScale",
+                                                                     BooleanValue(siteConsistent));
+    auto lossModel =
+        CreateObjectWithAttributes<ThreeGppUmaPropagationLossModel>("Frequency",
+                                                                    DoubleValue(4e9),
+                                                                    "ShadowingEnabled",
+                                                                    BooleanValue(true),
+                                                                    "ChannelConditionModel",
+                                                                    PointerValue(condModel),
+                                                                    "SiteConsistentLargeScale",
+                                                                    BooleanValue(siteConsistent));
+    // The same model without shadowing isolates the draw from the distance
+    // term, which the metre between the sectors changes.
+    auto plainModel =
+        CreateObjectWithAttributes<ThreeGppUmaPropagationLossModel>("Frequency",
+                                                                    DoubleValue(4e9),
+                                                                    "ShadowingEnabled",
+                                                                    BooleanValue(false),
+                                                                    "ChannelConditionModel",
+                                                                    PointerValue(condModel),
+                                                                    "SiteConsistentLargeScale",
+                                                                    BooleanValue(siteConsistent));
+    auto shadowing = [&](Ptr<MobilityModel> sector, Ptr<MobilityModel> ue) {
+        return lossModel->CalcRxPower(0.0, sector, ue) - plainModel->CalcRxPower(0.0, sector, ue);
+    };
+
+    losDiffers = 0;
+    o2iTypeDiffers = 0;
+    shadowDiffers = 0;
+    redraws = 0;
+    std::vector<Ptr<MobilityModel>> ues;
+    std::vector<double> firstPass;
+    for (uint32_t i = 0; i < 60; ++i)
+    {
+        const double ang = 2.0 * M_PI * i / 60.0;
+        const double r = 30.0 + 2.0 * i;
+        Ptr<MobilityModel> ue = place(Vector(r * std::cos(ang), r * std::sin(ang), 1.5));
+        auto ca = condModel->GetChannelCondition(sectorA, ue);
+        auto cb = condModel->GetChannelCondition(sectorB, ue);
+        auto cc = condModel->GetChannelCondition(otherSite, ue);
+        losDiffers += ca->GetLosCondition() != cb->GetLosCondition() ||
+                      ca->GetO2iCondition() != cb->GetO2iCondition();
+        if (ca->GetO2iCondition() == ChannelCondition::O2iConditionValue::O2I &&
+            cc->GetO2iCondition() == ChannelCondition::O2iConditionValue::O2I)
+        {
+            o2iTypeDiffers += ca->GetO2iLowHighCondition() != cc->GetO2iLowHighCondition();
+        }
+        const double sa = shadowing(sectorA, ue);
+        // The first evaluation of a link must not be re-drawn by the second:
+        // the entry once kept no geometry and saw the whole link as motion.
+        redraws += std::abs(shadowing(sectorA, ue) - sa) > 1e-9;
+        const double sb = shadowing(sectorB, ue);
+        shadowDiffers += std::abs(sa - sb) > 1e-9;
+        // The sectors evaluate the link in turn every slot; a static terminal
+        // must see one value throughout (a sector is not a displacement), and
+        // another site, with its own LOS state, evaluates in between.
+        for (uint32_t k = 0; k < 6 && siteConsistent; ++k)
+        {
+            shadowing(otherSite, ue);
+            shadowDiffers += std::abs(shadowing(k % 2 ? sectorB : sectorA, ue) - sa) > 1e-9;
+        }
+        // A centimetre of motion decorrelates the value by a few hundredths.
+        ue->SetPosition(ue->GetPosition() + Vector(0.01, 0.0, 0.0));
+        redraws += std::abs(shadowing(sectorA, ue) - sa) > 0.5;
+        ues.push_back(ue);
+        firstPass.push_back(shadowing(sectorA, ue));
+        firstPass.push_back(shadowing(otherSite, ue));
+    }
+    // Every link once more after all the others: two links must not share
+    // an entry (a key collision shows as one link disturbing another).
+    for (size_t i = 0; i < ues.size(); ++i)
+    {
+        redraws += std::abs(shadowing(sectorA, ues[i]) - firstPass[2 * i]) > 1e-9;
+        redraws += std::abs(shadowing(otherSite, ues[i]) - firstPass[2 * i + 1]) > 1e-9;
+    }
+}
+
+void
+SiteConsistentLargeScaleTestCase::DoRun()
+{
+    uint32_t los;
+    uint32_t o2i;
+    uint32_t shadow;
+    uint32_t redraws;
+    RngSeedManager::SetSeed(7);
+    RngSeedManager::SetRun(1);
+    Run(true, los, o2i, shadow, redraws);
+    NS_TEST_ASSERT_MSG_EQ(los, 0, "co-located sectors disagree on the LOS or O2I state of a link");
+    NS_TEST_ASSERT_MSG_EQ(o2i, 0, "a terminal's building loss type differs between sites");
+    NS_TEST_ASSERT_MSG_EQ(shadow, 0, "co-located sectors disagree on the shadowing of a link");
+    NS_TEST_ASSERT_MSG_EQ(redraws, 0, "an unchanged or barely moved link was re-drawn");
+
+    // Negative control: the per-link draws of the default model differ, and
+    // that model must not re-draw an unchanged link either.
+    RngSeedManager::SetSeed(7);
+    RngSeedManager::SetRun(1);
+    Run(false, los, o2i, shadow, redraws);
+    NS_TEST_ASSERT_MSG_GT(shadow, 0, "the default model did not draw per link, the test is blind");
+    NS_TEST_ASSERT_MSG_EQ(redraws,
+                          0,
+                          "the default model re-drew an unchanged or barely moved link");
+}
+
+/**
+ * @ingroup propagation-tests
+ *
  * Test suite for the channel condition models
  */
 class ChannelConditionModelsTestSuite : public TestSuite
@@ -281,6 +454,7 @@ ChannelConditionModelsTestSuite::ChannelConditionModelsTestSuite()
     : TestSuite("propagation-channel-condition-model", Type::UNIT)
 {
     AddTestCase(new ThreeGppChannelConditionModelTestCase, TestCase::Duration::QUICK);
+    AddTestCase(new SiteConsistentLargeScaleTestCase, TestCase::Duration::QUICK);
 }
 
 /// Static variable for test initialization

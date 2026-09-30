@@ -2895,7 +2895,7 @@ ThreeGppChannelModel::GenerateLSPs(Ptr<const ChannelCondition> channelCondition,
         const bool isLos = channelCondition->GetLosCondition() == ChannelCondition::LOS;
         const uint8_t condSlot = isO2i ? 2 : (isLos ? 0 : 1);
         const auto& corrDist = isO2i ? corrO2i : (isLos ? corrLos : corrNlos);
-        const uint32_t siteNodeId = siteMob->GetObject<Node>()->GetId();
+        const uint32_t siteNodeId = m_channelConditionModel->GetSiteFieldKey(siteMob);
         const Vector termPos = termMob->GetPosition();
         // UTs on different floors have independent fields (TR 38.901 Sec. 7.5 Step 4)
         const uint32_t region =

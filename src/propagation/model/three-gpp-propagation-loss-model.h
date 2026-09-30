@@ -322,6 +322,15 @@ class ThreeGppPropagationLossModel : public PropagationLossModel
     static uint32_t GetKey(Ptr<MobilityModel> a, Ptr<MobilityModel> b);
 
     /**
+     * Key of the terminal (lower endpoint) of a link, for draws that belong to
+     * the terminal alone, such as its building penetration loss.
+     * @param a first endpoint
+     * @param b second endpoint
+     * @return the key
+     */
+    static uint32_t GetTerminalKey(Ptr<MobilityModel> a, Ptr<MobilityModel> b);
+
+    /**
      * @brief Get the difference between the node position
      *
      * The difference is calculated as (b-a) if Id(a) < Id (b), or
@@ -406,6 +415,7 @@ class ThreeGppPropagationLossModel : public PropagationLossModel
         m_lossCache;
     double m_meanVehicleO2iLoss; //!< normal cars (9dB), cars with metal coated glass panels (20dB)
     Ptr<NormalRandomVariable> m_normRandomVariable; //!< normal random variable
+    bool m_siteConsistent{false}; ///< co-located transmitters share shadowing and O2I loss
 
     /** Define a struct for the m_shadowingMap entries */
     struct ShadowingMapItem

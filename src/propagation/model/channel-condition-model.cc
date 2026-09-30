@@ -22,6 +22,7 @@
 
 #include <cmath>
 #include <sstream>
+#include <cstdlib>
 #include <vector>
 
 namespace
@@ -318,6 +319,12 @@ ChannelConditionModel::GetSiteAndTerminal(Ptr<const MobilityModel> a,
 }
 
 uint32_t
+ChannelConditionModel::GetSiteFieldKey(Ptr<const MobilityModel> site) const
+{
+    return site->GetObject<Node>()->GetId();
+}
+
+uint32_t
 ChannelConditionModel::GetSpatialConsistencyRegion(Ptr<const MobilityModel> terminal,
                                                    Ptr<const ChannelCondition> cond) const
 {
@@ -477,6 +484,15 @@ ThreeGppChannelConditionModel::GetTypeId()
                           DoubleValue(1.0),
                           MakeDoubleAccessor(&ThreeGppChannelConditionModel::m_o2iLowLossThreshold),
                           MakeDoubleChecker<double>(0, 1))
+            .AddAttribute(
+                "SiteConsistentLargeScale",
+                "Transmitters at the same position (within 5 m, e.g. the sectors of a site) "
+                "share the LOS state and the O2I state of their links to a terminal, and the "
+                "O2I building-loss type is a property of the terminal. TR 38.901 draws the "
+                "large-scale state per site-terminal link, not per sector.",
+                BooleanValue(false),
+                MakeBooleanAccessor(&ThreeGppChannelConditionModel::m_siteConsistent),
+                MakeBooleanChecker())
             .AddAttribute("LinkO2iConditionToAntennaHeight",
                           "Specifies whether the O2I condition will "
                           "be determined based on the UE height, i.e. if the UE height is 1.5 then "
@@ -518,7 +534,7 @@ ThreeGppChannelConditionModel::GetChannelCondition(Ptr<const MobilityModel> a,
     Ptr<ChannelCondition> cond;
 
     // get the key for this channel
-    uint32_t key = GetKey(a, b);
+    uint32_t key = m_siteConsistent ? GetSiteKey(a, b) : GetKey(a, b);
 
     bool notFound = false; // indicates if the channel condition is not present in the map
     bool update = false;   // indicates if the channel condition has to be updated
@@ -645,7 +661,7 @@ ThreeGppChannelConditionModel::ComputeChannelCondition(Ptr<const MobilityModel> 
         // from the field of the site at the terminal position, against the
         // LOS probability.
         const auto [site, terminal] = GetSiteAndTerminal(a, b);
-        pRef = kLosNlosStateField.SampleUniform(site->GetObject<Node>()->GetId(),
+        pRef = kLosNlosStateField.SampleUniform(GetSiteFieldKey(site),
                                                 terminal->GetPosition(),
                                                 GetLosNlosStateCorrelationDistance());
     }
@@ -680,23 +696,40 @@ ThreeGppChannelConditionModel::ComputeChannelCondition(Ptr<const MobilityModel> 
         // Since we have O2I penetration losses, we should choose based on the
         // threshold if it will be low or high penetration losses
         // (see TR38.901 Table 7.4.3)
-        // With spatial consistency the building type is drawn from a field
-        // sampled at the terminal position (TR 38.901 Sec. 7.6.3.3).
-        const double o2iLowHighLossProb =
-            IsInterUeSpatialConsistencyEnabled()
-                ? kO2iStateField.SampleUniform(BUILDING_TYPE,
-                                               GetSiteAndTerminal(a, b).second->GetPosition(),
-                                               kBuildingTypeCorrelationDistance)
-                : m_uniformO2iLowHighLossVar->GetValue(0, 1);
         ChannelCondition::O2iLowHighConditionValue lowHighLossCondition;
-
-        if (o2iLowHighLossProb < m_o2iLowLossThreshold)
+        // The building a terminal is in is the same for every site it hears,
+        // so its loss type is drawn once per terminal under the site-consistent
+        // model; otherwise once per link, as before.
+        const Ptr<const MobilityModel> terminal = GetSiteAndTerminal(a, b).second;
+        const uint32_t terminalId = terminal->GetObject<Node>()->GetId();
+        auto memo = m_siteConsistent ? m_o2iLowHighByTerminal.find(terminalId)
+                                     : m_o2iLowHighByTerminal.end();
+        if (memo != m_o2iLowHighByTerminal.end())
         {
-            lowHighLossCondition = ChannelCondition::O2iLowHighConditionValue::LOW;
+            lowHighLossCondition = memo->second;
         }
         else
         {
-            lowHighLossCondition = ChannelCondition::O2iLowHighConditionValue::HIGH;
+            // With spatial consistency the building type is drawn from a field
+            // sampled at the terminal position (TR 38.901 Sec. 7.6.3.3).
+            const double o2iLowHighLossProb =
+                IsInterUeSpatialConsistencyEnabled()
+                    ? kO2iStateField.SampleUniform(BUILDING_TYPE,
+                                                   terminal->GetPosition(),
+                                                   kBuildingTypeCorrelationDistance)
+                    : m_uniformO2iLowHighLossVar->GetValue(0, 1);
+            if (o2iLowHighLossProb < m_o2iLowLossThreshold)
+            {
+                lowHighLossCondition = ChannelCondition::O2iLowHighConditionValue::LOW;
+            }
+            else
+            {
+                lowHighLossCondition = ChannelCondition::O2iLowHighConditionValue::HIGH;
+            }
+            if (m_siteConsistent)
+            {
+                m_o2iLowHighByTerminal[terminalId] = lowHighLossCondition;
+            }
         }
         cond->SetO2iLowHighCondition(lowHighLossCondition);
     }
@@ -745,6 +778,53 @@ ThreeGppChannelConditionModel::GetKey(Ptr<const MobilityModel> a, Ptr<const Mobi
     uint32_t key = (((x1 + x2) * (x1 + x2 + 1)) / 2) + x2;
 
     return key;
+}
+
+uint32_t
+ThreeGppChannelConditionModel::GetSiteFieldKey(Ptr<const MobilityModel> site) const
+{
+    return m_siteConsistent ? GetSiteFieldId(site->GetPosition())
+                            : ChannelConditionModel::GetSiteFieldKey(site);
+}
+
+uint32_t
+ThreeGppChannelConditionModel::GetSiteFieldId(const Vector& position)
+{
+    // The sectors of a site sit a metre or two apart, sites tens of metres or
+    // more: the first position seen within the radius names the site. A grid
+    // of cells would split the sectors of a site that straddles a cell edge.
+    static std::vector<Vector> sites;
+    constexpr double kSiteRadius = 5.0;
+    for (size_t i = 0; i < sites.size(); ++i)
+    {
+        const double dx = position.x - sites[i].x;
+        const double dy = position.y - sites[i].y;
+        if (dx * dx + dy * dy <= kSiteRadius * kSiteRadius)
+        {
+            return static_cast<uint32_t>(i + 1);
+        }
+    }
+    sites.push_back(position);
+    return static_cast<uint32_t>(sites.size());
+}
+
+uint32_t
+ThreeGppChannelConditionModel::GetSiteKey(Ptr<const MobilityModel> a, Ptr<const MobilityModel> b)
+{
+    const Vector pa = a->GetPosition();
+    const Vector pb = b->GetPosition();
+    if (std::abs(pa.z - pb.z) < 1e-3)
+    {
+        return GetKey(a, b); // no site to speak of (terminal to terminal, site to site)
+    }
+    const bool aIsSite = pa.z > pb.z;
+    const uint32_t siteId = GetSiteFieldId(aIsSite ? pa : pb);
+    const uint32_t otherId = (aIsSite ? b : a)->GetObject<Node>()->GetId();
+    // Site and node in separate bit fields: a hash of two small integers
+    // collided (equal XOR of the pair), so links shared a shadowing entry.
+    NS_ASSERT_MSG(siteId < (1u << 15) && otherId < (1u << 16), "site key fields overflow");
+    // Keep clear of the Cantor keys of node pairs, which stay small.
+    return 0x80000000u | (siteId << 16) | otherId;
 }
 
 std::tuple<double, double>
