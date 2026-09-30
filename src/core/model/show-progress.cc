@@ -138,8 +138,15 @@ ShowProgress::CheckProgress()
     m_elapsed += MilliSeconds(m_timer.End());
     NS_LOG_FUNCTION(this << m_elapsed);
 
-    // Don't do anything unless the elapsed time is positive.
-    if (m_elapsed.IsNegative())
+    // Don't do anything unless the elapsed time is positive. A zero elapsed
+    // time (the wall clock has millisecond resolution and m_vtime starts at
+    // one time unit) would make ratio zero, 1/ratio zero, and the update
+    // below halve m_vtime to zero, after which CheckProgress re-schedules
+    // itself at the current time and runs after every event until the
+    // accumulated elapsed time reaches the reporting interval (hundreds of
+    // millions of self-events, tens of seconds of wall clock). Grow m_vtime
+    // instead, as for the negative case.
+    if (!m_elapsed.IsStrictlyPositive())
     {
         m_vtime = m_vtime * MAXGAIN;
         ++m_repCount;
