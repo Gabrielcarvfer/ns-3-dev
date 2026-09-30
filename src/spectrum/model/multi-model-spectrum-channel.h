@@ -15,10 +15,14 @@
 #include "spectrum-value.h"
 
 #include "ns3/phased-array-model.h"
+#include "ns3/phased-array-spectrum-propagation-loss-model.h"
 #include "ns3/propagation-delay-model.h"
 
 #include <map>
+#include <memory>
 #include <set>
+#include <unordered_map>
+#include <vector>
 
 namespace ns3
 {
@@ -106,6 +110,91 @@ class MultiModelSpectrumChannel : public SpectrumChannel
     void AddRx(Ptr<SpectrumPhy> phy) override;
     void StartTx(Ptr<SpectrumSignalParameters> params) override;
 
+    /**
+     * Whether the StartTx-side compute hook is enabled (env MEZ_CHANNEL_HOOK=1).
+     * @return true when per-transmission channel compute runs at StartTx time
+     */
+    static bool HookEnabled();
+
+    /**
+     * Whether wave batching is enabled (env MEZ_WAVE=1, requires the hook):
+     * every receiver evaluation of one instant is handed to the phased-array
+     * loss model in ONE CalcRxPowerSpectralDensityBatch call from a flush
+     * event scheduled at that instant, before any delivery.
+     * @return true when the per-instant wave is batched
+     */
+    static bool WaveEnabled();
+
+    /**
+     * Structure that stores the parameters needed to handle the reception of a signal by a given
+     * receiver
+     */
+    struct RxInfo
+    {
+        Ptr<SpectrumValue> txPsd;             //!< transmitted PSD
+        double txAntennaGain{};               //!< antenna gain at the transmitter
+        Ptr<SpectrumSignalParameters> params; //!< signal parameters
+        Ptr<SpectrumPhy> receiver;            //!< pointer to the receiver SpectrumPhy
+        std::shared_ptr<const std::map<SpectrumModelUid_t, Ptr<SpectrumValue>>>
+            availableConvertedPsds; //!< available converted PSDs from the TX PSD, shared by
+                                    //!< every receiver of the transmission
+        SharedBeamVector
+            txBeamformingVector; //!< beamforming vector of the transmitter's phased array when
+                                 //!< the transmission started (empty if it has no phased array)
+    };
+
+  protected:
+    /**
+     * What a delivery needs to notice that the receiver was re-steered while
+     * the signal was in flight, and to redo its evaluation if it was.
+     *
+     * The batched path resolves a receiver's beamforming vector when the
+     * transmission starts, because that is when the whole wave is evaluated,
+     * whereas the per-receiver path resolves it when the signal arrives. The
+     * two differ only if the vector changes inside one propagation delay,
+     * which these fields let the delivery detect and repair.
+     */
+    struct DeliveryCheck
+    {
+        Ptr<const SpectrumValue> convertedPsd; ///< transmitted PSD in the receiver's model
+        double pathLossLinear{1.0};            ///< path loss already applied to it
+        Ptr<const MobilityModel> txMobility;   ///< transmitter mobility
+        Ptr<const MobilityModel> rxMobility;   ///< receiver mobility
+        Ptr<const PhasedArrayModel> txAntenna; ///< transmitter phased array
+        Ptr<const PhasedArrayModel> rxAntenna; ///< receiver phased array
+        SharedBeamVector txBeam;               ///< transmitter beam the signal carries
+        uint64_t rxBeamHash{0};                ///< receiver beam the evaluation used
+    };
+
+    /**
+     * Deliver one evaluated signal, re-evaluating it first if the receiver's
+     * beamforming vector changed after the evaluation.
+     *
+     * @param params the evaluated per-receiver signal parameters
+     * @param receiver destination phy
+     * @param check what the evaluation assumed about the receiver
+     */
+    void DeliverChecked(Ptr<SpectrumSignalParameters> params,
+                        Ptr<SpectrumPhy> receiver,
+                        DeliveryCheck check);
+
+    /**
+     * Wave flush: evaluate every request collected at this instant in one
+     * batch call and schedule each delivery at its original delay, in order.
+     */
+    void FlushWave();
+
+    /**
+     * Hooked path: run the receiver's channel compute immediately (so a GPU
+     * back-end can batch every receiver of this transmission into one wave)
+     * and schedule the plain phy delivery at the original propagation delay.
+     *
+     * @param rxInfo per-receiver reception parameters (psd already converted)
+     * @param delay propagation delay for the delivery event
+     */
+    void ComputeAndDeliver(const RxInfo& rxInfo, Time delay);
+
+  public:
     // inherited from Channel
     std::size_t GetNDevices() const override;
     Ptr<NetDevice> GetDevice(std::size_t i) const override;
@@ -126,23 +215,6 @@ class MultiModelSpectrumChannel : public SpectrumChannel
      */
     TxSpectrumModelInfoMap_t::const_iterator FindAndEventuallyAddTxSpectrumModel(
         Ptr<const SpectrumModel> txSpectrumModel);
-
-    /**
-     * Structure that stores the parameters needed to handle the reception of a signal by a given
-     * receiver
-     */
-    struct RxInfo
-    {
-        Ptr<SpectrumValue> txPsd;             //!< transmitted PSD
-        double txAntennaGain{};               //!< antenna gain at the transmitter
-        Ptr<SpectrumSignalParameters> params; //!< signal parameters
-        Ptr<SpectrumPhy> receiver;            //!< pointer to the receiver SpectrumPhy
-        std::map<SpectrumModelUid_t, Ptr<SpectrumValue>>
-            availableConvertedPsds; //!< available converted PSDs from the TX PSD
-        PhasedArrayModel::ComplexVector
-            txBeamformingVector; //!< beamforming vector of the transmitter's phased array when
-                                 //!< the transmission started (empty if it has no phased array)
-    };
 
     /**
      * Used internally to reschedule transmission after the propagation delay.
@@ -184,6 +256,14 @@ class MultiModelSpectrumChannel : public SpectrumChannel
      * corresponding SpectrumPhy instances.
      */
     RxSpectrumModelInfoMap_t m_rxSpectrumModelInfoMap;
+    /// Deliveries whose receiver was re-steered after the evaluation and were
+    /// therefore evaluated a second time, with the beam it ended up holding.
+    uint64_t m_inFlightBeamChanges{0};
+    std::vector<ChannelEvalRequest> m_wave;      //!< Requests collected at the current instant
+    std::vector<ChannelEvalRequest> m_waveSpare; //!< Retired storage, reused by the next wave
+    /// Receive beams of the current wave, one shared copy per antenna: (hash, beam)
+    std::unordered_map<uint32_t, std::pair<uint64_t, SharedBeamVector>> m_waveRxBeams;
+    bool m_waveFlushScheduled{false}; //!< A FlushWave event is pending at this instant
 
     /**
      * Number of devices connected to the channel.

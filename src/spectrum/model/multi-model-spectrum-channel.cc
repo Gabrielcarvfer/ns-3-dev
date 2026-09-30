@@ -12,6 +12,7 @@
 #include "spectrum-phy.h"
 #include "spectrum-propagation-loss-model.h"
 #include "spectrum-transmit-filter.h"
+#include "three-gpp-spectrum-propagation-loss-model.h"
 #include "wraparound-model.h"
 
 #include "ns3/angles.h"
@@ -24,12 +25,14 @@
 #include "ns3/object.h"
 #include "ns3/packet-burst.h"
 #include "ns3/packet.h"
+#include "ns3/phased-array-model.h"
 #include "ns3/propagation-delay-model.h"
 #include "ns3/propagation-loss-model.h"
 #include "ns3/simulator.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <tuple>
 #include <utility>
@@ -229,6 +232,12 @@ MultiModelSpectrumChannel::StartTx(Ptr<SpectrumSignalParameters> txParams)
     m_txSigParamsTrace(txParamsTrace);
 
     auto wraparound = GetObject<WraparoundModel>();
+    // The model cannot find this for itself, and it is aggregated onto the
+    // channel after the loss model is added, so hand it over here.
+    if (m_phasedArraySpectrumPropagationLoss)
+    {
+        m_phasedArraySpectrumPropagationLoss->SetWraparoundModel(wraparound);
+    }
     auto refTxMobility = txParams->txPhy->GetMobility();
     auto txMobility = refTxMobility;
     const auto txSpectrumModelUid = txParams->psd->GetSpectrumModelUid();
@@ -243,7 +252,12 @@ MultiModelSpectrumChannel::StartTx(Ptr<SpectrumSignalParameters> txParams)
     NS_LOG_LOGIC("converter map first element: "
                  << txInfoIterator->second.m_spectrumConverterMap.begin()->first);
 
-    std::map<SpectrumModelUid_t, Ptr<SpectrumValue>> convertedPsds{};
+    // Shared by every per-receiver delivery event: passing the map by value
+    // copied its whole tree once per receiver (the top allocation site of a
+    // CPU run: one tree copy per delivery event).
+    auto convertedPsdsShared = std::make_shared<std::map<SpectrumModelUid_t, Ptr<SpectrumValue>>>();
+    auto& convertedPsds = *convertedPsdsShared;
+    SharedBeamVector txBeamShared;
     for (auto rxInfoIterator = m_rxSpectrumModelInfoMap.begin();
          rxInfoIterator != m_rxSpectrumModelInfoMap.end();
          ++rxInfoIterator)
@@ -334,7 +348,16 @@ MultiModelSpectrumChannel::StartTx(Ptr<SpectrumSignalParameters> txParams)
 
                 NS_LOG_LOGIC("copying signal parameters " << txParams);
                 auto rxParams = txParams->Copy();
-                rxParams->psd = Copy<SpectrumValue>(convertedPsds.at(rxSpectrumModelUid));
+                // The copy ctor above already deep-copied txParams->psd. When
+                // tx and rx share the spectrum model (no conversion), that
+                // copy IS the right per-receiver psd -- re-copying the
+                // converted psd here would allocate and clone a second
+                // O(numRb) buffer per receiver only to discard the first.
+                const auto& convertedPsd = convertedPsds.at(rxSpectrumModelUid);
+                if (convertedPsd != txParams->psd)
+                {
+                    rxParams->psd = Copy<SpectrumValue>(convertedPsd);
+                }
                 Time delay{0};
 
                 if (rxParams->precodingMatrix &&
@@ -369,23 +392,31 @@ MultiModelSpectrumChannel::StartTx(Ptr<SpectrumSignalParameters> txParams)
                 }
 
                 // A phased array can be re-steered while the signal propagates, so the
-                // signal carries the beamforming vector it was transmitted with.
-                PhasedArrayModel::ComplexVector txBeamformingVector;
-                if (m_phasedArraySpectrumPropagationLoss)
+                // signal carries the beamforming vector it was transmitted with. One
+                // copy serves every receiver of the transmission.
+                if (!txBeamShared && m_phasedArraySpectrumPropagationLoss)
                 {
                     if (auto txPhasedArrayModel =
                             DynamicCast<PhasedArrayModel>(txParams->txPhy->GetAntenna()))
                     {
-                        txBeamformingVector = txPhasedArrayModel->GetBeamformingVector();
+                        txBeamShared = std::make_shared<const PhasedArrayModel::ComplexVector>(
+                            txPhasedArrayModel->GetBeamformingVector());
                     }
                 }
                 RxInfo rxInfo{.txPsd = txParams->psd,
                               .txAntennaGain = txAntennaGain,
                               .params = rxParams,
                               .receiver = *rxPhyIterator,
-                              .availableConvertedPsds = convertedPsds,
-                              .txBeamformingVector = std::move(txBeamformingVector)};
-                if (rxNetDevice)
+                              .availableConvertedPsds = convertedPsdsShared,
+                              .txBeamformingVector = txBeamShared};
+                if (HookEnabled())
+                {
+                    // Hooked: compute NOW, so that every receiver of this
+                    // transmission batches into one wave; the delivery keeps
+                    // its exact delay.
+                    ComputeAndDeliver(rxInfo, delay);
+                }
+                else if (rxNetDevice)
                 {
                     // the receiver has a NetDevice, so we expect that it is attached to a Node
                     auto dstNode = rxNetDevice->GetNode()->GetId();
@@ -433,6 +464,7 @@ MultiModelSpectrumChannel::PropagationEndpoints(Ptr<MobilityModel> txMobility,
 
 void
 MultiModelSpectrumChannel::StartRx(const RxInfo& rxInfo)
+
 {
     NS_LOG_FUNCTION(this);
 
@@ -446,8 +478,9 @@ MultiModelSpectrumChannel::StartRx(const RxInfo& rxInfo)
     {
         NS_LOG_LOGIC("SpectrumModelUid changed since TX started");
 
-        const auto itConvertedPsd = rxInfo.availableConvertedPsds.find(phySpectrumModelUid);
-        if (itConvertedPsd != rxInfo.availableConvertedPsds.cend())
+        const auto itConvertedPsd = rxInfo.availableConvertedPsds->find(phySpectrumModelUid);
+        if (itConvertedPsd != rxInfo.availableConvertedPsds->cend())
+
         {
             NS_LOG_LOGIC("converted PSD already exists for " << phySpectrumModelUid);
             rxParams->psd = itConvertedPsd->second;
@@ -536,6 +569,7 @@ MultiModelSpectrumChannel::StartRx(const RxInfo& rxInfo)
                           "PhasedArrayModel instances should be installed at both TX and RX "
                           "SpectrumPhy in order to use PhasedArraySpectrumPropagationLoss.");
 
+            ThreeGppSpectrumPropagationLossModel::SetExclusiveParamsContext(true);
             // The transmitter's vector is the one in use when the transmission started; the
             // receiver combines the arriving signal with the vector it holds now.
             rxParams = m_phasedArraySpectrumPropagationLoss->CalcRxPowerSpectralDensity(
@@ -544,12 +578,264 @@ MultiModelSpectrumChannel::StartRx(const RxInfo& rxInfo)
                 rxMobility,
                 txPhasedArrayModel,
                 rxPhasedArrayModel,
-                rxInfo.txBeamformingVector,
+                *rxInfo.txBeamformingVector,
                 rxPhasedArrayModel->GetBeamformingVector());
+            ThreeGppSpectrumPropagationLossModel::SetExclusiveParamsContext(false);
         }
     }
 
     rxInfo.receiver->StartRx(rxParams);
+}
+
+bool
+MultiModelSpectrumChannel::HookEnabled()
+{
+    // Channel hook (MEZ_CHANNEL_HOOK=1): the per-receiver channel COMPUTE runs
+    // at StartTx time (one GPU wave per transmission wave); deliveries keep
+    // their exact per-receiver delays and event semantics -- the phy sees an
+    // event stream identical to the unhooked baseline. (A same-timestamp
+    // delivery-split variant was tried first and FALSIFIED: reordering
+    // deliveries behind the flush broke the CQI/link-adaptation chain --
+    // MCS pinned at 0, early crash; see WORK-TRACKER 2026-09-01.)
+    static const bool on = []() {
+        const char* e = std::getenv("MEZ_CHANNEL_HOOK");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
+void
+MultiModelSpectrumChannel::ComputeAndDeliver(const RxInfo& rxInfo, Time delay)
+{
+    // The COMPUTE half of StartRx, executed at StartTx time under the hook.
+    // Mirrors StartRx's math exactly (PSD conversion already resolved by the
+    // caller); the finished parameters are delivered at the original delay.
+    auto params = rxInfo.params;
+    auto receiver = rxInfo.receiver;
+    DeliveryCheck check;
+    auto txMobility = params->txMobility;
+    auto rxMobility = receiver->GetMobility();
+    if (txMobility && rxMobility)
+    {
+        std::tie(txMobility, rxMobility) = PropagationEndpoints(txMobility, rxMobility);
+        auto pathLossDb{-rxInfo.txAntennaGain};
+        auto rxAntennaGain{0.0};
+        auto propagationGainDb{0.0};
+
+        if (auto rxAntenna = DynamicCast<AntennaModel>(receiver->GetAntenna()))
+        {
+            Angles rxAngles(txMobility->GetPosition(), rxMobility->GetPosition());
+            rxAntennaGain = rxAntenna->GetGainDb(rxAngles);
+            pathLossDb -= rxAntennaGain;
+        }
+        if (m_propagationLoss && (txMobility->GetPosition() != rxMobility->GetPosition()))
+        {
+            propagationGainDb = m_propagationLoss->CalcRxPower(0, txMobility, rxMobility);
+            pathLossDb -= propagationGainDb;
+        }
+        m_gainTrace(txMobility,
+                    rxMobility,
+                    rxInfo.txAntennaGain,
+                    rxAntennaGain,
+                    propagationGainDb,
+                    pathLossDb);
+        m_pathLossTrace(params->txPhy, receiver, pathLossDb);
+        if (pathLossDb > m_maxLossDb)
+        {
+            return; // beyond range
+        }
+        const auto pathLossLinear = std::pow(10.0, (-pathLossDb) / 10.0);
+        // The unscaled PSD in the receiver's model, kept for a re-evaluation at
+        // delivery time; the transmission's shared copy serves, since the
+        // receiver's own copy below is the one scaled.
+        Ptr<const SpectrumValue> convertedPsd;
+        if (auto it = rxInfo.availableConvertedPsds->find(receiver->GetRxSpectrumModel()->GetUid());
+            it != rxInfo.availableConvertedPsds->cend())
+        {
+            convertedPsd = it->second;
+        }
+        else
+        {
+            convertedPsd = params->psd->Copy();
+        }
+        *(params->psd) *= pathLossLinear;
+
+        if (m_spectrumPropagationLoss)
+        {
+            params->psd = m_spectrumPropagationLoss->CalcRxPowerSpectralDensity(params,
+                                                                                txMobility,
+                                                                                rxMobility);
+        }
+        else if (m_phasedArraySpectrumPropagationLoss)
+        {
+            auto txPhasedArrayModel = DynamicCast<PhasedArrayModel>(params->txPhy->GetAntenna());
+            auto rxPhasedArrayModel = DynamicCast<PhasedArrayModel>(receiver->GetAntenna());
+            NS_ASSERT_MSG(txPhasedArrayModel && rxPhasedArrayModel,
+                          "PhasedArrayModel instances required for the phased path");
+            // Both beamforming vectors are read here, when the transmission
+            // starts, because that is when the wave is evaluated. The
+            // per-receiver path instead reads the receiver's vector when the
+            // signal arrives, so the two agree unless the receiver is
+            // re-steered inside one propagation delay. The delivery below
+            // carries what it needs to notice that and redo the evaluation.
+            // Every transmission of the instant reaches this receiver with the same
+            // beam, so the wave shares one copy per receive antenna and beam.
+            SharedBeamVector rxBeamShared;
+            if (WaveEnabled())
+            {
+                const uint64_t rxHash = rxPhasedArrayModel->GetBeamformingVectorHash();
+                auto& slot = m_waveRxBeams[rxPhasedArrayModel->GetId()];
+                if (!slot.second || slot.first != rxHash)
+                {
+                    slot = {rxHash,
+                            std::make_shared<const PhasedArrayModel::ComplexVector>(
+                                rxPhasedArrayModel->GetBeamformingVectorRef())};
+                }
+                rxBeamShared = slot.second;
+            }
+            check.convertedPsd = convertedPsd;
+            check.pathLossLinear = pathLossLinear;
+            check.txMobility = txMobility;
+            check.rxMobility = rxMobility;
+            check.txAntenna = txPhasedArrayModel;
+            check.rxAntenna = rxPhasedArrayModel;
+            check.txBeam = rxInfo.txBeamformingVector;
+            check.rxBeamHash = rxPhasedArrayModel->GetBeamformingVectorHash();
+            if (WaveEnabled())
+            {
+                // Wave: collect the request; FlushWave (one event per instant,
+                // armed by the first request) evaluates the whole wave in one
+                // batch call and schedules this delivery at the same delay.
+                m_wave.push_back({params,
+                                  txMobility,
+                                  rxMobility,
+                                  txPhasedArrayModel,
+                                  rxPhasedArrayModel,
+                                  rxInfo.txBeamformingVector,
+                                  rxBeamShared,
+                                  receiver,
+                                  delay,
+                                  check.rxBeamHash,
+                                  check.convertedPsd,
+                                  check.pathLossLinear});
+                if (!m_waveFlushScheduled)
+                {
+                    m_waveFlushScheduled = true;
+                    Simulator::ScheduleNow(&MultiModelSpectrumChannel::FlushWave, this);
+                }
+                return;
+            }
+            ThreeGppSpectrumPropagationLossModel::SetChannelDeliveryContext(true);
+            ThreeGppSpectrumPropagationLossModel::SetExclusiveParamsContext(true);
+            params = m_phasedArraySpectrumPropagationLoss->CalcRxPowerSpectralDensity(
+                params,
+                txMobility,
+                rxMobility,
+                txPhasedArrayModel,
+                rxPhasedArrayModel,
+                *rxInfo.txBeamformingVector,
+                rxPhasedArrayModel->GetBeamformingVector());
+            ThreeGppSpectrumPropagationLossModel::SetExclusiveParamsContext(false);
+            ThreeGppSpectrumPropagationLossModel::SetChannelDeliveryContext(false);
+        }
+    }
+    // Deliver at the original delay with the finished parameters (the wave
+    // flush event, scheduled by the first deferred eval above, runs before
+    // any of these deliveries).
+    Simulator::Schedule(delay,
+                        &MultiModelSpectrumChannel::DeliverChecked,
+                        this,
+                        params,
+                        receiver,
+                        check);
+}
+
+void
+MultiModelSpectrumChannel::DeliverChecked(Ptr<SpectrumSignalParameters> params,
+                                          Ptr<SpectrumPhy> receiver,
+                                          DeliveryCheck check)
+{
+    // The evaluation used the receiver's beamforming vector as it was when the
+    // transmission started. If the receiver has been re-steered since, that
+    // evaluation is for the wrong beam, and the per-receiver path would have
+    // used the new one, so redo this single receiver with the beam it holds
+    // now. Nothing else about the signal changes.
+    if (check.rxAntenna && m_phasedArraySpectrumPropagationLoss &&
+        check.rxAntenna->GetBeamformingVectorHash() != check.rxBeamHash)
+    {
+        auto redone = params->Copy();
+        redone->psd = check.convertedPsd->Copy();
+        *(redone->psd) *= check.pathLossLinear;
+        ThreeGppSpectrumPropagationLossModel::SetChannelDeliveryContext(true);
+        ThreeGppSpectrumPropagationLossModel::SetExclusiveParamsContext(true);
+        redone = m_phasedArraySpectrumPropagationLoss->CalcRxPowerSpectralDensity(
+            redone,
+            check.txMobility,
+            check.rxMobility,
+            check.txAntenna,
+            check.rxAntenna,
+            *check.txBeam,
+            check.rxAntenna->GetBeamformingVector());
+        ThreeGppSpectrumPropagationLossModel::SetExclusiveParamsContext(false);
+        ThreeGppSpectrumPropagationLossModel::SetChannelDeliveryContext(false);
+        m_inFlightBeamChanges++;
+        receiver->StartRx(redone);
+        return;
+    }
+    receiver->StartRx(params);
+}
+
+bool
+MultiModelSpectrumChannel::WaveEnabled()
+{
+    static const bool on = []() {
+        const char* e = std::getenv("MEZ_WAVE");
+        return e && e[0] == '1' && HookEnabled();
+    }();
+    return on;
+}
+
+void
+MultiModelSpectrumChannel::FlushWave()
+{
+    m_waveFlushScheduled = false;
+    // The wave's storage is retired to a spare and taken back at the next
+    // push, so the per-instant vector keeps its capacity.
+    std::vector<ChannelEvalRequest> wave;
+    wave.swap(m_wave);
+    m_wave.swap(m_waveSpare);
+    m_wave.clear();
+    m_waveRxBeams.clear();
+    if (wave.empty())
+    {
+        return;
+    }
+    ThreeGppSpectrumPropagationLossModel::SetChannelDeliveryContext(true);
+    ThreeGppSpectrumPropagationLossModel::SetExclusiveParamsContext(true);
+    m_phasedArraySpectrumPropagationLoss->CalcRxPowerSpectralDensityBatch(wave);
+    ThreeGppSpectrumPropagationLossModel::SetExclusiveParamsContext(false);
+    ThreeGppSpectrumPropagationLossModel::SetChannelDeliveryContext(false);
+    // Deliveries in request order at their original delays: the same event
+    // stream the per-receiver path produces (FIFO among equal timestamps).
+    for (auto& req : wave)
+    {
+        DeliveryCheck check{req.convertedPsd,
+                            req.pathLossLinear,
+                            req.txMobility,
+                            req.rxMobility,
+                            req.txAntenna,
+                            req.rxAntenna,
+                            req.txBeamformingVector,
+                            req.rxBeamHash};
+        Simulator::Schedule(req.delay,
+                            &MultiModelSpectrumChannel::DeliverChecked,
+                            this,
+                            req.params,
+                            req.receiver,
+                            check);
+    }
+    wave.clear();
+    m_waveSpare.swap(wave);
 }
 
 std::size_t

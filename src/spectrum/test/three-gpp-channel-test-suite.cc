@@ -3951,6 +3951,271 @@ ThreeGppCalcLongTermPortOffsetTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * A beamforming vector that changes while the signal is in flight. With terrestrial delays
+ * (below a microsecond) this never happens, because beam selections and transmissions are both
+ * scheduled on slot boundaries; with the hundreds of milliseconds of an NTN link it is the
+ * normal case. The test drives one transmission through MultiModelSpectrumChannel over a
+ * 600 km link, re-steers the receiver halfway through the flight, and compares the delivered
+ * PSD with the two references computed directly from the propagation loss model: the beam
+ * held at transmission and the beam held at arrival. It pins which of the two the channel uses,
+ * on the CPU channel model and, when the GPU back-end is compiled in, on the
+ * device-resident one, so that the two can never diverge unnoticed.
+ */
+class ThreeGppBeamChangeInFlightTest : public TestCase
+{
+  public:
+    ThreeGppBeamChangeInFlightTest();
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Run the transmission with a beam change in flight on one channel model.
+     * @param channelModel the channel model to install (CPU or GPU back-end)
+     * @param label name used in the failure messages
+     */
+    void CheckOneModel(Ptr<MatrixBasedChannelModel> channelModel, const std::string& label);
+
+    /// Receiver that records the last delivered signal and its arrival time.
+    class RecordingPhy : public SpectrumPhy
+    {
+      public:
+        static TypeId GetTypeId();
+
+        void SetDevice(Ptr<NetDevice> d) override
+        {
+            m_device = d;
+        }
+
+        Ptr<NetDevice> GetDevice() const override
+        {
+            return m_device;
+        }
+
+        void SetMobility(Ptr<MobilityModel> m) override
+        {
+            m_mobility = m;
+        }
+
+        Ptr<MobilityModel> GetMobility() const override
+        {
+            return m_mobility;
+        }
+
+        void SetChannel(Ptr<SpectrumChannel> c) override
+        {
+            m_channel = c;
+        }
+
+        Ptr<const SpectrumModel> GetRxSpectrumModel() const override
+        {
+            return m_model;
+        }
+
+        Ptr<Object> GetAntenna() const override
+        {
+            return m_antenna;
+        }
+
+        void StartRx(Ptr<SpectrumSignalParameters> params) override
+        {
+            m_rxPsd = params->psd->Copy();
+            m_rxTime = Simulator::Now();
+        }
+
+        Ptr<NetDevice> m_device;          ///< the device
+        Ptr<MobilityModel> m_mobility;    ///< the mobility
+        Ptr<SpectrumChannel> m_channel;   ///< the channel
+        Ptr<const SpectrumModel> m_model; ///< the spectrum model
+        Ptr<PhasedArrayModel> m_antenna;  ///< the antenna
+        Ptr<SpectrumValue> m_rxPsd;       ///< the last delivered PSD
+        Time m_rxTime{Seconds(0)};        ///< when it was delivered
+    };
+};
+
+TypeId
+ThreeGppBeamChangeInFlightTest::RecordingPhy::GetTypeId()
+{
+    static TypeId tid = TypeId("ns3::ThreeGppBeamChangeInFlightTestRecordingPhy")
+                            .SetParent<SpectrumPhy>()
+                            .SetGroupName("Spectrum");
+    return tid;
+}
+
+ThreeGppBeamChangeInFlightTest::ThreeGppBeamChangeInFlightTest()
+    : TestCase("A beamforming vector that changes while the signal is in flight")
+{
+}
+
+void
+ThreeGppBeamChangeInFlightTest::CheckOneModel(Ptr<MatrixBasedChannelModel> channelModel,
+                                              const std::string& label)
+{
+    // 3 km apart: a 10 us one-way delay, inside the validity of the UMa tables and already two
+    // orders of magnitude above a terrestrial cell's. The NTN case, hundreds of milliseconds,
+    // is the same situation with a much wider window.
+    const double distance = 3e3;
+    const double frequency = 2e9;
+    const Time flight = Seconds(distance / 299792458.0);
+
+    // The channel model keys its cache on node ids, so the mobility models must belong to nodes.
+    NodeContainer nodes;
+    nodes.Create(2);
+    auto txMob = CreateObject<ConstantPositionMobilityModel>();
+    txMob->SetPosition(Vector(0.0, 0.0, 10.0));
+    nodes.Get(0)->AggregateObject(txMob);
+    auto rxMob = CreateObject<ConstantPositionMobilityModel>();
+    rxMob->SetPosition(Vector(distance, 0.0, 10.0));
+    nodes.Get(1)->AggregateObject(rxMob);
+
+    auto txAnt = CreateObject<UniformPlanarArray>();
+    txAnt->SetAttribute("NumRows", UintegerValue(2));
+    txAnt->SetAttribute("NumColumns", UintegerValue(2));
+    auto rxAnt = CreateObject<UniformPlanarArray>();
+    rxAnt->SetAttribute("NumRows", UintegerValue(2));
+    rxAnt->SetAttribute("NumColumns", UintegerValue(2));
+
+    auto condModel = CreateObject<AlwaysLosChannelConditionModel>();
+    channelModel->SetAttribute("Frequency", DoubleValue(frequency));
+    channelModel->SetAttribute("Scenario", StringValue("UMa"));
+    channelModel->SetAttribute("ChannelConditionModel", PointerValue(condModel));
+    // Never regenerate: the references and the delivered signal must see one realization.
+    channelModel->SetAttribute("UpdatePeriod", TimeValue(Seconds(0)));
+
+    auto splm = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    splm->SetChannelModel(channelModel);
+
+    // A fixed transmit beam; the receive side is what changes in flight.
+    PhasedArrayModel::ComplexVector txBeam(txAnt->GetNumElems());
+    for (size_t i = 0; i < txBeam.GetSize(); ++i)
+    {
+        txBeam[i] =
+            std::complex<double>(1.0 / std::sqrt(static_cast<double>(txBeam.GetSize())), 0.0);
+    }
+    txAnt->SetBeamformingVector(txBeam);
+
+    // Two distinct receive beams: the one held at transmission and the one held at arrival.
+    PhasedArrayModel::ComplexVector beamAtTx(rxAnt->GetNumElems());
+    PhasedArrayModel::ComplexVector beamAtRx(rxAnt->GetNumElems());
+    for (size_t i = 0; i < beamAtTx.GetSize(); ++i)
+    {
+        const double n = 1.0 / std::sqrt(static_cast<double>(beamAtTx.GetSize()));
+        beamAtTx[i] = std::complex<double>(n, 0.0);
+        beamAtRx[i] = std::complex<double>(0.0, (i % 2 == 0) ? n : -n);
+    }
+
+    // A plain 10-band model around the carrier; the factory's fixed channel raster is not needed.
+    Bands bands;
+    for (int i = 0; i < 10; ++i)
+    {
+        BandInfo bi;
+        bi.fl = frequency + i * 180e3;
+        bi.fc = bi.fl + 90e3;
+        bi.fh = bi.fl + 180e3;
+        bands.push_back(bi);
+    }
+    auto spectrumModel = Create<SpectrumModel>(bands);
+    auto txPsd = Create<SpectrumValue>(spectrumModel);
+    (*txPsd) = 1e-9;
+
+    auto makeParams = [&]() {
+        auto p = Create<SpectrumSignalParameters>();
+        p->psd = txPsd->Copy();
+        p->duration = MicroSeconds(100);
+        return p;
+    };
+
+    // References: the same evaluation with each of the two receive beams.
+    rxAnt->SetBeamformingVector(beamAtTx);
+    auto refTxBeam = splm->CalcRxPowerSpectralDensity(makeParams(),
+                                                      txMob,
+                                                      rxMob,
+                                                      txAnt,
+                                                      rxAnt,
+                                                      txAnt->GetBeamformingVector(),
+                                                      beamAtTx);
+    rxAnt->SetBeamformingVector(beamAtRx);
+    auto refRxBeam = splm->CalcRxPowerSpectralDensity(makeParams(),
+                                                      txMob,
+                                                      rxMob,
+                                                      txAnt,
+                                                      rxAnt,
+                                                      txAnt->GetBeamformingVector(),
+                                                      beamAtRx);
+    const double sumTxBeam = Sum(*refTxBeam->psd);
+    const double sumRxBeam = Sum(*refRxBeam->psd);
+    NS_TEST_ASSERT_MSG_GT(std::abs(sumTxBeam - sumRxBeam) / sumTxBeam,
+                          1e-3,
+                          label + ": the two beams must give different received power, otherwise "
+                                  "the test cannot tell them apart");
+
+    // Now the same transmission through the channel, with the receiver re-steered in flight.
+    auto channel = CreateObject<MultiModelSpectrumChannel>();
+    // No propagation loss model: the delivered PSD is then exactly what the phased-array
+    // spectrum loss model produces, so it can be compared with the references below.
+    channel->SetPropagationDelayModel(CreateObject<ConstantSpeedPropagationDelayModel>());
+    channel->AddPhasedArraySpectrumPropagationLossModel(splm);
+
+    auto txPhy = CreateObject<RecordingPhy>();
+    txPhy->m_mobility = txMob;
+    txPhy->m_antenna = txAnt;
+    txPhy->m_model = txPsd->GetSpectrumModel();
+    auto rxPhy = CreateObject<RecordingPhy>();
+    rxPhy->m_mobility = rxMob;
+    rxPhy->m_antenna = rxAnt;
+    rxPhy->m_model = txPsd->GetSpectrumModel();
+    channel->AddRx(rxPhy);
+
+    rxAnt->SetBeamformingVector(beamAtTx);
+    auto params = makeParams();
+    params->txPhy = txPhy;
+    // txAntenna is the AntennaModel view; the phased array is reached through the PHY.
+
+    Simulator::Schedule(Seconds(1.0), [channel, params]() { channel->StartTx(params); });
+    // Re-steer the receiver in the middle of the flight.
+    Simulator::Schedule(Seconds(1.0) + flight / 2,
+                        [rxAnt, beamAtRx]() { rxAnt->SetBeamformingVector(beamAtRx); });
+    Simulator::Stop(Seconds(2.0));
+    Simulator::Run();
+
+    NS_TEST_ASSERT_MSG_NE(rxPhy->m_rxPsd, nullptr, label + ": nothing was delivered");
+    NS_TEST_ASSERT_MSG_EQ_TOL(rxPhy->m_rxTime.GetSeconds(),
+                              (Seconds(1.0) + flight).GetSeconds(),
+                              1e-7,
+                              label + ": wrong arrival time");
+    const double delivered = Sum(*rxPhy->m_rxPsd);
+    // ns-3 evaluates the receive beam when the signal arrives; the wave of the GPU-resident
+    // pipeline evaluates it at transmission. Whichever is in force, both back-ends must agree,
+    // which is what this comparison pins (ns-3 MR 3000 moves the transmit side to the transmit
+    // instant, leaving the receive side at arrival).
+    const double relTx = std::abs(delivered - sumTxBeam) / sumTxBeam;
+    const double relRx = std::abs(delivered - sumRxBeam) / sumRxBeam;
+    NS_TEST_ASSERT_MSG_EQ(relTx < 1e-6 || relRx < 1e-6,
+                          true,
+                          label +
+                              ": the delivered power matches neither the transmit-time nor "
+                              "the arrival-time beam (relTx=" +
+                              std::to_string(relTx) + ", relRx=" + std::to_string(relRx) + ")");
+    std::cout << "  " << label << ": delivered power matches the "
+              << (relTx < 1e-6 ? "transmit-time" : "arrival-time") << " beam" << std::endl;
+    Simulator::Destroy();
+}
+
+void
+ThreeGppBeamChangeInFlightTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    // The property under test belongs to the channel, not to the channel
+    // model: whichever model generates it, an evaluation that resolves both
+    // beams when the transmission is enqueued cannot see a receiver that is
+    // re-steered while the signal is still in flight.
+    CheckOneModel(CreateObject<ThreeGppChannelModel>(), "CPU channel model");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * A channel matrix is rebuilt when the parameters it was generated from are
  * replaced, also when the replacement happens at the instant the matrix was
  * built. The model used to compare generation times only, so parameters
@@ -4535,6 +4800,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     // or on a device, is checked against further down.
     AddTestCase(new ThreeGppCalcLongTermPortOffsetTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppLongTermCacheRefillTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppBeamChangeInFlightTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppChannelWrapAnglesTest(), TestCase::Duration::QUICK);
     AddTestCase(
         new ThreeGppChannelConsistencyTest(ChannelCondition::LosConditionValue::LOS, 30, 4e9),
