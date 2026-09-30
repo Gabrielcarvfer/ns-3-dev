@@ -1741,6 +1741,74 @@ ThreeGppColocatedSpatialConsistencyTestCase::DoRun()
 /**
  * @ingroup propagation-tests
  *
+ * With LossCacheUpdatePeriod set, the loss of a link is served from the cache
+ * until the period elapses, even if the endpoints moved, and is recomputed
+ * afterwards. With the default period of zero every evaluation recomputes it.
+ */
+class ThreeGppLossCacheTestCase : public TestCase
+{
+  public:
+    ThreeGppLossCacheTestCase();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppLossCacheTestCase::ThreeGppLossCacheTestCase()
+    : TestCase("Check the per-link loss cache of the 3GPP propagation loss model")
+{
+}
+
+void
+ThreeGppLossCacheTestCase::DoRun()
+{
+    auto place = [](const Vector& p) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(p);
+        node->AggregateObject(mob);
+        return mob;
+    };
+    Ptr<MobilityModel> bs = place(Vector(0.0, 0.0, 25.0));
+    Ptr<MobilityModel> ue = place(Vector(100.0, 0.0, 1.5));
+    auto condModel = CreateObject<AlwaysLosChannelConditionModel>();
+    auto makeModel = [&](Time period) {
+        return CreateObjectWithAttributes<ThreeGppUmaPropagationLossModel>("Frequency",
+                                                                           DoubleValue(3.5e9),
+                                                                           "ShadowingEnabled",
+                                                                           BooleanValue(false),
+                                                                           "ChannelConditionModel",
+                                                                           PointerValue(condModel),
+                                                                           "LossCacheUpdatePeriod",
+                                                                           TimeValue(period));
+    };
+    auto cached = makeModel(MilliSeconds(100));
+    auto plain = makeModel(Seconds(0));
+
+    const double near = cached->CalcRxPower(0.0, bs, ue);
+    ue->SetPosition(Vector(400.0, 0.0, 1.5));
+    const double far = plain->CalcRxPower(0.0, bs, ue);
+    NS_TEST_ASSERT_MSG_GT(near - far, 10.0, "the test positions do not change the loss");
+    NS_TEST_ASSERT_MSG_EQ_TOL(cached->CalcRxPower(0.0, bs, ue),
+                              near,
+                              1e-12,
+                              "a fresh entry was not served from the cache");
+    NS_TEST_ASSERT_MSG_EQ_TOL(cached->CalcRxPower(0.0, ue, bs),
+                              near,
+                              1e-12,
+                              "the cache key depends on the order of the endpoints");
+
+    double afterPeriod = 0;
+    Simulator::Schedule(MilliSeconds(150),
+                        [&]() { afterPeriod = cached->CalcRxPower(0.0, bs, ue); });
+    Simulator::Run();
+    Simulator::Destroy();
+    NS_TEST_ASSERT_MSG_EQ_TOL(afterPeriod, far, 1e-12, "an expired entry was not recomputed");
+}
+
+/**
+ * @ingroup propagation-tests
+ *
  * @brief 3GPP Propagation models TestSuite
  *
  * This TestSuite tests the following models:
@@ -1771,6 +1839,7 @@ ThreeGppPropagationLossModelsTestSuite::ThreeGppPropagationLossModelsTestSuite()
     AddTestCase(new ThreeGppShadowingStdTestCase, TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppShadowingFirstEvaluationTestCase, TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppColocatedSpatialConsistencyTestCase, TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppLossCacheTestCase, TestCase::Duration::QUICK);
 }
 
 /// Static variable for test initialization
