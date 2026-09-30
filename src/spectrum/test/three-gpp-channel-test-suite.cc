@@ -12,14 +12,18 @@
 #include "ns3/constant-position-mobility-model.h"
 #include "ns3/constant-velocity-mobility-model.h"
 #include "ns3/double.h"
+#include "ns3/hexagonal-wraparound-model.h"
 #include "ns3/ism-spectrum-value-helper.h"
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/log.h"
+#include "ns3/multi-model-spectrum-channel.h"
 #include "ns3/node-container.h"
 #include "ns3/pointer.h"
+#include "ns3/propagation-delay-model.h"
 #include "ns3/rng-seed-manager.h"
 #include "ns3/simple-net-device.h"
 #include "ns3/simulator.h"
+#include "ns3/spectrum-phy.h"
 #include "ns3/spectrum-signal-parameters.h"
 #include "ns3/string.h"
 #include "ns3/test.h"
@@ -3703,6 +3707,201 @@ ThreeGppChannelMatrixRegenerationTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * Under wraparound a link keeps one geometry whichever direction a signal
+ * takes: the site stands at its image closest to the terminal, which stays
+ * where its node is. The channel used to place the transmitter at its image,
+ * so an uplink moved the terminal instead, the endpoint displacement of the
+ * consistency procedure jumped by an inter-site distance and the link's
+ * parameters were redrawn at every change of direction, and the fields sampled
+ * at the terminal's position were sampled at its image.
+ */
+class ThreeGppWraparoundLinkGeometryTest : public TestCase
+{
+  public:
+    ThreeGppWraparoundLinkGeometryTest();
+
+  private:
+    void DoRun() override;
+
+    /// A phy that only receives.
+    class SinkPhy : public SpectrumPhy
+    {
+      public:
+        /**
+         * Get the type ID.
+         * @return the object TypeId
+         */
+        static TypeId GetTypeId();
+
+        void SetDevice(Ptr<NetDevice> d) override
+        {
+            m_device = d;
+        }
+
+        Ptr<NetDevice> GetDevice() const override
+        {
+            return m_device;
+        }
+
+        void SetMobility(Ptr<MobilityModel> m) override
+        {
+            m_mobility = m;
+        }
+
+        Ptr<MobilityModel> GetMobility() const override
+        {
+            return m_mobility;
+        }
+
+        void SetChannel(Ptr<SpectrumChannel> c) override
+        {
+        }
+
+        Ptr<const SpectrumModel> GetRxSpectrumModel() const override
+        {
+            return m_model;
+        }
+
+        Ptr<Object> GetAntenna() const override
+        {
+            return m_antenna;
+        }
+
+        void StartRx(Ptr<SpectrumSignalParameters> params) override
+        {
+            ++m_received;
+        }
+
+        Ptr<NetDevice> m_device;          ///< the device
+        Ptr<MobilityModel> m_mobility;    ///< the mobility
+        Ptr<const SpectrumModel> m_model; ///< the spectrum model
+        Ptr<PhasedArrayModel> m_antenna;  ///< the antenna
+        uint32_t m_received{0};           ///< signals delivered
+    };
+};
+
+TypeId
+ThreeGppWraparoundLinkGeometryTest::SinkPhy::GetTypeId()
+{
+    static TypeId tid = TypeId("ns3::ThreeGppWraparoundLinkGeometryTestSinkPhy")
+                            .SetParent<SpectrumPhy>()
+                            .SetGroupName("Spectrum");
+    return tid;
+}
+
+ThreeGppWraparoundLinkGeometryTest::ThreeGppWraparoundLinkGeometryTest()
+    : TestCase("Check that a wrapped link keeps one geometry in both directions")
+{
+}
+
+void
+ThreeGppWraparoundLinkGeometryTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    const double isd = 500.0;
+    const double frequency = 3.5e9;
+
+    // A terminal far from its site, so that the site's nearest image is not
+    // the site itself.
+    NodeContainer nodes;
+    nodes.Create(2);
+    auto siteMob = CreateObject<ConstantPositionMobilityModel>();
+    siteMob->SetPosition(Vector(0.0, 0.0, 25.0));
+    nodes.Get(0)->AggregateObject(siteMob);
+    auto termMob = CreateObject<ConstantPositionMobilityModel>();
+    termMob->SetPosition(Vector(2.0 * isd, 0.0, 1.5));
+    nodes.Get(1)->AggregateObject(termMob);
+    auto wrap = CreateObject<HexagonalWraparoundModel>(isd, 7);
+    wrap->AddSitePosition(Vector3D(0.0, 0.0, 25.0));
+    NS_TEST_ASSERT_MSG_GT(
+        CalculateDistance(siteMob->GetPosition(), termMob->GetPosition()) -
+            CalculateDistance(wrap->GetVirtualMobilityModel(siteMob, termMob)->GetPosition(),
+                              termMob->GetPosition()),
+        1.0,
+        "the scenario does not exercise wraparound");
+
+    auto channelModel = CreateObjectWithAttributes<ThreeGppChannelModel>(
+        "Frequency",
+        DoubleValue(frequency),
+        "Scenario",
+        StringValue("UMa"),
+        "UpdatePeriod",
+        TimeValue(MilliSeconds(100)),
+        "ChannelConditionModel",
+        PointerValue(CreateObject<AlwaysLosChannelConditionModel>()));
+    auto splm = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    splm->SetChannelModel(channelModel);
+    auto channel = CreateObject<MultiModelSpectrumChannel>();
+    channel->SetPropagationDelayModel(CreateObject<ConstantSpeedPropagationDelayModel>());
+    channel->AddPhasedArraySpectrumPropagationLossModel(splm);
+    channel->AggregateObject(wrap);
+
+    Bands bands;
+    for (int i = 0; i < 10; ++i)
+    {
+        BandInfo bi;
+        bi.fl = frequency + i * 180e3;
+        bi.fc = bi.fl + 90e3;
+        bi.fh = bi.fl + 180e3;
+        bands.push_back(bi);
+    }
+    auto spectrumModel = Create<SpectrumModel>(bands);
+    auto makePhy = [&](Ptr<MobilityModel> mob) {
+        auto phy = CreateObject<SinkPhy>();
+        phy->m_mobility = mob;
+        phy->m_model = spectrumModel;
+        phy->m_antenna = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                        UintegerValue(2),
+                                                                        "NumColumns",
+                                                                        UintegerValue(2));
+        PhasedArrayModel::ComplexVector w(phy->m_antenna->GetNumElems());
+        for (size_t i = 0; i < w.GetSize(); ++i)
+        {
+            w[i] = 1.0 / std::sqrt(static_cast<double>(w.GetSize()));
+        }
+        phy->m_antenna->SetBeamformingVector(w);
+        channel->AddRx(phy);
+        return phy;
+    };
+    auto sitePhy = makePhy(siteMob);
+    auto termPhy = makePhy(termMob);
+    auto send = [&](Ptr<SinkPhy> from) {
+        auto p = Create<SpectrumSignalParameters>();
+        p->psd = Create<SpectrumValue>(spectrumModel);
+        (*p->psd) = 1e-9;
+        p->duration = MicroSeconds(100);
+        p->txPhy = from;
+        channel->StartTx(p);
+    };
+
+    Ptr<const MatrixBasedChannelModel::ChannelParams> afterDownlink;
+    Simulator::Schedule(Seconds(1.0), [&]() { send(sitePhy); });
+    Simulator::Schedule(Seconds(1.001),
+                        [&]() { afterDownlink = channelModel->GetParams(siteMob, termMob); });
+    Simulator::Schedule(Seconds(1.002), [&]() { send(termPhy); });
+    Simulator::Stop(Seconds(1.01));
+    Simulator::Run();
+
+    NS_TEST_ASSERT_MSG_EQ(termPhy->m_received, 1, "the downlink was not delivered");
+    NS_TEST_ASSERT_MSG_EQ(sitePhy->m_received, 1, "the uplink was not delivered");
+    NS_TEST_ASSERT_MSG_NE(afterDownlink, nullptr, "the downlink produced no channel parameters");
+    auto afterUplink = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+        channelModel->GetParams(siteMob, termMob));
+    NS_TEST_ASSERT_MSG_EQ(afterUplink,
+                          afterDownlink,
+                          "the uplink redrew the parameters of the link");
+    // The site has the lower node id, so the terminal is the second endpoint.
+    NS_TEST_ASSERT_MSG_LT(
+        CalculateDistance(afterUplink->m_lastPositionSecond, termMob->GetPosition()),
+        1e-6,
+        "the terminal was not evaluated at its own position");
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * The UMa NLOS and O2I zenith offset of departure, TR 38.901 Table 7.5-7,
  * carries a terminal-height term inside the exponent. The term vanishes for a
  * terminal at 1.5 m, so the test also places the terminal on an upper floor.
@@ -3983,6 +4182,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppLosBlockageAttenuationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppXprDistributionTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppChannelMatrixRegenerationTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppWraparoundLinkGeometryTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppSpectrumPropagationLossModelTest(4, 4, 1, 1),
                 TestCase::Duration::QUICK);
 

@@ -29,7 +29,9 @@
 #include "ns3/simulator.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iostream>
+#include <tuple>
 #include <utility>
 
 namespace ns3
@@ -404,6 +406,31 @@ MultiModelSpectrumChannel::StartTx(Ptr<SpectrumSignalParameters> txParams)
     }
 }
 
+std::pair<Ptr<MobilityModel>, Ptr<MobilityModel>>
+MultiModelSpectrumChannel::PropagationEndpoints(Ptr<MobilityModel> txMobility,
+                                                Ptr<MobilityModel> rxMobility) const
+{
+    auto wraparound = GetObject<WraparoundModel>();
+    if (!wraparound)
+    {
+        return {txMobility, rxMobility};
+    }
+    auto txNode = txMobility->GetObject<Node>();
+    auto rxNode = rxMobility->GetObject<Node>();
+    Ptr<MobilityModel> txReal = txNode ? txNode->GetObject<MobilityModel>() : nullptr;
+    if (!rxNode || !txReal)
+    {
+        return {txMobility, rxMobility};
+    }
+    const double dz = txReal->GetPosition().z - rxMobility->GetPosition().z;
+    const bool txIsSite = dz > 1e-3 || (std::abs(dz) <= 1e-3 && txNode->GetId() > rxNode->GetId());
+    if (txIsSite)
+    {
+        return {txMobility, rxMobility};
+    }
+    return {txReal, wraparound->GetVirtualMobilityModel(rxMobility, txReal)};
+}
+
 void
 MultiModelSpectrumChannel::StartRx(const RxInfo& rxInfo)
 {
@@ -452,6 +479,7 @@ MultiModelSpectrumChannel::StartRx(const RxInfo& rxInfo)
     auto rxMobility = rxInfo.receiver->GetMobility();
     if (txMobility && rxMobility)
     {
+        std::tie(txMobility, rxMobility) = PropagationEndpoints(txMobility, rxMobility);
         auto pathLossDb{-rxInfo.txAntennaGain};
         auto rxAntennaGain{0.0};
         auto propagationGainDb{0.0};

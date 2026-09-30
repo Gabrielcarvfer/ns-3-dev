@@ -152,6 +152,26 @@ class MultiModelSpectrumChannel : public SpectrumChannel
     virtual void StartRx(const RxInfo& rxInfo);
 
     /**
+     * The endpoints the propagation models see for a link.
+     *
+     * Under wraparound one end of a link stands at an image of its node, and
+     * which end that is must be a property of the pair, not of the direction
+     * of the transmission: the site (the higher end; of two ends at one
+     * height, the one with the higher node id) stands at its image closest to
+     * the other end, which stays where its node is. A link that carries
+     * signals both ways then keeps one geometry, and what a model samples at
+     * an endpoint's position (the spatially consistent fields, the endpoint
+     * displacement of the consistency procedure) is sampled at one place.
+     *
+     * @param txMobility transmitter mobility, at its image closest to the receiver
+     * @param rxMobility receiver mobility
+     * @return the transmitter and receiver mobility for the propagation models
+     */
+    std::pair<Ptr<MobilityModel>, Ptr<MobilityModel>> PropagationEndpoints(
+        Ptr<MobilityModel> txMobility,
+        Ptr<MobilityModel> rxMobility) const;
+
+    /**
      * Data structure holding, for each TX SpectrumModel,  all the
      * converters to any RX SpectrumModel, and all the corresponding
      * SpectrumPhy instances.
