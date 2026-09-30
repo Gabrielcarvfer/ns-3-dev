@@ -47,6 +47,117 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
 
   public:
     /**
+     * Channel-delivery context marker. The spectrum channel sets this around
+     * the per-receiver compute it performs itself (deliveries consume results
+     * in LATER events, so deferred/asynchronous PSD production is safe
+     * there). Synchronous callers -- beam sweeps, initial association --
+     * never set it, and the deferred-PSD skip must not apply to them: they
+     * read the PSD immediately after this call returns.
+     *
+     * @param in true while inside the spectrum channel's compute loop
+     */
+    static void SetChannelDeliveryContext(bool in);
+
+    /**
+     * @return true while inside the spectrum channel's compute loop
+     * @see SetChannelDeliveryContext
+     */
+    static bool InChannelDeliveryContext();
+
+    /**
+     * Mark calls whose signal parameters are an exclusive per-receiver copy
+     * made by the spectrum channel (every delivery path, hooked or not), so
+     * the gain calculation may write the received PSD and channel matrix into
+     * them instead of deep-copying once more. Unlike the delivery context it
+     * says nothing about deferral.
+     *
+     * @param in true while such calls are being made.
+     */
+    static void SetExclusiveParamsContext(bool in);
+
+    /**
+     * @return true while the caller guarantees exclusive signal parameters.
+     * @see SetExclusiveParamsContext
+     */
+    static bool InExclusiveParamsContext();
+
+    /**
+     * Per-cluster Doppler phasor, identical to the one CalcBeamformingGain
+     * applies (TR 37.885 Sec. 6.2.3 spatial projection times 2*pi*t*f/c).
+     * Exposed so the GPU beam-sweep can bake the SAME Doppler into its
+     * per-cluster long-term terms and stay calibrated with the CPU path.
+     *
+     * @param channelMatrix the element channel (gives numCluster + node order)
+     * @param channelParams the cluster params (angles, alpha, D, node order)
+     * @param sSpeed velocity of the s (tx/gNB) node
+     * @param uSpeed velocity of the u (rx/UE) node
+     * @return per-cluster unit phasors exp(j*phase[c]); size = numCluster
+     */
+    PhasedArrayModel::ComplexVector ComputeClusterDoppler(
+        Ptr<const MatrixBasedChannelModel::ChannelMatrix> channelMatrix,
+        Ptr<const MatrixBasedChannelModel::ChannelParams> channelParams,
+        const Vector& sSpeed,
+        const Vector& uSpeed) const;
+
+    /**
+     * Beamforming capture context: lets a beamforming driver run any
+     * PSD-based ideal-beamforming algorithm twice -- once in Record mode,
+     * where every CalcRxPowerSpectralDensity call is captured (beam pair per
+     * link) instead of computed, and once in Replay mode, where each call
+     * returns a PSD whose Sum equals the power the GPU computed for that
+     * captured pair. The algorithm's own argmax / tie-break / BeamId logic
+     * then selects the winner unchanged, with no per-algorithm GPU code.
+     * Distinct from the channel-delivery context (data plane).
+     */
+    enum class BfCaptureMode
+    {
+        Off,
+        Record,
+        Replay
+    };
+
+    /// One captured beam-pair evaluation request (s = tx/gNB, u = rx/UE).
+    struct BfCaptureReq
+    {
+        Ptr<const PhasedArrayModel> sAnt; ///< tx antenna
+        Ptr<const PhasedArrayModel> uAnt; ///< rx antenna
+        Ptr<const MobilityModel> sMob;    ///< tx mobility
+        Ptr<const MobilityModel> uMob;    ///< rx mobility
+        size_t sBeam{0}; ///< index into BfCaptureSink::beams (tx template as CalcLongTerm reads it)
+        size_t uBeam{0}; ///< index into BfCaptureSink::beams (rx template, un-conjugated)
+        uint64_t sWHash{0}; ///< hash of the tx beam (dedup key)
+        uint64_t uWHash{0}; ///< hash of the rx beam (dedup key)
+        double power{0.0};  ///< filled by the flush: argmax-equivalent power
+    };
+
+    /// Per-epoch capture sink: requests grouped per beamforming task (link).
+    struct BfCaptureSink
+    {
+        std::vector<std::vector<BfCaptureReq>> perTask; ///< [task] -> requests in call order
+        /// Distinct beam vectors of the epoch, deduplicated by hash at record
+        /// time (copying both vectors into every request was the top
+        /// allocation site of a GPU run).
+        std::vector<PhasedArrayModel::ComplexVector> beams;
+        std::unordered_map<uint64_t, size_t> beamIdx; ///< beam hash -> index into beams
+        uint32_t curTask{0};                          ///< task being recorded / replayed
+        size_t cursor{0};                             ///< replay position within curTask
+        /// One reusable return object per epoch: the algorithms only read
+        /// Sum(psd) and discard it, so a deep Copy() per captured call
+        /// (~2 per candidate per task) is pure allocation churn.
+        Ptr<SpectrumSignalParameters> scratch;
+    };
+
+    /**
+     * Set (or clear, with mode Off) the beamforming capture context.
+     * @param sink the per-epoch sink (nullptr when mode is Off)
+     * @param mode Record, Replay or Off
+     */
+    static void SetBeamformingCaptureContext(BfCaptureSink* sink, BfCaptureMode mode);
+
+    /// @return the active beamforming capture mode
+    static BfCaptureMode GetBeamformingCaptureMode();
+
+    /**
      * Constructor
      */
     ThreeGppSpectrumPropagationLossModel();
@@ -69,6 +180,12 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
      * @param channel a pointer to an object implementing the MatrixBasedChannelModel interface
      */
     void SetChannelModel(Ptr<MatrixBasedChannelModel> channel);
+
+    /**
+     * Hand the channel's wraparound model to the channel model.
+     * @param wraparound the channel's wraparound model, or nullptr for none
+     */
+    void SetWraparoundModel(Ptr<WraparoundModel> wraparound) override;
 
     /**
      * Get the channel model object
@@ -111,8 +228,6 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
      * @param b second node mobility model
      * @param aPhasedArrayModel the antenna array of the first node
      * @param bPhasedArrayModel the antenna array of the second node
-     * @param aBeamformingVector the beamforming vector of the first node's array
-     * @param bBeamformingVector the beamforming vector of the second node's array
      * @return the received PSD
      */
     Ptr<SpectrumSignalParameters> DoCalcRxPowerSpectralDensity(
@@ -124,7 +239,63 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
         const PhasedArrayModel::ComplexVector& aBeamformingVector,
         const PhasedArrayModel::ComplexVector& bBeamformingVector) const override;
 
+    /**
+     * Wave evaluation: the channel model's batch refresh runs once for the
+     * wave, every link the wave touches is resolved (generated or updated) in
+     * wave order first, and only then is each request evaluated. The
+     * resolution order equals the per-call order, so the CPU model draws the
+     * same realizations; a GPU channel model can prepare all links in one
+     * dispatch between the two stages.
+     *
+     * @param wave The requests of one instant, in delivery order.
+     */
+    void CalcRxPowerSpectralDensityBatch(std::vector<ChannelEvalRequest>& wave) const override;
+
   protected:
+    /**
+     * Whether a link should be evaluated at all (a subclass may cull, e.g. by
+     * distance, and return a zero PSD without touching the channel model).
+     *
+     * @param a first node mobility model
+     * @param b second node mobility model
+     * @return true when the channel is evaluated for this pair
+     */
+    virtual bool ShouldEvaluate(Ptr<const MobilityModel> a, Ptr<const MobilityModel> b) const;
+
+    /**
+     * Whether the wave evaluation may resolve and evaluate links itself.
+     *
+     * That path calls the stages of this class directly, so it would bypass a
+     * subclass that changes the per-link evaluation by overriding
+     * DoCalcRxPowerSpectralDensity. Such a subclass gets the per-request path
+     * unless it overrides this to declare that ShouldEvaluate captures its
+     * change (a distance cut, for instance).
+     *
+     * @return true for this class itself; false for a subclass that does not override it
+     */
+    virtual bool BatchesLikePerCall() const;
+
+    /**
+     * Resolve the (channel matrix, channel params, direction) triple of a link
+     * through the per-antenna-pair eval-context cache, calling the channel
+     * model's GetChannel/GetParams on a miss.
+     *
+     * @param a first node mobility model
+     * @param b second node mobility model
+     * @param aPhasedArrayModel the antenna array of the first node
+     * @param bPhasedArrayModel the antenna array of the second node
+     * @param channelMatrix [out] the link's channel matrix
+     * @param channelParams [out] the link's channel params
+     * @param isReverse [out] whether the matrix is stored in the reverse direction
+     */
+    void ResolveEvalContext(Ptr<const MobilityModel> a,
+                            Ptr<const MobilityModel> b,
+                            Ptr<const PhasedArrayModel> aPhasedArrayModel,
+                            Ptr<const PhasedArrayModel> bPhasedArrayModel,
+                            Ptr<const MatrixBasedChannelModel::ChannelMatrix>& channelMatrix,
+                            Ptr<const MatrixBasedChannelModel::ChannelParams>& channelParams,
+                            bool& isReverse) const;
+
     /**
      * Data structure that stores the long term component for a tx-rx pair
      */
@@ -134,6 +305,19 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
             m_longTerm; //!< vector containing the long term component for each cluster
         Ptr<const MatrixBasedChannelModel::ChannelMatrix>
             m_channel; //!< pointer to the channel matrix used to compute the long term
+        //! Snapshot of m_channel->m_generatedTime at cache time. When the
+        //! mezzanine reuses the ChannelMatrix Ptr in place across periodic
+        //! refreshes (to avoid ~4 GB/tick allocation churn), the Ptr
+        //! identity stays constant but m_generatedTime advances. Storing
+        //! a snapshot here lets the update check see the change without
+        //! needing fresh Ptr identity.
+        Time m_capturedGeneratedTime;
+        //! Fingerprint of the channel matrix's contents at cache time. A
+        //! back-end that refills the matrix in place is expected to advance
+        //! m_generatedTime as well; the fingerprint catches a refill that did
+        //! not, which would otherwise serve the previous realization's long
+        //! term for as long as the stamp and the beams match.
+        uint64_t m_channelFingerprint{0};
         PhasedArrayModel::ComplexVector
             m_sW; //!< the beamforming vector for the node s used to compute the long term
         PhasedArrayModel::ComplexVector
@@ -157,10 +341,15 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
         Ptr<const MatrixBasedChannelModel::Complex3DVector> longTerm,
         Ptr<const MatrixBasedChannelModel::ChannelMatrix> channelMatrix,
         Ptr<const MatrixBasedChannelModel::ChannelParams> channelParams,
-        const PhasedArrayModel::ComplexVector& doppler,
+        PhasedArrayModel::ComplexVector doppler,
         const uint8_t numTxPorts,
         const uint8_t numRxPorts,
-        const bool isReverse);
+        const bool isReverse,
+        Ptr<MatrixBasedChannelModel> channelModel = nullptr,
+        uint64_t sWBeamHash = 0,
+        uint64_t uWBeamHash = 0,
+        bool scalarPsdOk = false,
+        const std::vector<double>* dopplerPhase = nullptr);
 
     /**
      * Get the operating frequency
@@ -175,8 +364,6 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
      * @param channelMatrix the channel matrix
      * @param aPhasedArrayModel the antenna array of the tx device
      * @param bPhasedArrayModel the antenna array of the rx device
-     * @param aBeamformingVector the beamforming vector of the tx device's array
-     * @param bBeamformingVector the beamforming vector of the rx device's array
      * @return vector containing the long term component for each cluster
      */
     Ptr<const MatrixBasedChannelModel::Complex3DVector> GetLongTerm(
@@ -190,8 +377,6 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
      * @param channelMatrix the channel matrix H
      * @param sAnt the pointer to the antenna of the s device
      * @param uAnt the pointer to the antenna of the u device
-     * @param sW the beamforming vector of the s device's antenna
-     * @param uW the beamforming vector of the u device's antenna
      * @return the long term component
      */
     Ptr<const MatrixBasedChannelModel::Complex3DVector> CalcLongTerm(
@@ -201,10 +386,14 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
         const PhasedArrayModel::ComplexVector& sW,
         const PhasedArrayModel::ComplexVector& uW) const;
 
+
     /**
-     * @brief Computes the beamforming gain and applies it to the TX PSD
+     * @brief Computes the beamforming gain and applies it to the TX PSD.
+     *        The long-term component is evaluated lazily: skipped entirely on GPU
+     *        cache hits (~75% of calls), saving ~0.66 us per hit.
      * @param params SpectrumSignalParameters holding TX PSD
-     * @param longTerm the long term component
+     * @param aPhasedArrayModel phased-array model of node a
+     * @param bPhasedArrayModel phased-array model of node b
      * @param channelMatrix the channel matrix structure
      * @param channelParams the channel params structure
      * @param sSpeed the speed of the first node
@@ -216,21 +405,54 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
      */
     Ptr<SpectrumSignalParameters> CalcBeamformingGain(
         Ptr<const SpectrumSignalParameters> params,
-        Ptr<const MatrixBasedChannelModel::Complex3DVector> longTerm,
+        Ptr<const PhasedArrayModel> aPhasedArrayModel,
+        Ptr<const PhasedArrayModel> bPhasedArrayModel,
         Ptr<const MatrixBasedChannelModel::ChannelMatrix> channelMatrix,
         Ptr<const MatrixBasedChannelModel::ChannelParams> channelParams,
         const Vector& sSpeed,
         const Vector& uSpeed,
         const uint8_t numTxPorts,
         const uint8_t numRxPorts,
-        const bool isReverse) const;
+        const bool isReverse,
+        const PhasedArrayModel::ComplexVector& aBeamformingVector,
+        const PhasedArrayModel::ComplexVector& bBeamformingVector) const;
 
     int64_t DoAssignStreams(int64_t stream) override;
 
     //! map containing the long-term components
     mutable std::unordered_map<uint64_t, Ptr<const LongTerm>> m_longTermMap;
+
+    /// Per-antenna-pair eval-context fast cache (see
+    /// DoCalcRxPowerSpectralDensity): avoids re-deriving the
+    /// (channelMatrix, channelParams, isReverse) triple -- node-id
+    /// aggregation walks, key computations and several hash-map
+    /// operations -- on every per-link evaluation when the link has not
+    /// refreshed since the previous one.
+    struct FastEvalCtx
+    {
+        Ptr<const MatrixBasedChannelModel::ChannelMatrix> mat; ///< cached matrix
+        Ptr<const MatrixBasedChannelModel::ChannelParams> par; ///< cached params
+        Time gen;       ///< matrix generatedTime at cache-fill time
+        bool isReverse; ///< cached orientation
+    };
+
+    /// Eval-context cache, keyed by (aAntennaId << 32 | bAntennaId).
+    mutable std::unordered_map<uint64_t, FastEvalCtx> m_evalCtxCache;
+    /// UpdatePeriod of the channel model: the age bound that expires
+    /// entries whose underlying objects the base-class per-link path
+    /// REPLACES on regeneration. -2 = not yet read; -1 = attribute absent
+    /// (fast path disabled).
+    mutable Time m_evalCtxMaxAge{Seconds(-2.0)};
+
     //! the model to generate the channel matrix
     Ptr<MatrixBasedChannelModel> m_channelModel;
+    /// Memoised Frequency attribute; the lookup is string-keyed and sat in
+    /// the per-evaluation Doppler path (~39M allocations measured).
+    mutable double m_frequencyHz{0.0};
+    mutable bool m_frequencyCached{false};
+    //! mutate input params in place in CalcBeamformingGain instead of deep-copying
+    //! (only safe when the spectrum channel passes exclusively-owned copies)
+    bool m_inPlaceParams{false};
 };
 } // namespace ns3
 

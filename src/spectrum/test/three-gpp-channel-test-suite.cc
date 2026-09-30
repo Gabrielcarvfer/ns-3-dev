@@ -3638,6 +3638,319 @@ ThreeGppChannelWrapAnglesTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * A channel model that hands back one fixed, already generated realization.
+ *
+ * It lets the CPU loss model evaluate the very channel another back-end
+ * produced, so that everything after generation, the contraction of elements
+ * onto ports and beams and the psd written from it, is compared between the
+ * two on the same realization.
+ */
+class FixedChannelModel : public ThreeGppChannelModel
+{
+  public:
+    Ptr<const ChannelMatrix> GetChannel(Ptr<const MobilityModel> aMob,
+                                        Ptr<const MobilityModel> bMob,
+                                        Ptr<const PhasedArrayModel> aAntenna,
+                                        Ptr<const PhasedArrayModel> bAntenna) override
+    {
+        return m_matrix;
+    }
+
+    Ptr<const ChannelParams> GetParams(Ptr<const MobilityModel> aMob,
+                                       Ptr<const MobilityModel> bMob) const override
+    {
+        return m_params;
+    }
+
+    Ptr<const ChannelMatrix> m_matrix; //!< the realization to hand back
+    Ptr<const ChannelParams> m_params; //!< its parameters
+};
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * A channel matrix refilled in place must not be served with the long term of
+ * its previous contents.
+ *
+ * The loss model caches the long term per link and beam pair and validates the
+ * entry against the matrix's generation stamp. A back-end that keeps the
+ * matrix object and refills it in place is expected to advance the stamp; if a
+ * refill does not, the stamp and the beams still match and the cache hands
+ * back the previous realization's long term for a whole update period, which
+ * is how the device's beam selection came to disagree with the delivered
+ * channel. The entry therefore also carries a fingerprint of the contents.
+ */
+class ThreeGppLongTermCacheRefillTest : public TestCase
+{
+  public:
+    ThreeGppLongTermCacheRefillTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppLongTermCacheRefillTest::ThreeGppLongTermCacheRefillTest()
+    : TestCase("A channel matrix refilled in place is not served with its previous long term")
+{
+}
+
+void
+ThreeGppLongTermCacheRefillTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto siteAnt = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(2),
+                                                                  "NumColumns",
+                                                                  UintegerValue(2));
+    auto termAnt = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(1),
+                                                                  "NumColumns",
+                                                                  UintegerValue(2));
+    auto siteMob = CreateObject<ConstantPositionMobilityModel>();
+    auto termMob = CreateObject<ConstantPositionMobilityModel>();
+    siteMob->SetPosition(Vector(0.0, 0.0, 25.0));
+    termMob->SetPosition(Vector(40.0, 20.0, 1.5));
+    auto siteNode = CreateObject<Node>();
+    auto termNode = CreateObject<Node>();
+    siteNode->AggregateObject(siteMob);
+    termNode->AggregateObject(termMob);
+    siteAnt->SetBeamformingVector(
+        siteAnt->GetBeamformingVector(Angles(termMob->GetPosition(), siteMob->GetPosition())));
+    termAnt->SetBeamformingVector(
+        termAnt->GetBeamformingVector(Angles(siteMob->GetPosition(), termMob->GetPosition())));
+
+    auto generator = CreateObject<ThreeGppChannelModel>();
+    generator->SetAttribute("Frequency", DoubleValue(4e9));
+    generator->SetAttribute("Scenario", StringValue("UMa"));
+    generator->SetAttribute("ChannelConditionModel",
+                            PointerValue(CreateObject<ThreeGppUmaChannelConditionModel>()));
+    auto drawn = generator->GetChannel(siteMob, termMob, siteAnt, termAnt);
+
+    // A model that keeps handing out the same matrix object.
+    auto fixed = CreateObject<FixedChannelModel>();
+    auto matrix = Create<ThreeGppChannelModel::ChannelMatrix>(*drawn);
+    fixed->m_matrix = matrix;
+    fixed->m_params = generator->GetParams(siteMob, termMob);
+    fixed->SetAttribute("Frequency", DoubleValue(4e9));
+    fixed->SetAttribute("Scenario", StringValue("UMa"));
+    auto splm = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    splm->SetChannelModel(fixed);
+
+    SpectrumValue5MhzFactory sf;
+    auto txPsd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+    auto evaluate = [&]() {
+        auto p = Create<SpectrumSignalParameters>();
+        p->psd = txPsd->Copy();
+        auto rx = splm->CalcRxPowerSpectralDensity(p,
+                                                   siteMob,
+                                                   termMob,
+                                                   siteAnt,
+                                                   termAnt,
+                                                   siteAnt->GetBeamformingVector(),
+                                                   termAnt->GetBeamformingVector());
+        return Sum(*rx->psd);
+    };
+    const double before = evaluate();
+    NS_TEST_ASSERT_MSG_GT(before, 0.0, "no power delivered before the refill");
+
+    // Refill in place: twice the field, and the stamp left alone, as a refill
+    // that forgot to advance it would.
+    auto& values = matrix->m_channel;
+    for (size_t r = 0; r < values.GetNumRows(); ++r)
+    {
+        for (size_t c = 0; c < values.GetNumCols(); ++c)
+        {
+            for (size_t pg = 0; pg < values.GetNumPages(); ++pg)
+            {
+                values(r, c, pg) *= 2.0;
+            }
+        }
+    }
+    const double after = evaluate();
+    NS_TEST_ASSERT_MSG_EQ_TOL(after,
+                              4.0 * before,
+                              1e-9 * 4.0 * before,
+                              "the delivered power did not follow the refilled matrix (cached "
+                              "long term served): "
+                                  << after << " against " << 4.0 * before);
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * Exposes the long-term computation of the loss model to a test.
+ */
+class LongTermExposer : public ThreeGppSpectrumPropagationLossModel
+{
+  public:
+    /// @copydoc ThreeGppSpectrumPropagationLossModel::CalcLongTerm
+    using ThreeGppSpectrumPropagationLossModel::CalcLongTerm;
+};
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * The long term of a ported array applies, to a port's k-th element, the beam
+ * vector's entry at that element's offset from the port's first element.
+ *
+ * With one row of elements per port that offset is k itself, and every ported
+ * layout the suite exercised so far was of that kind, so a computation that
+ * reads the first elemsPerPort entries verbatim passes them all. A port that
+ * spans several rows, the site array of the dense urban calibration, then has
+ * the first row's phases applied to every row: the beam decoheres and the link
+ * loses tens of dB. The reference here is the contract itself, written out
+ * from the array's own port-to-element mapping, on a layout where the two
+ * readings differ.
+ */
+class ThreeGppCalcLongTermPortOffsetTest : public TestCase
+{
+  public:
+    ThreeGppCalcLongTermPortOffsetTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppCalcLongTermPortOffsetTest::ThreeGppCalcLongTermPortOffsetTest()
+    : TestCase("Long term of a port spanning several rows takes the weights at the element offsets")
+{
+}
+
+void
+ThreeGppCalcLongTermPortOffsetTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+
+    // Eight elements per port, stacked in a column: the offsets are multiples
+    // of the column count, not consecutive.
+    auto siteAnt = CreateObjectWithAttributes<UniformPlanarArray>(
+        "NumRows",
+        UintegerValue(8),
+        "NumColumns",
+        UintegerValue(8),
+        "IsDualPolarized",
+        BooleanValue(true),
+        "NumVerticalPorts",
+        UintegerValue(1),
+        "NumHorizontalPorts",
+        UintegerValue(8),
+        "AntennaElement",
+        PointerValue(CreateObject<ThreeGppAntennaModel>()));
+    auto termAnt = CreateObjectWithAttributes<UniformPlanarArray>(
+        "NumRows",
+        UintegerValue(2),
+        "NumColumns",
+        UintegerValue(2),
+        "IsDualPolarized",
+        BooleanValue(true),
+        "NumVerticalPorts",
+        UintegerValue(1),
+        "NumHorizontalPorts",
+        UintegerValue(2),
+        "AntennaElement",
+        PointerValue(CreateObject<IsotropicAntennaModel>()));
+
+    auto siteMob = CreateObject<ConstantPositionMobilityModel>();
+    auto termMob = CreateObject<ConstantPositionMobilityModel>();
+    siteMob->SetPosition(Vector(0.0, 0.0, 25.0));
+    termMob->SetPosition(Vector(30.0, 15.0, 1.5));
+    auto siteNode = CreateObject<Node>();
+    auto termNode = CreateObject<Node>();
+    siteNode->AggregateObject(siteMob);
+    termNode->AggregateObject(termMob);
+
+    // Beams pointed at each other: the terminal sits well below the site, so
+    // the phase ramp down a column is not the ramp along a row.
+    const auto sW =
+        siteAnt->GetBeamformingVector(Angles(termMob->GetPosition(), siteMob->GetPosition()));
+    const auto uW =
+        termAnt->GetBeamformingVector(Angles(siteMob->GetPosition(), termMob->GetPosition()));
+
+    auto channelModel = CreateObject<ThreeGppChannelModel>();
+    channelModel->SetAttribute("Frequency", DoubleValue(4e9));
+    channelModel->SetAttribute("Scenario", StringValue("UMa"));
+    channelModel->SetAttribute("ChannelConditionModel",
+                               PointerValue(CreateObject<ThreeGppUmaChannelConditionModel>()));
+    auto matrix = channelModel->GetChannel(siteMob, termMob, siteAnt, termAnt);
+    const auto& h = matrix->m_channel;
+
+    auto lt = CreateObject<LongTermExposer>()->CalcLongTerm(matrix, siteAnt, termAnt, sW, uW);
+    NS_TEST_ASSERT_MSG_EQ(lt->GetNumRows(), termAnt->GetNumPorts(), "rows are not receive ports");
+    NS_TEST_ASSERT_MSG_EQ(lt->GetNumCols(),
+                          siteAnt->GetNumPorts(),
+                          "columns are not transmit ports");
+    NS_TEST_ASSERT_MSG_EQ(lt->GetNumPages(), h.GetNumPages(), "pages are not clusters");
+
+    // The contract, and the verbatim reading it is told apart from.
+    auto reference = [&](bool verbatim) {
+        MatrixBasedChannelModel::Complex3DVector ref(lt->GetNumRows(),
+                                                     lt->GetNumCols(),
+                                                     lt->GetNumPages());
+        for (uint16_t s = 0; s < siteAnt->GetNumPorts(); ++s)
+        {
+            for (uint16_t u = 0; u < termAnt->GetNumPorts(); ++u)
+            {
+                for (size_t c = 0; c < h.GetNumPages(); ++c)
+                {
+                    std::complex<double> acc{0.0, 0.0};
+                    for (size_t j = 0; j < siteAnt->GetNumElemsPerPort(); ++j)
+                    {
+                        const auto sIdx = siteAnt->ArrayIndexFromPortIndex(s, j);
+                        const auto sOff =
+                            verbatim ? j : sIdx - siteAnt->ArrayIndexFromPortIndex(s, 0);
+                        for (size_t k = 0; k < termAnt->GetNumElemsPerPort(); ++k)
+                        {
+                            const auto uIdx = termAnt->ArrayIndexFromPortIndex(u, k);
+                            const auto uOff =
+                                verbatim ? k : uIdx - termAnt->ArrayIndexFromPortIndex(u, 0);
+                            acc += uW[uOff] * h(uIdx, sIdx, c) * sW[sOff];
+                        }
+                    }
+                    ref(u, s, c) = acc;
+                }
+            }
+        }
+        return ref;
+    };
+    const auto want = reference(false);
+    const auto verbatim = reference(true);
+
+    double scale = 0.0;
+    double apart = 0.0;
+    for (size_t i = 0; i < want.GetSize(); ++i)
+    {
+        scale = std::max(scale, std::abs(want.GetValues()[i]));
+        apart = std::max(apart, std::abs(want.GetValues()[i] - verbatim.GetValues()[i]));
+    }
+    NS_TEST_ASSERT_MSG_GT(scale, 0.0, "the long term came out empty");
+    NS_TEST_ASSERT_MSG_GT(apart,
+                          0.1 * scale,
+                          "this layout does not tell the offset reading from the verbatim one");
+
+    for (size_t u = 0; u < want.GetNumRows(); ++u)
+    {
+        for (size_t s = 0; s < want.GetNumCols(); ++s)
+        {
+            for (size_t c = 0; c < want.GetNumPages(); ++c)
+            {
+                NS_TEST_ASSERT_MSG_EQ_TOL(std::abs((*lt)(u, s, c) - want(u, s, c)),
+                                          0.0,
+                                          1e-9 * scale,
+                                          "port (" << u << "," << s << ") cluster " << c << " is "
+                                                   << (*lt)(u, s, c) << " against " << want(u, s, c)
+                                                   << " from the port-to-element mapping");
+            }
+        }
+    }
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * A channel matrix is rebuilt when the parameters it was generated from are
  * replaced, also when the replacement happens at the instant the matrix was
  * built. The model used to compare generation times only, so parameters
@@ -3902,6 +4215,127 @@ ThreeGppWraparoundLinkGeometryTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * A wave of requests is evaluated as the per-request path would evaluate each
+ * of them, also for a subclass that changes the per-link evaluation. The wave
+ * path used to resolve and contract links itself, so a subclass overriding
+ * DoCalcRxPowerSpectralDensity (a distance cut, for instance) was bypassed and
+ * the links it removes were delivered at full power.
+ */
+class ThreeGppWaveSubclassTest : public TestCase
+{
+  public:
+    ThreeGppWaveSubclassTest();
+
+  private:
+    void DoRun() override;
+
+    /// A loss model that removes every link through the per-link evaluation.
+    class ZeroingModel : public ThreeGppSpectrumPropagationLossModel
+    {
+      private:
+        Ptr<SpectrumSignalParameters> DoCalcRxPowerSpectralDensity(
+            Ptr<const SpectrumSignalParameters> params,
+            Ptr<const MobilityModel> a,
+            Ptr<const MobilityModel> b,
+            Ptr<const PhasedArrayModel> aPhasedArrayModel,
+            Ptr<const PhasedArrayModel> bPhasedArrayModel,
+            const PhasedArrayModel::ComplexVector& aBeamformingVector,
+            const PhasedArrayModel::ComplexVector& bBeamformingVector) const override
+        {
+            auto rx = params->Copy();
+            *(rx->psd) = 0.0;
+            return rx;
+        }
+    };
+
+    /**
+     * Evaluate one link as a wave of one request.
+     * @param model the loss model
+     * @return the received power
+     */
+    double Evaluate(Ptr<ThreeGppSpectrumPropagationLossModel> model);
+};
+
+ThreeGppWaveSubclassTest::ThreeGppWaveSubclassTest()
+    : TestCase("Check that a wave honours a subclass's per-link evaluation")
+{
+}
+
+double
+ThreeGppWaveSubclassTest::Evaluate(Ptr<ThreeGppSpectrumPropagationLossModel> model)
+{
+    model->SetChannelModel(CreateObjectWithAttributes<ThreeGppChannelModel>(
+        "Frequency",
+        DoubleValue(3.5e9),
+        "Scenario",
+        StringValue("UMa"),
+        "ChannelConditionModel",
+        PointerValue(CreateObject<AlwaysLosChannelConditionModel>())));
+    auto makeEnd = [](const Vector& pos) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(pos);
+        node->AggregateObject(mob);
+        return mob;
+    };
+    auto makeAnt = []() {
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(2),
+                                                                  "NumColumns",
+                                                                  UintegerValue(2));
+        PhasedArrayModel::ComplexVector w(ant->GetNumElems());
+        for (size_t i = 0; i < w.GetSize(); ++i)
+        {
+            w[i] = 1.0 / std::sqrt(static_cast<double>(w.GetSize()));
+        }
+        ant->SetBeamformingVector(w);
+        return ant;
+    };
+    Bands bands;
+    for (int i = 0; i < 10; ++i)
+    {
+        BandInfo bi;
+        bi.fl = 3.5e9 + i * 180e3;
+        bi.fc = bi.fl + 90e3;
+        bi.fh = bi.fl + 180e3;
+        bands.push_back(bi);
+    }
+    ChannelEvalRequest req;
+    req.params = Create<SpectrumSignalParameters>();
+    req.params->psd = Create<SpectrumValue>(Create<SpectrumModel>(bands));
+    *(req.params->psd) = 1.0;
+    req.txMobility = makeEnd(Vector(0.0, 0.0, 25.0));
+    req.rxMobility = makeEnd(Vector(100.0, 0.0, 1.5));
+    auto txAnt = makeAnt();
+    auto rxAnt = makeAnt();
+    req.txAntenna = txAnt;
+    req.rxAntenna = rxAnt;
+    req.txBeamformingVector =
+        std::make_shared<const PhasedArrayModel::ComplexVector>(txAnt->GetBeamformingVector());
+    req.rxBeamformingVector =
+        std::make_shared<const PhasedArrayModel::ComplexVector>(rxAnt->GetBeamformingVector());
+    std::vector<ChannelEvalRequest> wave{req};
+    model->CalcRxPowerSpectralDensityBatch(wave);
+    return Sum(*wave[0].params->psd);
+}
+
+void
+ThreeGppWaveSubclassTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    NS_TEST_ASSERT_MSG_GT(Evaluate(CreateObject<ThreeGppSpectrumPropagationLossModel>()),
+                          0.0,
+                          "the base model delivered no power, the test is blind");
+    NS_TEST_ASSERT_MSG_EQ(Evaluate(CreateObject<ZeroingModel>()),
+                          0.0,
+                          "a wave bypassed the subclass's per-link evaluation");
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * The UMa NLOS and O2I zenith offset of departure, TR 38.901 Table 7.5-7,
  * carries a terminal-height term inside the exponent. The term vanishes for a
  * terminal at 1.5 m, so the test also places the terminal on an upper floor.
@@ -4097,6 +4531,10 @@ class ThreeGppChannelTestSuite : public TestSuite
 ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     : TestSuite("three-gpp-channel", Type::UNIT)
 {
+    // First: the port-to-element contract every ported evaluation, on the CPU
+    // or on a device, is checked against further down.
+    AddTestCase(new ThreeGppCalcLongTermPortOffsetTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppLongTermCacheRefillTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppChannelWrapAnglesTest(), TestCase::Duration::QUICK);
     AddTestCase(
         new ThreeGppChannelConsistencyTest(ChannelCondition::LosConditionValue::LOS, 30, 4e9),
@@ -4183,6 +4621,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppXprDistributionTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppChannelMatrixRegenerationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppWraparoundLinkGeometryTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppWaveSubclassTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppSpectrumPropagationLossModelTest(4, 4, 1, 1),
                 TestCase::Duration::QUICK);
 
