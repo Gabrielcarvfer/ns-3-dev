@@ -1,0 +1,310 @@
+/*
+ * Copyright (c) 2026 Centre Tecnologic de Telecomunicacions de Catalunya (CTTC)
+ *
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#ifndef SLS_CHAN_DATA_PLANE_H
+#define SLS_CHAN_DATA_PLANE_H
+
+#include <array>
+#include <complex>
+#include <cstdint>
+#include <vector>
+
+namespace ns3
+{
+
+/**
+ * @ingroup spectrum
+ *
+ * Device-side data plane of the mezzanine channel: the per-slot contract
+ * (resident element channels, long-term slots, the deferred spectrum
+ * kernel and its resident output waves), the interference covariance
+ * batch and the ideal-beamforming pair sweep. The WebGPU back-end
+ * (SlsChanWgpu) implements it on the Dawn device; the CUDA back-end
+ * (SlsChanCuda) implements it on the device that cu3gppchan generates
+ * into, so an Aerial-generated channel never round-trips through the
+ * host between generation and consumption.
+ *
+ * Every offset is in bytes unless a name says otherwise; every complex
+ * value is interleaved f32 (re, im).
+ */
+class SlsChanDataPlane
+{
+  public:
+    virtual ~SlsChanDataPlane() = default;
+
+    /// One device-to-device region copy assembling a resident interferer H
+    /// into the covariance input buffer (byte units, 4-byte aligned).
+    struct CovCopySpec
+    {
+        uint64_t waveId;    ///< source wave buffer (from deferredContract)
+        uint64_t srcOffset; ///< byte offset inside the wave buffer
+        uint64_t dstOffset; ///< byte offset inside the assembled chan buffer
+        uint64_t bytes;     ///< region length
+    };
+
+    /// One resident-H slab to read back on demand (byte units).
+    struct SlabReadSpec
+    {
+        uint64_t waveId;    ///< source wave
+        uint64_t srcOffset; ///< offset inside the wave
+        uint64_t bytes;     ///< slab length
+    };
+
+    /**
+     * Element-channel slot filled from a channel the generator left on
+     * the device (no host payload): the back-end gathers the link's
+     * per-tap element matrix straight into the channel ring, permuting the
+     * generator's element order into ns-3's. Only back-ends that share a
+     * device with the generator accept these (see supportsDeviceChanSources).
+     */
+    struct ChanSlotSource
+    {
+        uint64_t dstOffset{0}; ///< byte offset of the slot in the channel ring
+        uint32_t cell{0};      ///< generator cell index
+        uint32_t ut{0};        ///< generator UT index
+        uint32_t nTaps{0};     ///< pages to gather
+        uint32_t uE{0};        ///< UE elements (ns-3 order rows)
+        uint32_t sE{0};        ///< BS elements (ns-3 order cols)
+        uint32_t uRows{0};     ///< UE panel rows
+        uint32_t uCols{0};     ///< UE panel cols
+        uint32_t uPols{0};     ///< UE polarizations
+        uint32_t sRows{0};     ///< BS panel rows
+        uint32_t sCols{0};     ///< BS panel cols
+        uint32_t sPols{0};     ///< BS polarizations
+    };
+
+    /// @return capacity of the element-channel ring in ELEMENTS (0 = no device)
+    virtual uint64_t chanRingCapElems() = 0;
+
+    /// @return largest storage binding the device accepts, in bytes (0 = unknown)
+    virtual uint64_t getMaxStorageBufferBindingSize() const = 0;
+
+    /// @return byte capacity of the LT cache (0 until first use)
+    virtual uint64_t ltCacheBytes() const = 0;
+
+    /// @return true when ltGenDispatch accepts ChanSlotSource entries
+    virtual bool supportsDeviceChanSources() const
+    {
+        return false;
+    }
+
+    /**
+     * LT generation on directory miss: upload (or gather) NEW element-channel
+     * slots into the resident channel ring, then one lt_gen dispatch writes
+     * the requested LT slots in the LT cache, queue-ordered before any
+     * subsequent deferredContract dispatch reads them.
+     *
+     * @param chanUpOffsets byte offsets of channel slots to upload
+     * @param chanUpLens element counts per upload
+     * @param chanUpArena concatenated upload payload
+     * @param meta 12 u32s per request (see lt_gen_kernel)
+     * @param maps port-element index tables (wave-local, offsets in meta)
+     * @param weights conj'd u templates + s templates (wave-local)
+     * @param nReq requests in meta
+     * @param maxClus dispatch cluster bound (>= every request's nClus)
+     * @param devSources slots gathered from the generator's device buffers
+     * @return false when the dispatch could not run (caller must CPU-fill)
+     */
+    virtual bool ltGenDispatch(const std::vector<uint64_t>& chanUpOffsets,
+                               const std::vector<uint32_t>& chanUpLens,
+                               const std::vector<std::complex<float>>& chanUpArena,
+                               const std::vector<uint32_t>& meta,
+                               const std::vector<uint32_t>& maps,
+                               const std::vector<std::complex<float>>& weights,
+                               uint32_t nReq,
+                               uint32_t maxClus,
+                               const std::vector<ChanSlotSource>* devSources = nullptr) = 0;
+
+    /**
+     * Materialise long-term slots straight from the resident ray parameters
+     * of the last refresh (lt_ray_kernel), without an element channel.
+     * @param metaMaps 16 u32s per request followed by the port-element maps
+     * @param weights conj'd u templates + s templates (wave-local)
+     * @param links [lspReadIdx, cid, uid, 0] per distinct link; meta[14] indexes it
+     * @param nReq requests in metaMaps
+     * @param maxPages dispatch page bound (>= every request's overall clusters)
+     * @param maxPp dispatch port-pair bound (>= every request's uPorts*sPorts)
+     * @param nRays rays per cluster of the realisation
+     * @return false when the dispatch could not run (caller must CPU-fill)
+     */
+    virtual bool ltRayDispatch(const std::vector<uint32_t>& metaMaps,
+                               const std::vector<std::complex<float>>& weights,
+                               const std::vector<uint32_t>& links,
+                               uint32_t nReq,
+                               uint32_t maxPages,
+                               uint32_t maxPp,
+                               uint32_t nRays)
+    {
+        return false;
+    }
+
+    /// @return how many distinct links one ltRayDispatch may carry (0 = no GPU)
+    virtual uint32_t ltRayMaxLinks()
+    {
+        return 0;
+    }
+
+    /**
+     * Upload new long-term entries into the persistent LT cache.
+     * @param offsets per-entry byte offsets into the LT cache
+     * @param lens per-entry element counts
+     * @param arena concatenated payloads
+     * @return false when the cache buffer cannot be created
+     */
+    virtual bool uploadLtSlotsFlat(const std::vector<uint64_t>& offsets,
+                                   const std::vector<uint32_t>& lens,
+                                   const std::vector<std::complex<float>>& arena) = 0;
+
+    /**
+     * Rare-path readback of LT cache slots.
+     * @param offsets per-slot byte offsets
+     * @param bytes per-slot lengths
+     * @param out concatenated payloads in request order
+     * @return true on success
+     */
+    virtual bool readLtSlots(const std::vector<uint64_t>& offsets,
+                             const std::vector<uint64_t>& bytes,
+                             std::vector<std::complex<float>>& out) = 0;
+
+    /**
+     * Deferred flush contraction: one dispatch for a wave of independent
+     * LT x delay-phasor contractions with per-request cluster counts.
+     *
+     * @param nReq requests
+     * @param numRb resource blocks (uniform)
+     * @param rxtx rx*tx port product (uniform)
+     * @param meta per-request {ltOff, dtOff, nCluster | nRx<<16, hOff} in complex units
+     * @param ltFlat concatenated longTermT per request (ignored when ltResident)
+     * @param delayFlat per-cluster (frac(f0*d), d) pairs
+     * @param dopFlat per-cluster eval-time Doppler phasors
+     * @param rbFreqs RB centre frequencies as offsets from f0
+     * @param svitFlat per-request per-RB sqrtVit
+     * @param hOut receives the H wave (or a 256 B probe when skipReadback)
+     * @param waveIdOut id of the resident output wave (0 = not retained)
+     * @param skipReadback keep H on the device
+     * @param ltResident read LT from the LT cache at absolute offsets
+     * @param psdOut when set, the in-kernel no-precoding PSD per (req, rb)
+     * @return true on success (false: caller falls back)
+     */
+    virtual bool deferredContract(uint32_t nReq,
+                                  uint32_t numRb,
+                                  uint32_t rxtx,
+                                  const std::vector<std::array<uint32_t, 4>>& meta,
+                                  const std::vector<std::complex<float>>& ltFlat,
+                                  const std::vector<float>& delayFlat,
+                                  const std::vector<std::complex<float>>& dopFlat,
+                                  const std::vector<float>& rbFreqs,
+                                  const std::vector<float>& svitFlat,
+                                  std::vector<std::complex<float>>& hOut,
+                                  uint64_t* waveIdOut = nullptr,
+                                  bool skipReadback = false,
+                                  bool ltResident = false,
+                                  std::vector<float>* psdOut = nullptr) = 0;
+
+    /**
+     * @param waveId id returned by deferredContract
+     * @return true while the wave buffer is resident
+     */
+    virtual bool isWaveAlive(uint64_t waveId) const = 0;
+
+    /**
+     * The waves that a dispatch keeping @p outBytes of output resident would
+     * evict from the wave pool, so that the caller can read back what is
+     * still needed from them first.
+     *
+     * @param outBytes bytes of resident output of the next dispatch
+     * @return the ids of the waves it would evict, oldest first
+     */
+    virtual std::vector<uint64_t> wavesEvictedBy(uint64_t outBytes) const
+    {
+        return {};
+    }
+
+    /**
+     * Batched on-demand readback of resident H slabs.
+     * @param slabs slabs to fetch (any evicted wave fails the whole call)
+     * @param out receives the concatenated slab payloads in request order
+     * @return true on success
+     */
+    virtual bool readWaveSlabs(const std::vector<SlabReadSpec>& slabs,
+                               std::vector<std::complex<float>>& out) = 0;
+
+    /**
+     * Covariance batch fed from resident H waves (device-side assembly).
+     * @param copies region copies building the flattened channel input
+     * @param chanBytes total bytes of the assembled channel input
+     * @param desc per-chunk [complex offset, interferer count] pairs
+     * @param noiseFlat per-chunk per-RB noise
+     * @param nChunks receivers in the batch
+     * @param nRxPorts rows of each H
+     * @param nTxPorts cols of each H
+     * @param nRb resource blocks
+     * @return per-chunk covariances as interleaved f32 (empty on failure)
+     */
+    virtual std::vector<float> computeInterfCovBatchResident(const std::vector<CovCopySpec>& copies,
+                                                             uint64_t chanBytes,
+                                                             const std::vector<uint32_t>& desc,
+                                                             const std::vector<float>& noiseFlat,
+                                                             uint32_t nChunks,
+                                                             uint32_t nRxPorts,
+                                                             uint32_t nTxPorts,
+                                                             uint32_t nRb) = 0;
+
+    /**
+     * Single-receiver covariance from host-packed interferer channels.
+     * @param chanFlat interferer channels, interleaved f32
+     * @param noisePerRb per-RB noise
+     * @param nRxPorts rows of each H
+     * @param nTxPorts cols of each H
+     * @param nRb resource blocks
+     * @param nInterferers interferers in chanFlat
+     * @return covariance [nRxPorts x nRxPorts x nRb] interleaved f32 (empty on failure)
+     */
+    virtual std::vector<float> computeInterfCov(const std::vector<float>& chanFlat,
+                                                const std::vector<float>& noisePerRb,
+                                                uint32_t nRxPorts,
+                                                uint32_t nTxPorts,
+                                                uint32_t nRb,
+                                                uint32_t nInterferers) = 0;
+
+    /**
+     * Ideal-beamforming pair sweep: power(pair, txBeam, rxBeam) from
+     * element-level cluster channels, per-cluster Doppler included.
+     * @param nPairs links
+     * @param nTx tx beams
+     * @param nRx rx beams
+     * @param numRb resource blocks
+     * @param sElems BS elements
+     * @param uElems UE elements
+     * @param uPorts UE ports (incoherent sum)
+     * @param meta per pair (hOff, dOff, nClus, 0) in complex units
+     * @param hFlat element channels [hOff + c*uE*sE + u + uE*s]
+     * @param delayFlat per-cluster (frac(f0*d), d)
+     * @param rbfRel RB centre frequencies as offsets from f0
+     * @param txwFlat tx weights [bt*sE + e]
+     * @param rxwFlat rx weights [br*uE + e], pre-conjugated
+     * @param dopFlat per-cluster Doppler phasors, parallel to delayFlat
+     * @return powers [(p*nTx + bt)*nRx + br] (empty on failure)
+     */
+    virtual std::vector<float> pairSweep(uint32_t nPairs,
+                                         uint32_t nTx,
+                                         uint32_t nRx,
+                                         uint32_t numRb,
+                                         uint32_t sElems,
+                                         uint32_t uElems,
+                                         uint32_t uPorts,
+                                         const std::vector<std::array<uint32_t, 4>>& meta,
+                                         const std::vector<std::complex<float>>& hFlat,
+                                         const std::vector<float>& delayFlat,
+                                         const std::vector<float>& rbfRel,
+                                         const std::vector<std::complex<float>>& txwFlat,
+                                         const std::vector<std::complex<float>>& rxwFlat,
+                                         const std::vector<std::complex<float>>& dopFlat) = 0;
+};
+
+} // namespace ns3
+
+#endif // SLS_CHAN_DATA_PLANE_H

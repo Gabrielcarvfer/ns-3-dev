@@ -10,6 +10,12 @@
  */
 #include "three-gpp-channel-model.h"
 
+#include "sls-phase-timer.h"
+
+#ifdef NS3_WEBGPU
+#include "three-gpp-channel-model-wgpu.h"
+#endif
+
 #include "ns3/boolean.h"
 #include "ns3/double.h"
 #include "ns3/geocentric-constant-position-mobility-model.h"
@@ -27,6 +33,7 @@
 #include "ns3/uinteger.h"
 
 #include <algorithm>
+#include <fstream>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -1171,6 +1178,8 @@ static const std::unordered_map<int, double> cNlosTableTheta = {
 };
 
 ThreeGppChannelModel::ThreeGppChannelModel()
+    : m_useGpu(false),
+      m_lastBatchTime(Time::Min())
 {
     NS_LOG_FUNCTION(this);
     m_uniformRv = CreateObject<UniformRandomVariable>();
@@ -1182,8 +1191,15 @@ ThreeGppChannelModel::ThreeGppChannelModel()
     m_normalRv->SetAttribute("Variance", DoubleValue(1.0));
 }
 
+// Destructor defined out-of-line so std::unique_ptr<SlsChanWgpu>'s
+// destructor sees the complete type. Required because m_gpu is forward-
+// declared in the header.
 ThreeGppChannelModel::~ThreeGppChannelModel()
 {
+#ifdef NS3_WEBGPU
+    delete static_cast<::SlsChanWgpu*>(m_gpu);
+    m_gpu = nullptr;
+#endif
     NS_LOG_FUNCTION(this);
 }
 
@@ -2644,11 +2660,17 @@ ThreeGppChannelModel::GetChannel(Ptr<const MobilityModel> aMob,
                                  Ptr<const PhasedArrayModel> aAntenna,
                                  Ptr<const PhasedArrayModel> bAntenna)
 {
+    SLS_PHASE_SCOPE("ThreeGppChannelModel::GetChannel");
     NS_LOG_FUNCTION(this);
 
     // Compute the channel params key. The key is reciprocal, i.e., key (a, b) = key (b, a)
     const uint64_t channelParamsKey =
         GetKey(aMob->GetObject<Node>()->GetId(), bMob->GetObject<Node>()->GetId());
+    // Stash the endpoints so a later `EnsureBatchFresh` can find them
+    // without having to round-trip back through this call site. We
+    // overwrite unconditionally -- the antenna pointer can legitimately
+    // change between calls (e.g. nr's initial association swap).
+    m_linkEndpoints[channelParamsKey] = {aMob, bMob, aAntenna, bAntenna};
     // retrieve the channel condition
     const Ptr<const ChannelCondition> condition =
         m_channelConditionModel->GetChannelCondition(aMob, bMob);
@@ -2673,6 +2695,13 @@ ThreeGppChannelModel::GetChannel(Ptr<const MobilityModel> aMob,
                                                                       bMobOrdered,
                                                                       aAntenna,
                                                                       bAntenna));
+#ifdef NS3_3GPP_CALIBRATION_TRACE
+        LogParamRow("cpu-gen",
+                    condition,
+                    aMobOrdered->GetObject<Node>()->GetId(),
+                    bMobOrdered->GetObject<Node>()->GetId(),
+                    m_channelParamsMap.find(channelParamsKey)->second);
+#endif
     }
     else
     {
@@ -2682,6 +2711,13 @@ ThreeGppChannelModel::GetChannel(Ptr<const MobilityModel> aMob,
         {
             NS_LOG_DEBUG("Update the channel parameters using consistency procedure");
             UpdateChannelParameters(it->second, condition, aMob, bMob);
+#ifdef NS3_3GPP_CALIBRATION_TRACE
+            LogParamRow("cpu-upd",
+                        condition,
+                        aMobOrdered->GetObject<Node>()->GetId(),
+                        bMobOrdered->GetObject<Node>()->GetId(),
+                        it->second);
+#endif
         }
         else
         {
@@ -2955,6 +2991,441 @@ ThreeGppChannelModel::GenerateLSPs(Ptr<const ChannelCondition> channelCondition,
     return lsps;
 }
 
+std::vector<uint64_t>
+ThreeGppChannelModel::CollectDirtyLinks() const
+{
+    NS_LOG_FUNCTION(this);
+
+    std::vector<uint64_t> dirty;
+    dirty.reserve(m_linkEndpoints.size());
+
+    for (const auto& [key, ep] : m_linkEndpoints)
+    {
+        // We can't refresh a link we've never observed in `GetChannel`,
+        // because we wouldn't know which mobility/antenna pair belongs
+        // to it. Such links are auto-skipped because they're not in
+        // `m_linkEndpoints` to begin with.
+        NS_ASSERT(ep.aMob && ep.bMob && ep.aAntenna && ep.bAntenna);
+
+        const Ptr<const ChannelCondition> condition =
+            m_channelConditionModel->GetChannelCondition(ep.aMob, ep.bMob);
+
+        // Case 1: link doesn't exist yet, or the LOS/O2I condition changed,
+        // or the endpoint displacement exceeded the consistency step.
+        if (NewChannelParamsNeeded(key, condition, ep.aMob, ep.bMob))
+        {
+            dirty.push_back(key);
+            continue;
+        }
+
+        // Case 2: link exists, but the spatial-consistency update window
+        // has elapsed -- Procedure A update.
+        const auto it = m_channelParamsMap.find(key);
+        if (it != m_channelParamsMap.end() && ChannelUpdateNeeded(it->second, ep.aMob, ep.bMob))
+        {
+            dirty.push_back(key);
+        }
+    }
+
+    return dirty;
+}
+
+void
+ThreeGppChannelModel::EnsureBatchFresh()
+{
+    NS_LOG_FUNCTION(this);
+
+#ifndef NS3_3GPP_GPU
+    // GPU back-end disabled at compile time -- every link falls through
+    // to the per-call CPU regeneration in GetChannel.
+    return;
+#else
+    if (!m_useGpu)
+    {
+        // GPU back-end available but the user hasn't opted in.
+        return;
+    }
+
+    // De-dup against repeated calls within the same Simulator::Now() tick.
+    // Multiple TX->RX evaluations inside the same time step share the batch.
+    const Time now = Simulator::Now();
+    if (m_lastBatchTime == now)
+    {
+        return;
+    }
+
+    // Staleness gate: links only become dirty on update-period boundaries
+    // (param regeneration, procedure-A windows, condition-cache refreshes
+    // all run on >= m_updatePeriod cadences), so the O(nLinks)
+    // CollectDirtyLinks walk -- one condition-model lookup per tracked
+    // link -- does not need to run on every new tick. With a zero update
+    // period (static channels) fall back to a 100 ms walk cadence so
+    // condition flips still reach the batch path eventually; anything
+    // missed in between is regenerated correctly (just per-link, without
+    // batching) by GetChannel's own staleness check.
+    const Time walkPeriod = m_updatePeriod.IsZero() ? MilliSeconds(100) : m_updatePeriod;
+    if (m_lastDirtyWalkTime >= Time(0) && now < m_lastDirtyWalkTime + walkPeriod)
+    {
+        m_lastBatchTime = now;
+        return;
+    }
+    m_lastDirtyWalkTime = now;
+
+    // Phase 1.b -- find every link in the cache (or about to be in it)
+    // whose params are stale and would be regenerated by the next
+    // `GetChannel` call. If none, there's nothing to batch and we can
+    // return cleanly.
+    const std::vector<uint64_t> dirty = CollectDirtyLinks();
+    NS_LOG_DEBUG("EnsureBatchFresh: " << dirty.size() << " dirty link(s) out of "
+                                      << m_linkEndpoints.size() << " tracked");
+    if (!dirty.empty())
+    {
+        // Phase 1.c -- run the GPU pipeline for these links and stash the
+        // resulting LSPs so the next per-link `GetChannel` call can
+        // consume them via `GenerateOrFetchLSPs` instead of drawing
+        // fresh on the CPU.
+        RunGpuLspBatch(dirty);
+    }
+
+    m_lastBatchTime = now;
+#endif
+}
+
+ThreeGppChannelModel::LargeScaleParameters
+ThreeGppChannelModel::GenerateOrFetchLSPs(uint64_t channelParamsKey,
+                                          Ptr<const ChannelCondition> channelCondition,
+                                          Ptr<const ParamsTable> table3gpp,
+                                          Ptr<const MobilityModel> siteMob,
+                                          Ptr<const MobilityModel> termMob) const
+{
+    NS_LOG_FUNCTION(this);
+    const auto it = m_gpuLspCache.find(channelParamsKey);
+    if (it != m_gpuLspCache.end())
+    {
+        LargeScaleParameters lsps = it->second;
+        m_gpuLspCache.erase(it);
+        NS_LOG_DEBUG("LSP cache HIT for key " << channelParamsKey << " -- using GPU-computed LSPs");
+        return lsps;
+    }
+    return GenerateLSPs(channelCondition, table3gpp, siteMob, termMob);
+}
+
+void
+ThreeGppChannelModel::RunGpuLspBatch(const std::vector<uint64_t>& dirty)
+{
+#ifndef NS3_WEBGPU
+    // Built without the WebGPU back-end: nothing to batch, stay on the CPU.
+    m_useGpu = false;
+    return;
+#else
+    NS_LOG_FUNCTION(this << dirty.size());
+    NS_ASSERT(!dirty.empty());
+
+
+    // Lazy-create the GPU pipeline on first use. The constructor talks to
+    // the WGPU runtime (adapter + device), which is non-trivial work we
+    // only want to pay once. If the device isn't available (no GPU, no
+    // permission, missing shader file, ...) the constructor throws --
+    // catch and silently fall back to the CPU path for the rest of the
+    // simulation rather than abort.
+    if (!m_gpu)
+    {
+        NS_LOG_INFO("Creating SlsChanWgpu instance for GPU batch back-end");
+        try
+        {
+            m_gpu = new ::SlsChanWgpu();
+        }
+        catch (const std::exception& e)
+        {
+            NS_LOG_WARN("SlsChanWgpu construction failed (" << e.what()
+                                                            << "); falling back to CPU path");
+            m_useGpu = false;
+            return;
+        }
+    }
+    auto* gpu = static_cast<::SlsChanWgpu*>(m_gpu);
+
+    // Step 1 -- partition the dirty links' endpoints into cells (lower id)
+    // and UTs (higher id). The same node may appear in multiple links;
+    // dedup by node id so we run the GPU pipeline over the unique union.
+    std::map<uint32_t, Ptr<const MobilityModel>> cellMobById;
+    std::map<uint32_t, Ptr<const MobilityModel>> utMobById;
+    for (uint64_t key : dirty)
+    {
+        const auto epIt = m_linkEndpoints.find(key);
+        NS_ASSERT(epIt != m_linkEndpoints.end());
+        const auto& ep = epIt->second;
+        const uint32_t aId = ep.aMob->GetObject<Node>()->GetId();
+        const uint32_t bId = ep.bMob->GetObject<Node>()->GetId();
+        if (aId < bId)
+        {
+            cellMobById[aId] = ep.aMob;
+            utMobById[bId] = ep.bMob;
+        }
+        else
+        {
+            cellMobById[bId] = ep.bMob;
+            utMobById[aId] = ep.aMob;
+        }
+    }
+
+    if (cellMobById.empty() || utMobById.empty())
+    {
+        NS_LOG_WARN("RunGpuLspBatch: empty cell or UT set after partition; skipping");
+        return;
+    }
+
+    // Step 2 -- build flat CellParam / UtParam vectors and an idx map for
+    // the slice lookup afterwards.
+    std::vector<CellParam> cells;
+    std::vector<UtParam> uts;
+    std::unordered_map<uint32_t, uint32_t> cellIdToIdx;
+    std::unordered_map<uint32_t, uint32_t> utIdToIdx;
+    cells.reserve(cellMobById.size());
+    uts.reserve(utMobById.size());
+
+    double minX = std::numeric_limits<double>::infinity();
+    double maxX = -std::numeric_limits<double>::infinity();
+    double minY = std::numeric_limits<double>::infinity();
+    double maxY = -std::numeric_limits<double>::infinity();
+
+    uint32_t cellIdx = 0;
+    for (const auto& [nodeId, mob] : cellMobById)
+    {
+        const Vector p = mob->GetPosition();
+        CellParam c{};
+        c.cid = cellIdx;
+        c.siteId = cellIdx;
+        c.loc[0] = static_cast<float>(p.x);
+        c.loc[1] = static_cast<float>(p.y);
+        c.loc[2] = static_cast<float>(p.z);
+        c.antPanelIdx = 0;
+        // Reasonable default boresight pattern; antenna pattern integration
+        // is a separate Phase. theta_tilt = 102 deg (12 deg downtilt from
+        // 90 deg horizon), phi/zeta = 0.
+        c.antPanelOrientation[0] = static_cast<float>(102.0 * M_PI / 180.0);
+        c.antPanelOrientation[1] = 0.0f;
+        c.antPanelOrientation[2] = 0.0f;
+        c.monostaticInd = 0;
+        c.secondAntPanelIdx = 0;
+        c.secondAntPanelOrientation[0] = 0.0f;
+        c.secondAntPanelOrientation[1] = 0.0f;
+        c.secondAntPanelOrientation[2] = 0.0f;
+        cellIdToIdx[nodeId] = cellIdx;
+        cells.push_back(c);
+
+        minX = std::min(minX, p.x);
+        maxX = std::max(maxX, p.x);
+        minY = std::min(minY, p.y);
+        maxY = std::max(maxY, p.y);
+        cellIdx++;
+    }
+
+    // Look at each UT's O2I state across all the dirty links that touch
+    // it. If ANY of those links reports the UT as indoor, mark the UT
+    // indoor for the GPU -- the GPU's per-UT outdoor_ind is global to
+    // the link batch, not per-link, so we have to collapse the choice.
+    std::unordered_map<uint32_t, bool> utIsIndoor;
+    for (uint64_t key : dirty)
+    {
+        const auto& ep = m_linkEndpoints.find(key)->second;
+        const uint32_t aId = ep.aMob->GetObject<Node>()->GetId();
+        const uint32_t bId = ep.bMob->GetObject<Node>()->GetId();
+        const uint32_t utId = std::max(aId, bId);
+        auto cond = m_channelConditionModel->GetChannelCondition(ep.aMob, ep.bMob);
+        const bool indoor = cond->GetO2iCondition() == ChannelCondition::O2I;
+        // Latch indoor=true wins.
+        utIsIndoor[utId] = utIsIndoor[utId] || indoor;
+    }
+
+    uint32_t utIdx = 0;
+    for (const auto& [nodeId, mob] : utMobById)
+    {
+        const Vector p = mob->GetPosition();
+        const bool indoor = utIsIndoor.count(nodeId) ? utIsIndoor[nodeId] : false;
+        UtParam u{};
+        u.loc.x = static_cast<float>(p.x);
+        u.loc.y = static_cast<float>(p.y);
+        u.loc.z = static_cast<float>(p.z);
+        u.loc._p = 0;
+        u.d_2d_in = indoor ? 10.0f : 0.0f; // 10 m indoor penetration default
+        u.outdoor_ind = indoor ? 0u : 1u;
+        u.o2i_penetration_loss = 0.0f; // ns-3 propagation loss model handles penetration
+        u._p = 0;
+        utIdToIdx[nodeId] = utIdx;
+        uts.push_back(u);
+
+        minX = std::min(minX, p.x);
+        maxX = std::max(maxX, p.x);
+        minY = std::min(minY, p.y);
+        maxY = std::max(maxY, p.y);
+        utIdx++;
+    }
+
+    const uint32_t nSite = static_cast<uint32_t>(cells.size());
+    const uint32_t nUT = static_cast<uint32_t>(uts.size());
+    NS_LOG_INFO("RunGpuLspBatch: " << nSite << " cells, " << nUT << " UTs, " << dirty.size()
+                                   << " dirty links");
+
+    // Pad area bounds by 3x the largest correlation distance so the CRN
+    // grid covers every link even at the deployment edges (the kernels
+    // bilinear-sample the grid at (x,y) so out-of-bounds reads break).
+    const float pad = 200.0f;
+    const float fMaxX = static_cast<float>(maxX) + pad;
+    const float fMinX = static_cast<float>(minX) - pad;
+    const float fMaxY = static_cast<float>(maxY) + pad;
+    const float fMinY = static_cast<float>(minY) - pad;
+
+    // Step 2.5 -- figure out the system-level config. Two pieces matter:
+    //
+    //   - scenario: map ns-3's `m_scenario` string to the GPU's u32 enum.
+    //   - forceLosOutdoor: ns-3's ChannelConditionModel has already
+    //     decided each link's LOS state. The GPU has its own
+    //     LOS-probability formulas in `cal_los_prob` and will happily
+    //     disagree if we don't override. If every dirty link agrees on
+    //     LOS (or every link agrees on NLOS), we can tell the GPU to
+    //     force that verdict; otherwise we leave the formula in place
+    //     and accept some statistical mismatch on K-factor.
+    //
+    // SCENARIO_UMA=0 / SCENARIO_UMI=1 / SCENARIO_RMA=2 in three-gpp-channel-model-wgpu.wgsl.
+    uint32_t gpuScenario = 0;
+    if (m_scenario == "UMi-StreetCanyon" || m_scenario == "UMi")
+    {
+        gpuScenario = 1;
+    }
+    else if (m_scenario == "RMa")
+    {
+        gpuScenario = 2;
+    }
+
+    int losAgreedCount = 0;
+    int nlosAgreedCount = 0;
+    for (uint64_t key : dirty)
+    {
+        const auto& ep = m_linkEndpoints.find(key)->second;
+        auto cond = m_channelConditionModel->GetChannelCondition(ep.aMob, ep.bMob);
+        if (cond->GetLosCondition() == ChannelCondition::LOS)
+        {
+            ++losAgreedCount;
+        }
+        else if (cond->GetLosCondition() == ChannelCondition::NLOS)
+        {
+            ++nlosAgreedCount;
+        }
+    }
+    float forceLosOutdoor = -1.0f;
+    if (losAgreedCount == static_cast<int>(dirty.size()))
+    {
+        forceLosOutdoor = 1.0f;
+    }
+    else if (nlosAgreedCount == static_cast<int>(dirty.size()))
+    {
+        forceLosOutdoor = 0.0f;
+    }
+    gpu->setSystemLevelConfig(gpuScenario,
+                                /*enablePropagationDelay=*/1,
+                                /*o2iBldg=*/0,
+                                /*o2iCar=*/0,
+                                /*forceLosIndoor=*/forceLosOutdoor,
+                                forceLosOutdoor);
+    gpu->setCenterFrequencyHz(static_cast<float>(m_frequency));
+
+    // Step 3 -- upload topology + dispatch the large-scale pipeline.
+    // Pass nSectorPerSite=1 so SlsChanWgpu's nSite_ tracking lines up
+    // with our "one cell per site" convention.
+    gpu->uploadCellParams(cells, /*nSectorPerSite=*/1);
+    gpu->uploadUtParams(uts);
+
+    // UMa Table 7.5-6 correlation distances. Other scenarios will get
+    // their own tables in a later phase; for now everything runs as UMa.
+    const float corrLos[8] = {37.0f, 50.0f, 37.0f, 25.0f, 25.0f, 15.0f, 15.0f, 40.0f};
+    const float corrNlos[7] = {50.0f, 40.0f, 50.0f, 50.0f, 50.0f, 50.0f, 40.0f};
+    const float corrO2i[7] = {15.0f, 15.0f, 15.0f, 15.0f, 15.0f, 15.0f, 15.0f};
+
+    gpu->generateCRN(fMaxX, fMinX, fMaxY, fMinY, corrLos, corrNlos, corrO2i);
+
+    gpu->calLinkParam(nSite,
+                        nUT,
+                        /*nSectorPerSite=*/1,
+                        fMaxX,
+                        fMinX,
+                        fMaxY,
+                        fMinY,
+                        /*updatePL=*/true,
+                        /*updateAllLSPs=*/true,
+                        /*updateLos=*/true,
+                        /*updateOptionalPL=*/false,
+                        gpu->nX(),
+                        gpu->nY());
+
+    // Step 4 -- read back and slice.
+    const std::vector<LinkParams> lps = gpu->readLinkParams(nSite, nUT);
+    NS_ASSERT_MSG(lps.size() == static_cast<size_t>(nSite) * nUT,
+                  "readLinkParams returned " << lps.size() << " entries, expected "
+                                             << static_cast<size_t>(nSite) * nUT);
+
+    uint32_t cacheStored = 0;
+    uint32_t paramsUpdated = 0;
+    for (uint64_t key : dirty)
+    {
+        const auto& ep = m_linkEndpoints[key];
+        const uint32_t aId = ep.aMob->GetObject<Node>()->GetId();
+        const uint32_t bId = ep.bMob->GetObject<Node>()->GetId();
+        const uint32_t cellId = std::min(aId, bId);
+        const uint32_t utId = std::max(aId, bId);
+        const uint32_t ci = cellIdToIdx.at(cellId);
+        const uint32_t ui = utIdToIdx.at(utId);
+        const LinkParams& lp = lps[ci * nUT + ui];
+
+        // Unit conversions between the GPU LinkParams output and the
+        // ns-3 LargeScaleParameters struct:
+        //   - DS: GPU writes pow(10, mu+9) in nanoseconds (the +9 lifts
+        //     log10(seconds) into nanoseconds so cluster delays end up
+        //     directly in ns). ns-3 expects seconds.  Convert ns -> s.
+        //   - K: GPU writes pow(10, mu/10) -- linear ratio.  ns-3
+        //     expects K in dB.  Convert linear -> dB.
+        //   - ASD/ASA/ZSD/ZSA: GPU writes pow(10, mu) -- linear degrees,
+        //     same as ns-3's LSP convention.  Copy verbatim.
+        LargeScaleParameters lsps;
+        lsps.DS = static_cast<double>(lp.DS) * 1e-9;
+        lsps.ASD = lp.ASD;
+        lsps.ASA = lp.ASA;
+        lsps.ZSD = lp.ZSD;
+        lsps.ZSA = lp.ZSA;
+        lsps.kFactor = (lp.K > 0.0f) ? 10.0 * std::log10(static_cast<double>(lp.K)) : 0.0;
+
+        // Two cases for how the LSPs feed into the next `GetChannel`
+        // call for this key:
+        //
+        //  (a) Link is brand new (no entry in m_channelParamsMap yet)
+        //      -- next call will go through GenerateChannelParameters,
+        //      which calls GenerateOrFetchLSPs. Stash in the cache.
+        //
+        //  (b) Link already exists and just needs a consistency update
+        //      -- next call will go through UpdateChannelParameters,
+        //      which does NOT re-draw LSPs; it keeps the m_DS /
+        //      m_K_factor values stored on the existing params. So we
+        //      have to mutate them in place here, otherwise the GPU
+        //      LSPs are silently discarded. ASD/ASA/ZSD/ZSA aren't
+        //      stored on the params struct (they're only used at draw
+        //      time), so we only need to write DS and K.
+        auto pit = m_channelParamsMap.find(key);
+        if (pit == m_channelParamsMap.end())
+        {
+            m_gpuLspCache[key] = lsps;
+            ++cacheStored;
+        }
+        else
+        {
+            pit->second->m_DS = lsps.DS;
+            pit->second->m_K_factor = lsps.kFactor;
+            ++paramsUpdated;
+        }
+    }
+    NS_LOG_INFO("RunGpuLspBatch wrote " << cacheStored << " cache entr(y/ies) and updated "
+                                        << paramsUpdated << " existing param block(s)");
+#endif
+}
 void
 ThreeGppChannelModel::GenerateClusterDelays(const double DS,
                                             Ptr<const ParamsTable> table3gpp,
@@ -4248,6 +4719,7 @@ ThreeGppChannelModel::GenerateChannelParameters(Ptr<const ChannelCondition> chan
                                                 Ptr<const PhasedArrayModel> antennaA,
                                                 Ptr<const PhasedArrayModel> antennaB) const
 {
+    SLS_PHASE_SCOPE("ThreeGppChannelModel::GenerateChannelParameters");
     NS_LOG_FUNCTION(this);
     // Enforce canonical ordering (by node id) for deterministic parameter generation.
     Ptr<const MobilityModel> aMobOrdered = aMob;
@@ -4285,10 +4757,21 @@ ThreeGppChannelModel::GenerateChannelParameters(Ptr<const ChannelCondition> chan
     // spatially correlated between links from the same site (TR 38.901 Sec. 7.6.3.1).
     const auto [siteMob, termMob] =
         m_channelConditionModel->GetSiteAndTerminal(aMobOrdered, bMobOrdered);
-    const LargeScaleParameters lsps = GenerateLSPs(channelCondition, table3gpp, siteMob, termMob);
+    // When a GPU back-end has already drawn this link's LSPs in its batch, that
+    // draw is consumed instead of repeating it on the host.
+    const uint64_t lspKey =
+        GetKey(aMobOrdered->GetObject<Node>()->GetId(), bMobOrdered->GetObject<Node>()->GetId());
+    const LargeScaleParameters lsps =
+        GenerateOrFetchLSPs(lspKey, channelCondition, table3gpp, siteMob, termMob);
 
     channelParams->m_DS = lsps.DS;
     channelParams->m_K_factor = lsps.kFactor;
+    // Kept on the parameters so that a calibration trace can report the drawn
+    // large-scale parameters of a link next to the realization they produced.
+    channelParams->m_ASD = lsps.ASD;
+    channelParams->m_ASA = lsps.ASA;
+    channelParams->m_ZSD = lsps.ZSD;
+    channelParams->m_ZSA = lsps.ZSA;
 
     if (m_channelConditionModel->IsInterUeSpatialConsistencyEnabled())
     {
@@ -4450,9 +4933,12 @@ ThreeGppChannelModel::UpdateChannelParameters(Ptr<ThreeGppChannelParams> channel
                                               Ptr<const MobilityModel> aMob,
                                               Ptr<const MobilityModel> bMob) const
 {
+    SLS_PHASE_SCOPE("ThreeGppChannelModel::UpdateChannelParameters");
     NS_LOG_FUNCTION(this);
     NS_ASSERT_MSG(channelParams != nullptr, "Channel parameters cannot be null");
     NS_ASSERT_MSG(channelCondition != nullptr, "Channel condition cannot be null");
+
+    const Time genBefore = channelParams->m_generatedTime;
     NS_ASSERT_MSG(aMob != nullptr, "Mobility model A cannot be null");
     NS_ASSERT_MSG(bMob != nullptr, "Mobility model B cannot be null");
 
@@ -4561,10 +5047,13 @@ ThreeGppChannelModel::UpdateChannelParameters(Ptr<ThreeGppChannelParams> channel
 
     channelParams->m_generatedTime = Simulator::Now(); // Update timing information
 
+
     NS_LOG_DEBUG("Updated channel parameters for consistency (Procedure A): "
                  << "Clusters: " << channelParams->m_reducedClusterNumber
                  << ", DS: " << channelParams->m_DS << ", K-factor: " << channelParams->m_K_factor);
 }
+
+
 
 Ptr<MatrixBasedChannelModel::ChannelMatrix>
 ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelParams,
@@ -4574,6 +5063,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
                                     Ptr<const PhasedArrayModel> sAntenna,
                                     Ptr<const PhasedArrayModel> uAntenna) const
 {
+    SLS_PHASE_SCOPE("ThreeGppChannelModel::GetNewChannel");
     NS_LOG_FUNCTION(this);
 
     NS_ASSERT_MSG(m_frequency > 0.0, "Set the operating frequency first!");
@@ -4600,6 +5090,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
 
     // Bind const references to the per-ray angle tables (swapped for the
     // reverse direction); the coefficient loop below only reads them.
+
     const Double2DVector& rayAodRadian =
         isSameDirection ? channelParams->m_rayAodRadian : channelParams->m_rayAoaRadian;
     const Double2DVector& rayAoaRadian =
@@ -4669,6 +5160,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
     // (s, u, n, m) loop indexes directly rather than doing a map lookup per cell.
     const auto numPolS = sAntenna->GetNumPols();
     const auto numPolU = uAntenna->GetNumPols();
+
     NS_ASSERT_MSG(numPolS <= 2 && numPolU <= 2,
                   "raysPreComp lookup table assumes at most 2 polarizations");
     Complex2DVector raysPreComp[2][2];
@@ -4688,6 +5180,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
         {
             const size_t idx = static_cast<size_t>(nIndex) * nRays + mIndex;
             // Reference (not copy) to avoid a heap allocation per ray.
+
             const DoubleVector& initialPhase = channelParams->m_clusterPhase[nIndex][mIndex];
             NS_ASSERT(4 <= initialPhase.size());
             const double k = channelParams->m_crossPolarizationPowerRatios[nIndex][mIndex];
@@ -4699,6 +5192,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
             const std::complex<double> ph1 = std::polar(1.0, initialPhase[1]) * sqrtInvK;
             const std::complex<double> ph2 = std::polar(1.0, initialPhase[2]) * sqrtInvK;
             const std::complex<double> ph3 = std::polar(1.0, initialPhase[3]);
+
 
             const double rxAoa = rayAoaRadian[nIndex][mIndex];
             const double rxZoa = rayZoaRadian[nIndex][mIndex];
@@ -4722,6 +5216,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
             // Cache the components of the "rxPhaseDiff" and "txPhaseDiff"
             // terms, which depend on the random angles of arrival and
             // departure only, for the steering-phase math further below.
+
             const double sinZoa = std::sin(rayZoaRadian[nIndex][mIndex]);
             const double sinAoa = std::sin(rayAoaRadian[nIndex][mIndex]);
             const double cosAoa = std::cos(rayAoaRadian[nIndex][mIndex]);
@@ -4745,6 +5240,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
     std::vector<Vector> sLocs(sSize);
     std::vector<uint8_t> uPols(uSize);
     std::vector<uint8_t> sPols(sSize);
+
     for (size_t i = 0; i < uSize; ++i)
     {
         uLocs[i] = uAntenna->GetElementLocation(i);
@@ -4775,6 +5271,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
     // halves, that the (u, s, m) loops below read by index.
     std::vector<double> txRotRe(sSize * nRays);
     std::vector<double> txRotIm(sSize * nRays);
+
 
     // Cluster-power normalisation factor: clusterPower changes per
     // cluster but is constant across (u,s,m). Hoist sqrt out of the
@@ -4928,6 +5425,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
         }
     };
 
+
     // The following for loops computes the channel coefficients.
     // Keeps track of how many sub-clusters have been added up to now.
     uint8_t numSubClustersAdded = 0;
@@ -4949,6 +5447,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
             fillTxRotationPerElement(nmBase);
         }
 
+
         for (size_t uIndex = 0; uIndex < uSize; uIndex++)
         {
             const Vector& uLoc = uLocs[uIndex];
@@ -4957,6 +5456,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
             // Fold the rx-side rotation exp(j*rxArg) of this (cluster, u)
             // into raysPreComp, for each possible tx polarization, so the
             // sIndex loop below saves one complex multiply per (s, ray).
+
             for (uint8_t mIndex = 0; mIndex < nRays; mIndex++)
             {
                 const size_t idx = nmBase + mIndex;
@@ -4969,6 +5469,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
                     const std::complex<double> pre = raysPreComp[pS][polU](nIndex, mIndex) * rxRot;
                     rxPreRe[pS][mIndex] = pre.real();
                     rxPreIm[pS][mIndex] = pre.imag();
+
                 }
             }
 
@@ -5044,6 +5545,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
                         default: // rays 1-8,19,20 (mIndex 0-7,18,19)
                             sub1Re += rayRe;
                             sub1Im += rayIm;
+
                             break;
                         }
                     }
@@ -5053,6 +5555,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
                         std::complex<double>(sub2Re * scale, sub2Im * scale);
                     hUsn(uIndex, sIndex, nClusters + numSubClustersAdded + 1) =
                         std::complex<double>(sub3Re * scale, sub3Im * scale);
+
                 }
             }
         }
@@ -5068,6 +5571,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
         // the Ricean K-factor weights, the distance phase term, and the field
         // patterns for the single LOS ray direction (uAngle, sAngle), which is
         // shared by all elements of a panel.
+
         const double lambda = 3.0e8 / m_frequency;
         const std::complex<double> phaseDiffDueToDistance =
             std::polar(1.0, -2.0 * M_PI * distance3D / lambda);
@@ -5105,6 +5609,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
         // cluster powers do through sqrt(Pn/M) in (7.5-28).
         losScale /= std::sqrt(std::pow(10.0, channelParams->m_attenuation_dB[0] / 10.0));
 
+
         // Field patterns depend only on the angle and the panel
         // polarisation, NOT on the element index. Cache one (Phi,
         // Theta) per polarisation per side.
@@ -5112,6 +5617,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
         std::complex<double> rxFieldTheta[2]{};
         std::complex<double> txFieldPhi[2]{};
         std::complex<double> txFieldTheta[2]{};
+
         for (uint8_t p = 0; p < numPolU; ++p)
         {
             std::tie(rxFieldPhi[p], rxFieldTheta[p]) = uAntenna->GetElementFieldPattern(
@@ -5165,6 +5671,7 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
             for (size_t i = 0; i < elemsPerPage; ++i)
             {
                 page[i] *= nlosScale;
+
             }
         }
     }
@@ -5485,6 +5992,230 @@ ThreeGppChannelModel::CalcAttenuationOfBlockage(Double2DVector* nonSelfBlocking,
         }
     }
 }
+
+#ifdef NS3_3GPP_CALIBRATION_TRACE
+void
+ThreeGppChannelModel::LogParamRow(const char* gen,
+                                  Ptr<const ChannelCondition> cond,
+                                  uint32_t nodeA,
+                                  uint32_t nodeB,
+                                  Ptr<const ThreeGppChannelParams> p)
+{
+    static const char* s_path = std::getenv("MEZ_PARAM_CSV");
+    if (!s_path || !p)
+    {
+        return;
+    }
+    static std::ofstream s_csv(s_path, std::ios::out | std::ios::trunc);
+    static const bool s_header = [] {
+        s_csv << "gen,cond,a,b,t,DS_ns,K,nCluster,concFrac,herf,dsRms_ns,aodStd,aoaStd,zodStd,"
+                 "zoaStd,meanXpr,ASD,ASA,ZSD,ZSA,p0,psum,tau1_ns,tauMax_ns,d2D,d3D,hTx,hRx\n";
+        return true;
+    }();
+    (void)s_header;
+    // The exported vectors carry the TR 38.901 sub-cluster split of the two
+    // strongest clusters as appended copies (FindStrongestClusters: 2 extra
+    // entries per split cluster at the parent's power; the 10/6/4 weights
+    // are applied in the matrix stage). Fold them back so the row describes
+    // the N clusters of step 6 regardless of whether a back-end appends.
+    DoubleVector pw(p->m_clusterPower.begin(),
+                    p->m_clusterPower.begin() +
+                        std::min<size_t>(p->m_clusterPower.size(), p->m_reducedClusterNumber));
+    DoubleVector dl(p->m_delay.begin(),
+                    p->m_delay.begin() + std::min<size_t>(p->m_delay.size(), pw.size()));
+    double sp = 0;
+    double sp2 = 0;
+    double mx = 0;
+    for (double q : pw)
+    {
+        sp += q;
+        sp2 += q * q;
+        mx = std::max(mx, q);
+    }
+    const double conc = sp > 0 ? mx / sp : -1.0;
+    const double herf = sp > 0 ? sp2 / (sp * sp) : -1.0;
+    double md = 0;
+    double md2 = 0;
+    const size_t nd = std::min(pw.size(), dl.size());
+    for (size_t c = 0; c < nd; ++c)
+    {
+        md += pw[c] * dl[c];
+        md2 += pw[c] * dl[c] * dl[c];
+    }
+    double dsr = -1.0;
+    if (sp > 0)
+    {
+        const double mn = md / sp;
+        dsr = std::sqrt(std::max(0.0, md2 / sp - mn * mn)) * 1e9;
+    }
+    double mxp = -1.0;
+    {
+        double sx = 0;
+        size_t nx = 0;
+        for (const auto& rr : p->m_crossPolarizationPowerRatios)
+        {
+            for (double x : rr)
+            {
+                sx += x;
+                ++nx;
+            }
+        }
+        mxp = nx ? sx / nx : -1.0;
+    }
+    auto angStd = [](const std::vector<double>& a) {
+        if (a.size() < 2)
+        {
+            return -1.0;
+        }
+        const double center = a[0];
+        double s = 0;
+        double s2 = 0;
+        for (double v : a)
+        {
+            double d = v - center;
+            while (d > 180.0)
+            {
+                d -= 360.0;
+            }
+            while (d < -180.0)
+            {
+                d += 360.0;
+            }
+            s += d;
+            s2 += d * d;
+        }
+        const double m = s / a.size();
+        return std::sqrt(std::max(0.0, s2 / a.size() - m * m));
+    };
+    auto st = [&](uint8_t i) {
+        return (p->m_angle.size() > i && !p->m_angle[i].empty()) ? angStd(p->m_angle[i]) : -1.0;
+    };
+    const bool los = cond && cond->IsLos();
+    const bool o2i = cond && cond->GetO2iCondition() == ChannelCondition::O2I;
+    s_csv << gen << ',' << (los ? 'L' : 'N') << (o2i ? "i" : "") << ',' << nodeA << ',' << nodeB
+          << ',' << Simulator::Now().GetSeconds() << ',' << p->m_DS * 1e9 << ',' << p->m_K_factor
+          << ',' << unsigned(p->m_reducedClusterNumber) << ',' << conc << ',' << herf << ',' << dsr
+          << ',' << st(AOD_INDEX) << ',' << st(AOA_INDEX) << ',' << st(ZOD_INDEX) << ','
+          << st(ZOA_INDEX) << ',' << mxp << ',' << p->m_ASD << ',' << p->m_ASA << ',' << p->m_ZSD
+          << ',' << p->m_ZSA << ',' << (pw.empty() ? -1.0 : pw[0]) << ',' << sp << ','
+          << (dl.size() > 1 ? dl[1] * 1e9 : -1.0) << ','
+          << (dl.empty() ? -1.0 : *std::max_element(dl.begin(), dl.end()) * 1e9) << ','
+          // Geometry that feeds mu_lgZSD, the one large-scale parameter whose
+          // mean depends on the link rather than on the scenario alone.
+          << p->m_dis2D << ',' << p->m_dis3D << ',' << p->m_lastPositionFirst.z << ','
+          << p->m_lastPositionSecond.z << '\n';
+}
+
+void
+ThreeGppChannelModel::LogHStat(const char* tag,
+                               const ChannelMatrix& m,
+                               const DoubleVector& clusterPower,
+                               uint32_t nodeA,
+                               uint32_t nodeB)
+{
+    static const char* s_path = std::getenv("MEZ_H_STAT");
+    if (!s_path)
+    {
+        return;
+    }
+    static std::ofstream s_out(s_path, std::ios::out | std::ios::trunc);
+    static bool s_hdr = false;
+    if (!s_hdr)
+    {
+        s_out << "t,tag,nodeA,nodeB,nClus,fro,c0,P0,F0,coh0,c1,P1,F1,coh1,c2,P2,F2,coh2\n";
+        s_hdr = true;
+    }
+    const auto& H = m.m_channel;
+    const size_t rows = H.GetNumRows();
+    const size_t cols = H.GetNumCols();
+    const size_t pages = H.GetNumPages();
+    if (rows == 0 || cols == 0 || pages == 0)
+    {
+        return;
+    }
+    // strongest 3 clusters by nominal power (fallback: first pages)
+    std::vector<size_t> order(std::min(pages, clusterPower.size()));
+    for (size_t i = 0; i < order.size(); ++i)
+    {
+        order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return clusterPower[a] > clusterPower[b];
+    });
+    double froAll = 0.0;
+    for (size_t p = 0; p < pages; ++p)
+    {
+        const auto* v = H.GetPagePtr(p);
+        for (size_t k = 0; k < rows * cols; ++k)
+        {
+            froAll += std::norm(v[k]);
+        }
+    }
+    s_out << Simulator::Now().GetSeconds() << ',' << tag << ',' << nodeA << ',' << nodeB << ','
+          << pages << ',' << froAll;
+    for (size_t i = 0; i < 3; ++i)
+    {
+        if (i >= order.size())
+        {
+            s_out << ",-1,0,0,0";
+            continue;
+        }
+        const size_t c = order[i];
+        const auto* v = H.GetPagePtr(c); // column-major rows x cols: v[r + rows*s]
+        double fro = 0.0;
+        for (size_t k = 0; k < rows * cols; ++k)
+        {
+            fro += std::norm(v[k]);
+        }
+        // largest eigenvalue of G = H_c H_c^H (rows x rows) by power iteration
+        std::vector<std::complex<double>> G(rows * rows, 0.0);
+        for (size_t r1 = 0; r1 < rows; ++r1)
+        {
+            for (size_t r2 = 0; r2 < rows; ++r2)
+            {
+                std::complex<double> acc = 0.0;
+                for (size_t sIdx = 0; sIdx < cols; ++sIdx)
+                {
+                    acc += v[r1 + rows * sIdx] * std::conj(v[r2 + rows * sIdx]);
+                }
+                G[r1 * rows + r2] = acc;
+            }
+        }
+        std::vector<std::complex<double>> x(rows, 1.0);
+        std::vector<std::complex<double>> y(rows);
+        double lam = 0.0;
+        for (int it = 0; it < 40; ++it)
+        {
+            for (size_t r1 = 0; r1 < rows; ++r1)
+            {
+                std::complex<double> acc = 0.0;
+                for (size_t r2 = 0; r2 < rows; ++r2)
+                {
+                    acc += G[r1 * rows + r2] * x[r2];
+                }
+                y[r1] = acc;
+            }
+            double n2 = 0.0;
+            for (auto& e : y)
+            {
+                n2 += std::norm(e);
+            }
+            lam = std::sqrt(n2);
+            if (lam <= 0.0)
+            {
+                break;
+            }
+            for (size_t r1 = 0; r1 < rows; ++r1)
+            {
+                x[r1] = y[r1] / lam;
+            }
+        }
+        s_out << ',' << c << ',' << (c < clusterPower.size() ? clusterPower[c] : 0.0) << ',' << fro
+              << ',' << (fro > 0 ? lam / fro : 0.0);
+    }
+    s_out << '\n';
+}
+#endif // NS3_3GPP_CALIBRATION_TRACE
 
 int64_t
 ThreeGppChannelModel::AssignStreams(int64_t stream)

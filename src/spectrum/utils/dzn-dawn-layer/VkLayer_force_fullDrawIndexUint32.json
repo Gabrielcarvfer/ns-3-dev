@@ -1,0 +1,11 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_FORCE_fullDrawIndexUint32",
+        "type": "GLOBAL",
+        "library_path": "./libVkLayer_force_fullDrawIndexUint32.so",
+        "api_version": "1.3.275",
+        "implementation_version": "1",
+        "description": "Spoofs fullDrawIndexUint32 so Dawn accepts Mesa Dozen devices"
+    }
+}

@@ -50,3 +50,6 @@ vcpkg/
 
 # Ignore local cache used by e.g. clangd
 .cache/
+
+# built by src/spectrum/utils/dzn-dawn-layer/build.sh
+libVkLayer_force_fullDrawIndexUint32.so

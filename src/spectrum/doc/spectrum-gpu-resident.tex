@@ -1,0 +1,98 @@
+\documentclass[border=4pt]{standalone}
+\usepackage{tikz}
+\usepackage{xcolor}
+\usepackage{amssymb,amsmath}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
+\begin{document}
+%% Path D data flow: HOST column left, DEVICE column right, wide boxes, rows placed relative to each
+%% other (below=<gap> of ...) so the figure is exactly as tall as its content. Cross-column wires run
+%% horizontally in the gutter; vertical runs use the outer right margin.
+\begingroup
+\definecolor{host}{HTML}{C0392B}\definecolor{dev}{HTML}{16A085}
+\definecolor{ink}{HTML}{1C2530}\definecolor{soft}{HTML}{6B7684}
+\definecolor{data}{HTML}{3B4A63}\definecolor{gold}{HTML}{B9791F}
+\definecolor{nr}{HTML}{6C3FA0}
+\tikzset{
+  op/.style={draw=host,fill=host!7,rounded corners=2pt,inner sep=4pt,font=\footnotesize,text=ink,align=center,text width=66mm},
+  opnr/.style={op,draw=nr,fill=nr!7},
+  ker/.style={draw=dev,fill=dev!12,rounded corners=2pt,inner sep=4pt,font=\footnotesize,text=ink,align=center,text width=66mm},
+  buf/.style={draw=data,fill=data!8,rounded corners=1pt,inner sep=3pt,font=\footnotesize\ttfamily,text=data,align=center,text width=66mm},
+  a/.style={-{Stealth[length=5pt]},draw=ink!55,line width=.8pt,rounded corners=2pt},
+  ad/.style={-{Stealth[length=5pt]},draw=dev,line width=.8pt,rounded corners=2pt},
+  xfer/.style={-{Stealth[length=5pt]},draw=gold,line width=1pt,dashed,rounded corners=2pt},
+  lane/.style={font=\bfseries\small},
+  stage/.style={font=\bfseries\footnotesize,text=ink,anchor=west},
+  lbl/.style={font=\footnotesize,text=gold,inner sep=1pt,text width=17mm,align=center},
+  lbg/.style={font=\footnotesize,text=dev,inner sep=1pt},
+  g/.style={node distance=3mm},
+}
+% column centres: host 3.7 (0.2..7.2), boundary 8.4, device 13.1 (9.6..16.6); right margin wires at 17.0 / 17.4
+\def\hx{3.7}\def\dx{12.4}\def\bx{8.1}\def\gl{7.4}\def\gr{8.7}
+\begin{tikzpicture}[x=1cm,y=-1cm,node distance=3mm]
+\node[lane,text=host] (hl) at (\hx,0) {HOST (CPU)};
+\node[lane,text=dev]  (dl) at (\dx,0) {DEVICE (GPU)};
+
+% ---------------- stage 0: refresh ----------------
+\node[stage] (s0) at (-0.2,0.6) {(0) Refresh, every UpdatePeriod};
+\node[op,anchor=north,yshift=-2mm] (upd) at (\hx,0 |- s0.south) {\texttt{UpdateChannel} --- all tracked links at once: mobility, LOS/NLOS, O2I, LSP fields from the CRN grids (nearest pixel, inter-UE consistency)};
+\node[ker] (gen) at (\dx,0 |- upd.center) {\textbf{Cluster pipeline} (\texttt{cal\_cluster\_ray}, \texttt{drift\_cluster}, \texttt{gen\_channel\_matrix}): TR 38.901 steps 5--11 on device, procedure-A drift under mobility};
+\draw[xfer](upd.east)--(gen.west);
+\node[lbl,anchor=south] at (\bx,0 |- upd.center) {LSPs, geometry};
+\node[buf,fill=dev!8,draw=dev,below=of gen] (hres) {Resident $H$ (\texttt{ResidentHMap}): $H_c\in\mathbb{C}^{U\times S}$ per link, stays on device; materialised to host only on demand};
+\draw[ad](gen.south)--(hres.north);
+
+% ---------------- stage 1: slot instant ----------------
+\node[stage,anchor=north west,yshift=-3mm] (s1) at (-0.2,0 |- hres.south) {(1) Slot instant: all \texttt{StartTx} of the instant form one wave};
+\node[op,anchor=north,yshift=-2mm] (stx) at (\hx,0 |- s1.south) {\texttt{StartTx} $\times N_{tx}$: per-receiver params share the psd map and the ctrl list (no copies)};
+\node[op,below=of stx] (prep) {\texttt{PrepareLinks}: unprepared / resized links $\to$ one \texttt{UpdateChannel}};
+\node[op,below=of prep] (res) {Resolve context per request: params, direction, cull; exclusive-params (in place)};
+\node[op,below=of res] (lt) {\texttt{CalcLongTerm} $L_c{=}\mathbf{w}_r^{H}H_c\mathbf{w}_t$, only when this (link, tx beam, rx beam) is not yet resident on the device};
+\node[op,below=of lt] (dop) {Doppler $d_c$, defer into the wave};
+\node[op,fill=host!16,line width=1pt,below=of dop] (flush) {\texttt{FlushWave} --- one dispatch per instant};
+\draw[a](stx)--(prep);\draw[a](prep)--(res);\draw[a](res)--(lt);\draw[a](lt)--(dop);\draw[a](dop)--(flush);
+
+\node[buf] (ltc) at (\dx,0 |- lt.center) {Resident LT slots, one per (link, tx beam, rx beam); a host table says which are present};
+\draw[xfer](lt.east)--(ltc.west);
+\node[lbl,anchor=south] at (\bx,0 |- lt.center) {New beams uploaded};
+\node[buf] (upl) at (\dx,0 |- dop.center) {Per request: $\{\tau_c\},\{d_c\},f_{rb},\sqrt{\mathrm{vit}}$ ($\sim$240\,B), pooled targets};
+\draw[xfer](dop.east)--(upl.west);
+\node[ker,below=of upl] (kern) {\textbf{\texttt{deferred\_spec\_kernel}} --- one dispatch, $N_{\mathrm{req}}\!\times\!N_{\mathrm{RB}}$ threads\\
+   $H_{\mathrm{freq}}[rb]=\sum_c L_c\,e^{-j2\pi f_{rb}\tau_c}\,d_c$ \ (delay phasor in-kernel)\\
+   $\mathrm{PSD}[rb]=\tfrac{1}{N_t}\sum_{r_x}\big|\sum_{t_x}H_{\mathrm{freq}}\big|^2\,\mathrm{vit}$ \ (reduced in-kernel)};
+\draw[ad](upl.south)--(kern.north);
+\draw[xfer](kern.west) -- (\gr,0 |- kern.center) -- (\gr,0 |- flush.center) -- (flush.east);
+\node[lbl,anchor=south,text width=16mm] at (\bx,0 |- flush.center) {PSD only};
+% resident H -> kernel and sweep, via the right margin
+\coordinate (kin) at ([yshift=3mm]kern.east);
+\coordinate (kin2) at ([yshift=-3mm]kern.east);
+\draw[ad](hres.east) -- (16.5,0 |- hres.center) -- (16.5,0 |- kin2) -- (kin2);
+\draw[ad](ltc.east) -- (16.1,0 |- ltc.center) -- (16.1,0 |- kin) -- (kin);
+\node[lbg,rotate=90,anchor=north] at (16.65,0 |- ltc.north) {Element $H$ for new beams};
+
+\node[opnr,below=of flush] (deliver) {Deliver @ $\tau_r$ $\to$ \texttt{StartRx}, same-type-RX filter (NR\_SKIP\_SAME\_TYPE\_RX)};
+\node[opnr,below=of deliver] (batcher) {\texttt{NrReceptionBatcher} --- end-of-step flush of all MIMO covariances};
+\node[opnr,below=of batcher] (sinr) {SINR, CQI/PMI, decode, scheduler (data plane, CPU)};
+\draw[a](flush)--(deliver);\draw[a](deliver)--(batcher);\draw[a](batcher)--(sinr);
+\node[ker,below=of kern] (cov) {\textbf{\texttt{gen\_interf\_cov\_batch}} --- all receivers' $\sum_i H_iH_i^{H}+\sigma^2 I$ per PRB, one dispatch};
+\draw[xfer](batcher.east) -- (\gr,0 |- batcher.center) -- (\gr,0 |- cov.center) -- (cov.west);
+\node[lbl,anchor=south] at (\bx,0 |- batcher.center) {$H_i$ slabs};
+
+% ---------------- stage 2: beamforming epoch ----------------
+\node[stage,anchor=north west,yshift=-3mm] (s2) at (-0.2,0 |- sinr.south) {(2) Ideal-beamforming epoch};
+\node[op,anchor=north,yshift=-2mm] (rec) at (\hx,0 |- s2.south) {Pass 1: record every $(\mathbf{w}_t,\mathbf{w}_r)$ the algorithm would evaluate};
+\node[op,below=4mm of rec] (rep) {Pass 2: replay --- the algorithm's own argmax on the GPU powers};
+\draw[a](rec)--(rep);
+\coordinate (swy) at ($(rec.center)!0.5!(rep.center)$);
+\node[ker] (sweep) at (\dx,0 |- swy) {\textbf{\texttt{pair\_sweep\_kernel}} --- all recorded pairs per link on the resident $H$, per-cluster Doppler included (CPU-exact beams)};
+\coordinate (swin) at ([yshift=3mm]sweep.west);
+\coordinate (swout) at ([yshift=-3mm]sweep.west);
+\draw[xfer](rec.east) -- (7.7,0 |- rec.center) -- (7.7,0 |- swin) -- (swin);
+\node[lbl,anchor=south] at (\bx,0 |- rec.north) {Beam lists};
+\draw[xfer](swout) -- (\gr,0 |- swout) -- (\gr,0 |- rep.center) -- (rep.east);
+\node[lbl,anchor=north] at (\bx,0 |- rep.south) {Per-pair powers};
+\draw[ad](16.5,0 |- kin2) -- (16.5,0 |- sweep.center) -- (sweep.east);
+
+\end{tikzpicture}
+\endgroup
+
+\end{document}

@@ -1,0 +1,70 @@
+\documentclass[border=4pt]{standalone}
+\usepackage{tikz}
+\usepackage{xcolor}
+\usepackage{amssymb,amsmath}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
+\begin{document}
+%% Path B data flow, same grid and styles as data-flow.tex: wide boxes, rows placed relative to each other.
+\begingroup
+\definecolor{host}{HTML}{C0392B}\definecolor{dev}{HTML}{16A085}
+\definecolor{ink}{HTML}{1C2530}\definecolor{soft}{HTML}{6B7684}
+\definecolor{data}{HTML}{3B4A63}\definecolor{gold}{HTML}{B9791F}
+\definecolor{nr}{HTML}{6C3FA0}
+\tikzset{
+  op/.style={draw=host,fill=host!7,rounded corners=2pt,inner sep=4pt,font=\footnotesize,text=ink,align=center,text width=66mm},
+  opnr/.style={op,draw=nr,fill=nr!7},
+  big/.style={op,fill=host!18,line width=1pt},
+  ker/.style={draw=dev,fill=dev!12,rounded corners=2pt,inner sep=4pt,font=\footnotesize,text=ink,align=center,text width=66mm},
+  buf/.style={draw=data,fill=data!8,rounded corners=1pt,inner sep=3pt,font=\footnotesize\ttfamily,text=data,align=center,text width=66mm},
+  a/.style={-{Stealth[length=5pt]},draw=ink!55,line width=.8pt,rounded corners=2pt},
+  ad/.style={-{Stealth[length=5pt]},draw=dev,line width=.8pt,rounded corners=2pt},
+  xfer/.style={-{Stealth[length=5pt]},draw=gold,line width=1pt,dashed,rounded corners=2pt},
+  lane/.style={font=\bfseries\small},
+  stage/.style={font=\bfseries\footnotesize,text=ink,anchor=west},
+  lbl/.style={font=\footnotesize,text=gold,inner sep=1pt,text width=17mm,align=center},
+}
+\def\hx{3.7}\def\dx{12.4}\def\bx{8.1}\def\gr{8.7}
+\begin{tikzpicture}[x=1cm,y=-1cm,node distance=3mm]
+\node[lane,text=host] (hl) at (\hx,0) {HOST (CPU)};
+\node[lane,text=dev]  (dl) at (\dx,0) {DEVICE (GPU)};
+
+% ---------------- stage 0: refresh ----------------
+\node[stage] (s0) at (-0.2,0.6) {(0) Refresh, every UpdatePeriod};
+\node[op,anchor=north,yshift=-2mm] (upd) at (\hx,0 |- s0.south) {\texttt{UpdateChannel} --- all tracked links at once: mobility, LOS/NLOS, O2I, LSP fields};
+\node[ker] (gen) at (\dx,0 |- upd.center) {\textbf{Cluster pipeline} (\texttt{cal\_cluster\_ray}, \texttt{drift\_cluster}, \texttt{gen\_channel\_matrix}): TR 38.901 steps 5--11 on device, procedure-A drift under mobility};
+\draw[xfer](upd.east)--(gen.west);
+\node[lbl,anchor=south] at (\bx,0 |- upd.center) {LSPs, geometry};
+\node[buf,fill=dev!8,draw=dev,below=of gen] (hres) {Resident $H$ (\texttt{ResidentHMap}): $H_c\in\mathbb{C}^{U\times S}$ per link};
+\draw[ad](gen.south)--(hres.north);
+\node[buf,below=of hres] (hcache) {Materialise $H_c$ to the host, per link, on its first \texttt{GetChannel} after each refresh};
+\draw[ad](hres.south)--(hcache.north);
+
+% ---------------- stage 1: per receiver ----------------
+\node[stage,anchor=north west,yshift=-3mm] (s1) at (-0.2,0 |- hcache.south) {(1) Per transmission, per receiver $r{=}1..N_r$ (as in path A)};
+\node[op,anchor=north,yshift=-2mm] (sr) at (\hx,0 |- s1.south) {\texttt{StartRx} (rx $r$): per-receiver params copy};
+\node[op,below=of sr] (gc) {\texttt{GetChannel} --- $H_c$ from the host cache};
+\node[op,below=of gc] (clt) {\texttt{CalcLongTerm} $L_c{=}\mathbf{w}_r^{H}H_c\mathbf{w}_t$ on every call: nothing is kept per (link, tx beam, rx beam)};
+\node[op,below=of clt] (dop) {Doppler $d_c$};
+\node[big,below=of dop] (gsc) {\textbf{\texttt{GenSpectrumChannelMatrix}}: $H_{\mathrm{freq}}[rb]{=}\sum_c L_c\,e^{-j2\pi f_{rb}\tau_c}d_c$ and the PSD reduction, on the CPU};
+\node[opnr,below=of gsc] (del) {Deliver $\to$ interference $\to$ SINR $\to$ decode (data plane)};
+\draw[a](sr)--(gc);\draw[a](gc)--(clt);\draw[a](clt)--(dop);\draw[a](dop)--(gsc);\draw[a](gsc)--(del);
+% H_c read-back: device -> host, down the gutter into GetChannel
+\draw[xfer](hcache.west) -- (\gr,0 |- hcache.center) -- (\gr,0 |- gc.center) -- (gc.east);
+\node[lbl,anchor=south,text width=10mm] at (7.8,0 |- gc.center) {$H_c$ read-back};
+% per-receiver loop back along the left margin
+\draw[a,host,line width=1.1pt] (del.west) -- (-0.4,0 |- del.center) -- (-0.4,0 |- sr.center) -- (sr.west);
+\coordinate (lmid) at ($(sr.center)!0.5!(del.center)$);
+\node[font=\footnotesize\bfseries,text=host,inner sep=1pt,rotate=90,anchor=south] at (-0.55,0 |- lmid)
+  {Repeat per receiver, in order: NOT batched};
+
+% ---------------- stage 2: beamforming epoch ----------------
+\node[stage,anchor=north west,yshift=-3mm] (s2) at (-0.2,0 |- del.south) {(2) Ideal-beamforming epoch};
+\node[op,anchor=north,yshift=-2mm] (bf) at (\hx,0 |- s2.south) {CellScan on the CPU: every beam pair through \texttt{GetChannel} + \texttt{CalcLongTerm}};
+
+\node[font=\footnotesize,text=dev,align=left,text width=66mm,anchor=north] at (\dx,0 |- clt.north)
+  {The GPU replaces only the \emph{generation} of the raw channel (54\% of path A). Everything downstream --- long-term, Doppler, per-RB contraction, PSD, beam sweep --- stays on the host, one receiver at a time, and the host also waits on the device and materialises every consumed link.};
+
+\end{tikzpicture}
+\endgroup
+
+\end{document}

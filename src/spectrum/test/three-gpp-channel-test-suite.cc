@@ -16,10 +16,15 @@
 #include "ns3/ism-spectrum-value-helper.h"
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/log.h"
-#include "ns3/multi-model-spectrum-channel.h"
 #include "ns3/node-container.h"
+#include "ns3/nstime.h"
+#ifdef NS3_3GPP_GPU
+#include "ns3/three-gpp-channel-model-wgpu-mezzanine.h"
+#endif
+#include "ns3/multi-model-spectrum-channel.h"
 #include "ns3/pointer.h"
 #include "ns3/propagation-delay-model.h"
+#include "ns3/random-variable-stream.h"
 #include "ns3/rng-seed-manager.h"
 #include "ns3/simple-net-device.h"
 #include "ns3/simulator.h"
@@ -38,9 +43,15 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
 #include <limits>
+#include <map>
 #include <numeric>
+#include <sstream>
 #include <string>
+#include <tuple>
 #include <valarray>
 
 using namespace ns3;
@@ -3635,6 +3646,114 @@ ThreeGppChannelWrapAnglesTest::DoRun()
     NS_TEST_ASSERT_MSG_EQ_TOL(az, 2 * M_PI - 0.3, tol, "negative azimuth");
 }
 
+#ifdef NS3_3GPP_GPU
+/**
+ * @ingroup spectrum-tests
+ *
+ * Unit test for the GPU mezzanine's element field-pattern tables. Verifies that
+ * ThreeGppChannelModelWgpuMezzanine::BuildElementPatternTables reproduces
+ * ThreeGppAntennaModel::GetGainDb (TR 38.901 Table 7.3-1) for BOTH the OUTDOOR
+ * (65deg/65deg, SLA_V 30, A_max 30, 8 dBi) and INDOOR (90deg/90deg, 25, 25,
+ * 5 dBi) radiation patterns. Guards against the GPU hardcoding the OUTDOOR
+ * element (the historical defect) and against any future divergence between the
+ * GPU per-element pattern and the CPU antenna model.
+ */
+class ThreeGppGpuElementPatternTest : public TestCase
+{
+  public:
+    /**
+     * Constructor
+     */
+    ThreeGppGpuElementPatternTest();
+
+    /**
+     * Destructor
+     */
+    ~ThreeGppGpuElementPatternTest() override;
+
+  private:
+    /**
+     * Build the test scenario
+     */
+    void DoRun() override;
+
+    /**
+     * Check that the GPU tables reproduce GetGainDb for one radiation pattern.
+     * @param patternName the RadiationPattern attribute value ("Outdoor" or "Indoor")
+     */
+    void CheckPattern(const std::string& patternName);
+};
+
+ThreeGppGpuElementPatternTest::ThreeGppGpuElementPatternTest()
+    : TestCase("GPU mezzanine element pattern matches ThreeGppAntennaModel::GetGainDb")
+{
+}
+
+ThreeGppGpuElementPatternTest::~ThreeGppGpuElementPatternTest()
+{
+}
+
+void
+ThreeGppGpuElementPatternTest::CheckPattern(const std::string& patternName)
+{
+    Ptr<ThreeGppAntennaModel> elem = CreateObject<ThreeGppAntennaModel>();
+    elem->SetAttribute("RadiationPattern", StringValue(patternName));
+
+    std::vector<float> thetaDb;
+    std::vector<float> phiDb;
+    float geMaxDb = 0;
+    float aMaxDb = 0;
+    ThreeGppChannelModelWgpuMezzanine::BuildElementPatternTables(*elem,
+                                                                 thetaDb,
+                                                                 phiDb,
+                                                                 geMaxDb,
+                                                                 aMaxDb);
+
+    NS_TEST_ASSERT_MSG_EQ(thetaDb.size(), 181, "Vertical cut table must have 181 entries");
+    NS_TEST_ASSERT_MSG_EQ(phiDb.size(), 360, "Horizontal cut table must have 360 entries");
+
+    // The boresight (theta=90, phi=0) gain must equal the element gain.
+    NS_TEST_ASSERT_MSG_EQ_TOL(static_cast<double>(geMaxDb),
+                              elem->GetAntennaElementGain(),
+                              1e-3,
+                              "Boresight element gain mismatch (" << patternName << ")");
+
+    // Sweep the (theta, phi) plane (avoiding the +-180 deg boundary where the
+    // GetGainDb angle assertion could trip on float rounding) and confirm the
+    // kernel reconstruction A_db = geMax - min(aMax, -(A_v + A_h)) equals
+    // GetGainDb everywhere.
+    for (int thetaDeg : {0, 15, 30, 45, 60, 75, 90, 105, 120, 135, 150, 165, 179})
+    {
+        for (int phiDeg : {-179, -135, -90, -60, -45, -30, -15, 0, 15, 30, 45, 60, 90, 135, 179})
+        {
+            const int t = thetaDeg;                             // table theta index 0..180
+            const int f = (phiDeg < 0) ? phiDeg + 360 : phiDeg; // signed-phi index 0..359
+            const double aTable =
+                static_cast<double>(geMaxDb) -
+                std::min(static_cast<double>(aMaxDb),
+                         -(static_cast<double>(thetaDb[t]) + static_cast<double>(phiDb[f])));
+            const double aRef =
+                elem->GetGainDb(Angles(DegreesToRadians(static_cast<double>(phiDeg)),
+                                       DegreesToRadians(static_cast<double>(thetaDeg))));
+            NS_TEST_ASSERT_MSG_EQ_TOL(aTable,
+                                      aRef,
+                                      0.05,
+                                      "GPU element pattern (" << patternName
+                                                              << ") must match GetGainDb at theta="
+                                                              << thetaDeg << " phi=" << phiDeg);
+        }
+    }
+}
+
+void
+ThreeGppGpuElementPatternTest::DoRun()
+{
+    CheckPattern("Outdoor");
+    CheckPattern("Indoor");
+}
+
+#endif // NS3_3GPP_GPU
+
 /**
  * @ingroup spectrum-tests
  *
@@ -3948,6 +4067,1396 @@ ThreeGppCalcLongTermPortOffsetTest::DoRun()
     Simulator::Destroy();
 }
 
+#ifdef NS3_3GPP_GPU
+/**
+ * @ingroup spectrum-tests
+ *
+ * Exposes the CPU channel generation so a test can drive it from parameters
+ * drawn elsewhere. ThreeGppChannelParams carries the ray angles, the initial
+ * phases and the cross-polarization ratios, so the generation is a pure
+ * function of the parameters and the geometry: given the parameters a device
+ * drew, this reproduces the matrix the CPU would have built from them, which is
+ * what makes the two comparable element by element rather than only in
+ * distribution.
+ */
+class CpuChannelReplay : public ThreeGppChannelModel
+{
+  public:
+    /// @copydoc ThreeGppChannelModel::GetThreeGppTable
+    using ThreeGppChannelModel::GetThreeGppTable;
+    /// @copydoc ThreeGppChannelModel::GetNewChannel
+    using ThreeGppChannelModel::GetNewChannel;
+};
+#endif // NS3_3GPP_GPU
+
+#ifdef NS3_3GPP_GPU
+/**
+ * @ingroup spectrum-tests
+ *
+ * Reverse-link parity between the CPU channel and the GPU back-end.
+ *
+ * A link is evaluated in both directions with the same antennas and the same
+ * beams. The spectrum channel matrix of the reverse evaluation must be the
+ * transpose of the forward one: the two share a channel realization, and the
+ * only difference the model is entitled to make is the orientation it hands
+ * back to the caller. This holds element by element, needs no matching random
+ * draw between the two back-ends, and is checked on each of them in turn.
+ *
+ * The uplink of a cellular scenario is almost entirely reverse evaluations,
+ * whereas the downlink has almost none, so a defect here is invisible in a
+ * downlink comparison and shifts every uplink SINR. Nothing else in the suite
+ * compares a device-generated channel matrix against the CPU's, in either
+ * orientation, which is how a 6 dB uplink offset went unnoticed.
+ */
+class ThreeGppGpuReverseLinkTest : public TestCase
+{
+  public:
+    /**
+     * Constructor
+     */
+    ThreeGppGpuReverseLinkTest();
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Evaluate one link both ways on one channel model and compare the two
+     * spectrum channel matrices.
+     *
+     * @param channelModel the channel model to exercise (CPU or GPU back-end)
+     * @param label name used in the failure messages
+     */
+    void CheckOneModel(Ptr<MatrixBasedChannelModel> channelModel, const std::string& label);
+
+    /**
+     * Rebuild the device's channel matrix on the CPU from the very parameters
+     * the device drew, and compare the two element by element.
+     *
+     * @param channelModel the device-backed channel model, already exercised
+     * @param sMob the mobility model of the transmitting end
+     * @param uMob the mobility model of the receiving end
+     * @param sAnt the antenna of the transmitting end
+     * @param uAnt the antenna of the receiving end
+     */
+    void CheckAgainstCpuReplay(Ptr<MatrixBasedChannelModel> channelModel,
+                               Ptr<const MobilityModel> sMob,
+                               Ptr<const MobilityModel> uMob,
+                               Ptr<const PhasedArrayModel> sAnt,
+                               Ptr<const PhasedArrayModel> uAnt);
+
+    /**
+     * Check that the delivered power spectral density is the one the delivered
+     * channel matrix implies.
+     *
+     * With no precoding the model's own contract is
+     * psd[rb] = (1/nTx) * sum_rx |sum_tx H[rx,tx,rb]|^2, H already carrying
+     * sqrt of the transmitted psd. A receiver reads the psd, so a matrix that
+     * is right while the psd was never written from it is invisible to every
+     * comparison of matrices, and the signal arrives as if the channel applied
+     * nothing at all.
+     *
+     * @param params the evaluated signal, carrying both psd and matrix
+     * @param txPsd the psd handed to the evaluation
+     * @param label name used in the failure messages
+     */
+    void CheckPsdMatchesMatrix(Ptr<const SpectrumSignalParameters> params,
+                               Ptr<const SpectrumValue> txPsd,
+                               const std::string& label);
+};
+
+ThreeGppGpuReverseLinkTest::ThreeGppGpuReverseLinkTest()
+    : TestCase("A reverse-direction evaluation transposes the forward channel matrix")
+{
+}
+
+void
+ThreeGppGpuReverseLinkTest::CheckOneModel(Ptr<MatrixBasedChannelModel> channelModel,
+                                          const std::string& label)
+{
+    const bool replayOnCpu = label.find("GPU") != std::string::npos;
+    // Asymmetric port counts on purpose: a normalization or projection applied
+    // with the channel matrix's own orientation instead of the caller's cancels
+    // out when both ends have the same number of ports.
+    auto siteAnt = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(4),
+                                                                  "NumColumns",
+                                                                  UintegerValue(4));
+    auto termAnt = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(1),
+                                                                  "NumColumns",
+                                                                  UintegerValue(2));
+
+    // Both ends need a beam before they can be evaluated; a uniform one keeps
+    // the comparison about the orientation rather than about the beam.
+    auto uniformBeam = [](Ptr<UniformPlanarArray> ant) {
+        const size_t n = ant->GetNumElems();
+        PhasedArrayModel::ComplexVector w(n);
+        const std::complex<double> v(1.0 / std::sqrt(double(n)), 0.0);
+        for (size_t e = 0; e < n; ++e)
+        {
+            w[e] = v;
+        }
+        ant->SetBeamformingVector(w);
+    };
+    uniformBeam(siteAnt);
+    uniformBeam(termAnt);
+
+    auto siteNode = CreateObject<Node>();
+    auto termNode = CreateObject<Node>();
+    auto siteMob = CreateObject<ConstantPositionMobilityModel>();
+    auto termMob = CreateObject<ConstantPositionMobilityModel>();
+    siteMob->SetPosition(Vector(0.0, 0.0, 25.0));
+    termMob->SetPosition(Vector(70.0, 40.0, 1.5));
+    siteNode->AggregateObject(siteMob);
+    termNode->AggregateObject(termMob);
+
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channelModel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObject<ThreeGppUmaChannelConditionModel>()));
+
+    SpectrumValue5MhzFactory sf;
+    auto txPsd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+
+    auto evaluate = [&](Ptr<const MobilityModel> aMob,
+                        Ptr<const MobilityModel> bMob,
+                        Ptr<const PhasedArrayModel> aAnt,
+                        Ptr<const PhasedArrayModel> bAnt) {
+        auto params = Create<SpectrumSignalParameters>();
+        params->psd = txPsd->Copy();
+        return spectrumLoss->CalcRxPowerSpectralDensity(params,
+                                                        aMob,
+                                                        bMob,
+                                                        aAnt,
+                                                        bAnt,
+                                                        aAnt->GetBeamformingVector(),
+                                                        bAnt->GetBeamformingVector());
+    };
+
+    // A batching back-end only generates on its own device for the links it was
+    // handed, and it has to be told before the first evaluation: once the link
+    // has a matrix it counts as prepared and the batch stays empty. Without
+    // this the GPU leg silently measures the CPU base class and the test passes
+    // without having exercised the device at all.
+    channelModel->PrepareLinks({{siteMob, termMob, siteAnt, termAnt}});
+
+    // The first evaluation draws the realization; both directions then share it.
+    auto fwd = evaluate(siteMob, termMob, siteAnt, termAnt);
+    auto rev = evaluate(termMob, siteMob, termAnt, siteAnt);
+
+    NS_TEST_ASSERT_MSG_NE(fwd->spectrumChannelMatrix,
+                          nullptr,
+                          label << ": the forward evaluation produced no channel matrix");
+    NS_TEST_ASSERT_MSG_NE(rev->spectrumChannelMatrix,
+                          nullptr,
+                          label << ": the reverse evaluation produced no channel matrix");
+
+    const auto& f = *fwd->spectrumChannelMatrix;
+    const auto& r = *rev->spectrumChannelMatrix;
+
+    NS_TEST_ASSERT_MSG_EQ(r.GetNumRows(),
+                          f.GetNumCols(),
+                          label << ": the reverse matrix is not the forward one's transpose "
+                                   "(rows against columns)");
+    NS_TEST_ASSERT_MSG_EQ(r.GetNumCols(),
+                          f.GetNumRows(),
+                          label << ": the reverse matrix is not the forward one's transpose "
+                                   "(columns against rows)");
+    NS_TEST_ASSERT_MSG_EQ(r.GetNumPages(),
+                          f.GetNumPages(),
+                          label << ": the two directions disagree on the number of RBs");
+
+    // Element-wise, on the resource block carrying the most power, so that a
+    // failure reports a cell whose value is worth looking at.
+    size_t page = 0;
+    double best = -1.0;
+    for (size_t p = 0; p < f.GetNumPages(); ++p)
+    {
+        double acc = 0.0;
+        for (size_t i = 0; i < f.GetNumRows() * f.GetNumCols(); ++i)
+        {
+            acc += std::norm(f.GetPagePtr(p)[i]);
+        }
+        if (acc > best)
+        {
+            best = acc;
+            page = p;
+        }
+    }
+    NS_TEST_ASSERT_MSG_GT(best, 0.0, label << ": every resource block came back empty");
+
+    const double scale = std::sqrt(best / double(f.GetNumRows() * f.GetNumCols()));
+    for (size_t rx = 0; rx < f.GetNumRows(); ++rx)
+    {
+        for (size_t tx = 0; tx < f.GetNumCols(); ++tx)
+        {
+            const std::complex<double> a = f(rx, tx, page);
+            const std::complex<double> b = r(tx, rx, page);
+            NS_TEST_ASSERT_MSG_EQ_TOL(std::abs(a - b),
+                                      0.0,
+                                      1e-9 + 1e-6 * scale,
+                                      label << ": forward (" << rx << "," << tx << ") and reverse ("
+                                            << tx << "," << rx << ") differ on RB " << page << ": "
+                                            << a << " against " << b);
+        }
+    }
+
+    // Both directions: uplink is the one that matters here, and it is the one
+    // no other check in the suite reaches.
+    CheckPsdMatchesMatrix(fwd, txPsd, label + ", downlink");
+    CheckPsdMatchesMatrix(rev, txPsd, label + ", uplink");
+
+    // Only worth doing for a device: replaying the CPU's own draw through the
+    // CPU would compare it with itself.
+    if (replayOnCpu)
+    {
+        CheckAgainstCpuReplay(channelModel, siteMob, termMob, siteAnt, termAnt);
+    }
+}
+
+void
+ThreeGppGpuReverseLinkTest::CheckAgainstCpuReplay(Ptr<MatrixBasedChannelModel> channelModel,
+                                                  Ptr<const MobilityModel> sMob,
+                                                  Ptr<const MobilityModel> uMob,
+                                                  Ptr<const PhasedArrayModel> sAnt,
+                                                  Ptr<const PhasedArrayModel> uAnt)
+{
+    auto params = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+        channelModel->GetParams(sMob, uMob));
+    NS_TEST_ASSERT_MSG_NE(params, nullptr, "the device published no channel parameters");
+    NS_TEST_ASSERT_MSG_GT(params->m_reducedClusterNumber,
+                          0,
+                          "the device published parameters with no clusters");
+
+    auto device = channelModel->GetChannel(sMob, uMob, sAnt, uAnt);
+    NS_TEST_ASSERT_MSG_NE(device, nullptr, "the device published no channel matrix");
+
+    auto replay = CreateObject<CpuChannelReplay>();
+    replay->SetAttribute("Frequency", DoubleValue(4e9));
+    replay->SetAttribute("Scenario", StringValue("UMa"));
+    auto condition =
+        CreateObject<ThreeGppUmaChannelConditionModel>()->GetChannelCondition(sMob, uMob);
+    auto table = replay->GetThreeGppTable(sMob, uMob, condition);
+    auto expected = replay->GetNewChannel(params, table, sMob, uMob, sAnt, uAnt);
+    NS_TEST_ASSERT_MSG_NE(expected, nullptr, "the CPU replay produced no channel matrix");
+
+    const auto& d = device->m_channel;
+    const auto& e = expected->m_channel;
+    NS_TEST_ASSERT_MSG_EQ(d.GetNumRows(), e.GetNumRows(), "replayed matrix has other rows");
+    NS_TEST_ASSERT_MSG_EQ(d.GetNumCols(), e.GetNumCols(), "replayed matrix has other columns");
+    NS_TEST_ASSERT_MSG_EQ(d.GetNumPages(), e.GetNumPages(), "replayed matrix has other clusters");
+
+    // Compare the per-cluster power, which is what a SINR depends on, before
+    // the individual coefficients: a phase convention that differs harmlessly
+    // would otherwise bury the one difference that matters.
+    // Element by element, not only the cluster power: a phase or polarisation
+    // slip keeps the power of a cluster and still changes every beamformed gain.
+    double worstElem = 0.0;
+    double rms = 0.0;
+    for (size_t c = 0; c < d.GetNumPages(); ++c)
+    {
+        double pd = 0.0;
+        double pe = 0.0;
+        for (size_t i = 0; i < d.GetNumRows() * d.GetNumCols(); ++i)
+        {
+            pd += std::norm(d.GetPagePtr(c)[i]);
+            pe += std::norm(e.GetPagePtr(c)[i]);
+            worstElem = std::max(worstElem, std::abs(d.GetPagePtr(c)[i] - e.GetPagePtr(c)[i]));
+        }
+        rms += pe;
+        NS_TEST_ASSERT_MSG_EQ(std::isfinite(pe),
+                              true,
+                              "the CPU replay of cluster " << c << " is not finite: the device "
+                                                           << "published incomplete parameters");
+        const double ref = std::max(pd, pe);
+        NS_TEST_ASSERT_MSG_EQ_TOL(pd,
+                                  pe,
+                                  1e-12 + 1e-3 * ref,
+                                  "cluster " << c << " carries " << pd << " on the device against "
+                                             << pe << " when the CPU is given the same parameters");
+    }
+    rms = std::sqrt(rms / double(d.GetNumRows() * d.GetNumCols() * d.GetNumPages()));
+    NS_TEST_ASSERT_MSG_LT(worstElem,
+                          1e-2 * rms + 1e-12,
+                          "an element of the device matrix is "
+                              << worstElem << " from the CPU replay (rms " << rms << ")");
+}
+
+void
+ThreeGppGpuReverseLinkTest::CheckPsdMatchesMatrix(Ptr<const SpectrumSignalParameters> params,
+                                                  Ptr<const SpectrumValue> txPsd,
+                                                  const std::string& label)
+{
+    NS_TEST_ASSERT_MSG_NE(params, nullptr, label << ": no signal came back");
+    auto h = params->spectrumChannelMatrix;
+    NS_TEST_ASSERT_MSG_NE(h, nullptr, label << ": no channel matrix came back");
+
+    const size_t nRb = params->psd->GetValuesN();
+    NS_TEST_ASSERT_MSG_EQ(h->GetNumPages(), nRb, label << ": matrix and psd disagree on RBs");
+
+    const size_t nRx = h->GetNumRows();
+    const size_t nTx = h->GetNumCols();
+    double worstRel = 0.0;
+    size_t worstRb = 0;
+    double sumGot = 0.0;
+    double sumWant = 0.0;
+    for (size_t rb = 0; rb < nRb; ++rb)
+    {
+        double want = 0.0;
+        for (size_t rx = 0; rx < nRx; ++rx)
+        {
+            std::complex<double> row{0.0, 0.0};
+            for (size_t tx = 0; tx < nTx; ++tx)
+            {
+                row += (*h)(rx, tx, rb);
+            }
+            want += std::norm(row);
+        }
+        want /= double(nTx);
+        const double got = (*params->psd)[rb];
+        sumGot += got;
+        sumWant += want;
+        const double ref = std::max(std::abs(got), std::abs(want));
+        if (ref > 0.0)
+        {
+            const double rel = std::abs(got - want) / ref;
+            if (rel > worstRel)
+            {
+                worstRel = rel;
+                worstRb = rb;
+            }
+        }
+    }
+
+    // A psd left exactly at its input is the failure this is here to catch, so
+    // say so rather than reporting an anonymous mismatch.
+    const double sumIn = Sum(*txPsd);
+    if (std::abs(sumGot - sumIn) <= 0.0)
+    {
+        NS_TEST_ASSERT_MSG_EQ(true,
+                              false,
+                              label << ": the delivered psd is exactly the transmitted one ("
+                                    << sumGot << "), so no channel was applied; the matrix "
+                                    << "implies " << sumWant);
+    }
+    NS_TEST_ASSERT_MSG_LT(worstRel,
+                          1e-6,
+                          label << ": delivered psd does not match its own channel matrix; worst "
+                                << "at RB " << worstRb << ", total delivered " << sumGot
+                                << " against " << sumWant << " implied");
+}
+
+void
+ThreeGppGpuReverseLinkTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModel>(), "CPU channel model");
+    Simulator::Destroy();
+
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModelWgpuMezzanine>(), "GPU channel model");
+    Simulator::Destroy();
+}
+#endif // NS3_3GPP_GPU
+
+#ifdef NS3_3GPP_GPU
+/**
+ * @ingroup spectrum-tests
+ *
+ * Records what a receiver was handed, so a test can look at the delivered
+ * signal rather than at the return value of a directly called loss model.
+ */
+class DeliveredSignalPhy : public SpectrumPhy
+{
+  public:
+    /// @return the type id
+    static TypeId GetTypeId()
+    {
+        static TypeId tid = TypeId("ns3::DeliveredSignalPhy")
+                                .SetParent<SpectrumPhy>()
+                                .AddConstructor<DeliveredSignalPhy>();
+        return tid;
+    }
+
+    void SetDevice(Ptr<NetDevice> d) override
+    {
+        m_device = d;
+    }
+
+    Ptr<NetDevice> GetDevice() const override
+    {
+        return m_device;
+    }
+
+    void SetMobility(Ptr<MobilityModel> m) override
+    {
+        m_mobility = m;
+    }
+
+    Ptr<MobilityModel> GetMobility() const override
+    {
+        return m_mobility;
+    }
+
+    void SetChannel(Ptr<SpectrumChannel> c) override
+    {
+        m_channel = c;
+    }
+
+    Ptr<const SpectrumModel> GetRxSpectrumModel() const override
+    {
+        return m_model;
+    }
+
+    Ptr<Object> GetAntenna() const override
+    {
+        return m_antenna;
+    }
+
+    void StartRx(Ptr<SpectrumSignalParameters> params) override
+    {
+        m_rx = params;
+        m_all.push_back(params);
+    }
+
+    Ptr<NetDevice> m_device;                          //!< unused, required by the interface
+    Ptr<MobilityModel> m_mobility;                    //!< this receiver's mobility
+    Ptr<SpectrumChannel> m_channel;                   //!< the channel it listens on
+    Ptr<const SpectrumModel> m_model;                 //!< the spectrum it listens on
+    Ptr<Object> m_antenna;                            //!< its phased array
+    Ptr<SpectrumSignalParameters> m_rx;               //!< the signal as delivered
+    std::vector<Ptr<SpectrumSignalParameters>> m_all; //!< every signal delivered, in order
+};
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * The power delivered through the channel must be the power the delivered
+ * channel matrix implies, in both directions, on the CPU and on the device.
+ *
+ * The suite's other checks call the loss model directly, which is not how a
+ * simulation reaches it: with the delivery hook of the device-resident pipeline
+ * the evaluation happens inside the channel, on a different route with its own
+ * early exits. A matrix that is right while the power was never written from it
+ * passes every comparison of matrices and still delivers a signal as though the
+ * channel applied nothing, so the two are checked against each other here.
+ *
+ * Downlink and uplink are both run because they are not symmetric in the
+ * implementation: the uplink is almost entirely reverse-orientation
+ * evaluations, and its receiver is the end with the large array.
+ */
+class ThreeGppGpuDeliveredPowerTest : public TestCase
+{
+  public:
+    ThreeGppGpuDeliveredPowerTest();
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Deliver one transmission each way and check both against their matrices.
+     * @param channelModel the channel model to install
+     * @param label name used in the failure messages
+     */
+    void CheckOneModel(Ptr<MatrixBasedChannelModel> channelModel, const std::string& label);
+
+    /**
+     * @param params the delivered signal
+     * @param label name used in the failure messages
+     */
+    void CheckDelivered(Ptr<const SpectrumSignalParameters> params, const std::string& label);
+};
+
+ThreeGppGpuDeliveredPowerTest::ThreeGppGpuDeliveredPowerTest()
+    : TestCase("Power delivered through the channel matches its own channel matrix")
+{
+}
+
+void
+ThreeGppGpuDeliveredPowerTest::CheckDelivered(Ptr<const SpectrumSignalParameters> params,
+                                              const std::string& label)
+{
+    NS_TEST_ASSERT_MSG_NE(params, nullptr, label << ": nothing was delivered");
+    auto h = params->spectrumChannelMatrix;
+    NS_TEST_ASSERT_MSG_NE(h, nullptr, label << ": the delivered signal carries no matrix");
+    const size_t nRb = params->psd->GetValuesN();
+    NS_TEST_ASSERT_MSG_EQ(h->GetNumPages(), nRb, label << ": matrix and psd disagree on RBs");
+
+    double got = 0.0;
+    double want = 0.0;
+    for (size_t rb = 0; rb < nRb; ++rb)
+    {
+        double w = 0.0;
+        for (size_t rx = 0; rx < h->GetNumRows(); ++rx)
+        {
+            std::complex<double> row{0.0, 0.0};
+            for (size_t tx = 0; tx < h->GetNumCols(); ++tx)
+            {
+                row += (*h)(rx, tx, rb);
+            }
+            w += std::norm(row);
+        }
+        want += w / double(h->GetNumCols());
+        got += (*params->psd)[rb];
+    }
+    NS_TEST_ASSERT_MSG_GT(got, 0.0, label << ": no power was delivered at all");
+    // Cauchy-Schwarz: (1/nTx)|sum_tx h|^2 <= sum_tx |h|^2, so the delivered
+    // power can never exceed the matrix's total, whatever the beams did.
+    double bound = 0.0;
+    for (size_t rb = 0; rb < nRb; ++rb)
+    {
+        for (size_t i = 0; i < h->GetNumRows() * h->GetNumCols(); ++i)
+        {
+            bound += std::norm(h->GetPagePtr(rb)[i]);
+        }
+    }
+    if (bound > 0.0)
+    {
+        // Single precision on the device: with one transmit port the bound
+        // is an equality, reached up to rounding.
+        NS_TEST_ASSERT_MSG_LT(got,
+                              bound * (1.0 + 1e-5),
+                              label << ": delivered power " << got << " exceeds the matrix total "
+                                    << bound << " by a relative " << (got / bound - 1.0));
+    }
+    // A back-end may hand out a matrix it fills later, so an empty matrix is
+    // only a failure when the power disagrees with it.
+    if (want > 0.0)
+    {
+        const double rel = std::abs(got - want) / std::max(got, want);
+        NS_TEST_ASSERT_MSG_LT(rel,
+                              1e-6,
+                              label << ": delivered power " << got << " is not the " << want
+                                    << " its own channel matrix implies");
+    }
+}
+
+void
+ThreeGppGpuDeliveredPowerTest::CheckOneModel(Ptr<MatrixBasedChannelModel> channelModel,
+                                             const std::string& label)
+{
+    auto bigAnt = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                 UintegerValue(4),
+                                                                 "NumColumns",
+                                                                 UintegerValue(4));
+    auto smallAnt = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                   UintegerValue(1),
+                                                                   "NumColumns",
+                                                                   UintegerValue(2));
+    auto uniform = [](Ptr<UniformPlanarArray> ant) {
+        const size_t n = ant->GetNumElems();
+        PhasedArrayModel::ComplexVector w(n);
+        const std::complex<double> v(1.0 / std::sqrt(double(n)), 0.0);
+        for (size_t e = 0; e < n; ++e)
+        {
+            w[e] = v;
+        }
+        ant->SetBeamformingVector(w);
+    };
+    uniform(bigAnt);
+    uniform(smallAnt);
+
+    auto siteMob = CreateObject<ConstantPositionMobilityModel>();
+    // The terminal moves, so that the channel is evolved and regenerated over
+    // the run: the uplink of a moving terminal is where a wrong power showed up
+    // in the calibration scenario, and a static link at t=0 does not exercise
+    // either the Doppler terms or a refresh.
+    auto termMob = CreateObject<ConstantVelocityMobilityModel>();
+    siteMob->SetPosition(Vector(0.0, 0.0, 25.0));
+    termMob->SetPosition(Vector(60.0, 45.0, 1.5));
+    termMob->SetVelocity(Vector(8.33, 0.0, 0.0));
+    auto siteNode = CreateObject<Node>();
+    auto termNode = CreateObject<Node>();
+    siteNode->AggregateObject(siteMob);
+    termNode->AggregateObject(termMob);
+
+    auto splm = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    splm->SetChannelModel(channelModel);
+    splm->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    splm->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    splm->SetChannelModelAttribute("UpdatePeriod", TimeValue(MilliSeconds(100)));
+    splm->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+            "LinkO2iConditionToAntennaHeight",
+            BooleanValue(true))));
+
+    SpectrumValue5MhzFactory sf;
+    auto txPsd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+
+    // The device only generates for links it was handed, and it has to be told
+    // before the first evaluation.
+    channelModel->PrepareLinks({{siteMob, termMob, bigAnt, smallAnt}});
+
+    // No propagation loss model: the delivered power is then exactly what the
+    // channel applied, which is the quantity under test.
+    auto channel = CreateObject<MultiModelSpectrumChannel>();
+    channel->SetPropagationDelayModel(CreateObject<ConstantSpeedPropagationDelayModel>());
+    channel->AddPhasedArraySpectrumPropagationLossModel(splm);
+
+    auto sitePhy = CreateObject<DeliveredSignalPhy>();
+    sitePhy->m_mobility = siteMob;
+    sitePhy->m_antenna = bigAnt;
+    sitePhy->m_model = txPsd->GetSpectrumModel();
+    auto termPhy = CreateObject<DeliveredSignalPhy>();
+    termPhy->m_mobility = termMob;
+    termPhy->m_antenna = smallAnt;
+    termPhy->m_model = txPsd->GetSpectrumModel();
+    channel->AddRx(sitePhy);
+    channel->AddRx(termPhy);
+
+    auto send = [&](Ptr<DeliveredSignalPhy> from) {
+        auto p = Create<SpectrumSignalParameters>();
+        p->psd = txPsd->Copy();
+        p->duration = MilliSeconds(1);
+        p->txPhy = from;
+        channel->StartTx(p);
+    };
+
+    Simulator::Schedule(MilliSeconds(10), [&]() { send(sitePhy); }); // downlink
+    Simulator::Schedule(MilliSeconds(20), [&]() { send(termPhy); }); // uplink
+    Simulator::Schedule(MilliSeconds(30), [&]() {
+        CheckDelivered(termPhy->m_rx, label + ", downlink at 10 ms");
+        CheckDelivered(sitePhy->m_rx, label + ", uplink at 20 ms");
+    });
+    // After six update periods of a moving terminal.
+    Simulator::Schedule(MilliSeconds(610), [&]() { send(sitePhy); });
+    Simulator::Schedule(MilliSeconds(620), [&]() { send(termPhy); });
+    Simulator::Stop(MilliSeconds(640));
+    Simulator::Run();
+
+    CheckDelivered(termPhy->m_rx, label + ", downlink at 610 ms");
+    CheckDelivered(sitePhy->m_rx, label + ", uplink at 620 ms");
+    Simulator::Destroy();
+}
+
+void
+ThreeGppGpuDeliveredPowerTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModel>(), "CPU channel model");
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModelWgpuMezzanine>(), "GPU channel model");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * With arrays partitioned into ports, the power delivered through the channel
+ * must be the power the CPU derives from the same realization, in both
+ * directions.
+ *
+ * The other delivery checks use single-port arrays, on which the element and
+ * the port matrix are one and the same. A cellular scenario has a site array of
+ * many elements per port and a terminal array of one element per port, and it
+ * is only there that a back-end contracts elements onto ports itself, with the
+ * beam weights applied per port, and only on the uplink that it does so with
+ * the two ends swapped. Each back-end's realization is fetched after delivery
+ * and evaluated again by the CPU loss model, so no matching random draw is
+ * needed: the delivered psd and port matrix must agree with that evaluation.
+ */
+class ThreeGppGpuPortMappingTest : public TestCase
+{
+  public:
+    ThreeGppGpuPortMappingTest();
+
+  protected:
+    /**
+     * Constructor for a derived layout.
+     * @param name the test case name
+     */
+    explicit ThreeGppGpuPortMappingTest(const std::string& name);
+
+    void DoRun() override;
+
+    /**
+     * Deliver one transmission each way and check both against the CPU.
+     * @param channelModel the channel model to install
+     * @param label name used in the failure messages
+     */
+    void CheckOneModel(Ptr<MatrixBasedChannelModel> channelModel,
+                       const std::string& label,
+                       bool crossLink = false,
+                       bool quasiOmni = false);
+
+    /**
+     * @param delivered the signal as delivered through the channel
+     * @param reference the CPU's evaluation of the same realization
+     * @param label name used in the failure messages
+     */
+    void CheckAgainstCpu(Ptr<const SpectrumSignalParameters> delivered,
+                         Ptr<const SpectrumSignalParameters> reference,
+                         const std::string& label);
+};
+
+ThreeGppGpuPortMappingTest::ThreeGppGpuPortMappingTest()
+    : TestCase("Power delivered through ported arrays matches the CPU on the same realization")
+{
+}
+
+ThreeGppGpuPortMappingTest::ThreeGppGpuPortMappingTest(const std::string& name)
+    : TestCase(name)
+{
+}
+
+void
+ThreeGppGpuPortMappingTest::CheckAgainstCpu(Ptr<const SpectrumSignalParameters> delivered,
+                                            Ptr<const SpectrumSignalParameters> reference,
+                                            const std::string& label)
+{
+    NS_TEST_ASSERT_MSG_NE(delivered, nullptr, label << ": nothing was delivered");
+    NS_TEST_ASSERT_MSG_NE(reference, nullptr, label << ": the CPU produced no signal");
+    auto d = delivered->spectrumChannelMatrix;
+    auto r = reference->spectrumChannelMatrix;
+    NS_TEST_ASSERT_MSG_NE(d, nullptr, label << ": the delivered signal carries no matrix");
+    NS_TEST_ASSERT_MSG_NE(r, nullptr, label << ": the CPU signal carries no matrix");
+    // A static, port-rich link may be delivered with the transmit ports
+    // collapsed onto the transmit beam (one column): the received power and
+    // the receive-side structure are kept, so only the power is compared.
+    const bool collapsed = d->GetNumCols() == 1 && r->GetNumCols() > 1;
+    NS_TEST_ASSERT_MSG_EQ(d->GetNumRows(), r->GetNumRows(), label << ": receive ports differ");
+    if (!collapsed)
+    {
+        NS_TEST_ASSERT_MSG_EQ(d->GetNumCols(), r->GetNumCols(), label << ": transmit ports differ");
+    }
+    NS_TEST_ASSERT_MSG_EQ(d->GetNumPages(), r->GetNumPages(), label << ": RBs differ");
+
+    const double got = Sum(*delivered->psd);
+    const double want = Sum(*reference->psd);
+    NS_TEST_ASSERT_MSG_GT(want, 0.0, label << ": the CPU delivered no power at all");
+    // The no-precoding PSD sums the transmit ports coherently, and for a link
+    // seen off its beam they nearly cancel: in single precision the residue
+    // is a fraction of the ports' incoherent power, not of the (much smaller)
+    // result. That incoherent power is the scale of every PSD tolerance.
+    std::vector<double> incoherent(r->GetNumPages(), 0.0);
+    for (size_t k = 0; k < r->GetNumPages(); ++k)
+    {
+        for (size_t e = 0; e < r->GetNumRows() * r->GetNumCols(); ++e)
+        {
+            incoherent[k] += std::norm(r->GetPagePtr(k)[e]);
+        }
+        incoherent[k] /= double(std::max<size_t>(1, r->GetNumCols()));
+    }
+    const double incoherentTotal = std::accumulate(incoherent.begin(), incoherent.end(), 0.0);
+    // On a steered link the coherent sum exceeds the incoherent power, so the
+    // scale is whichever is larger.
+    double incoherentPeak = *std::max_element(incoherent.begin(), incoherent.end());
+    for (size_t k = 0; k < reference->psd->GetValuesN(); ++k)
+    {
+        incoherentPeak = std::max(incoherentPeak, (*reference->psd)[k]);
+    }
+    // 2e-3: the ray route forms the long term itself in single precision,
+    // over elements that nearly cancel for an off-beam interferer.
+    NS_TEST_ASSERT_MSG_LT(std::abs(got - want),
+                          2e-3 * std::max(want, incoherentTotal),
+                          label << ": delivered power " << got << " against " << want
+                                << " from the CPU on the same realization ("
+                                << 10.0 * std::log10(got / want) << " dB)");
+    if (collapsed || d->GetNumRows() != r->GetNumRows() || d->GetNumCols() != r->GetNumCols() ||
+        d->GetNumPages() != r->GetNumPages())
+    {
+        return; // the element check below indexes one matrix by the other's shape
+    }
+
+    // Element by element, on the strongest RB.
+    // Every resource block and every port, not only the strongest block: a
+    // channel whose power is right but spread wrongly over delay (across the
+    // sub-clusters of the strongest clusters, say) keeps the wideband sum and
+    // changes the frequency shape every per-block SINR is computed from.
+    double scale = 0.0;
+    for (size_t k = 0; k < r->GetNumPages(); ++k)
+    {
+        for (size_t e = 0; e < r->GetNumRows() * r->GetNumCols(); ++e)
+        {
+            scale = std::max(scale, std::norm(r->GetPagePtr(k)[e]));
+        }
+    }
+    scale = std::sqrt(scale);
+    double worst = 0.0;
+    size_t worstRb = 0;
+    for (size_t k = 0; k < r->GetNumPages(); ++k)
+    {
+        for (size_t e = 0; e < r->GetNumRows() * r->GetNumCols(); ++e)
+        {
+            const double err = std::abs(d->GetPagePtr(k)[e] - r->GetPagePtr(k)[e]);
+            if (err > worst)
+            {
+                worst = err;
+                worstRb = k;
+            }
+        }
+    }
+    NS_TEST_ASSERT_MSG_LT(worst,
+                          1e-9 + 1e-3 * scale,
+                          label << ": the delivered matrix is " << worst / std::max(scale, 1e-300)
+                                << " of the peak away from the CPU at RB " << worstRb);
+    double worstPsd = 0.0;
+    size_t worstPsdRb = 0;
+    for (size_t k = 0; k < reference->psd->GetValuesN(); ++k)
+    {
+        const double e = std::abs((*delivered->psd)[k] - (*reference->psd)[k]);
+        if (e > worstPsd)
+        {
+            worstPsd = e;
+            worstPsdRb = k;
+        }
+    }
+    // The PSD the delivered matrix itself implies at that block, to tell a
+    // reduction error from a channel error.
+    double fromMatrix = 0.0;
+    if (worstPsdRb < d->GetNumPages())
+    {
+        for (size_t rx = 0; rx < d->GetNumRows(); ++rx)
+        {
+            std::complex<double> row{0.0, 0.0};
+            for (size_t tx = 0; tx < d->GetNumCols(); ++tx)
+            {
+                row += (*d)(rx, tx, worstPsdRb);
+            }
+            fromMatrix += std::norm(row);
+        }
+        fromMatrix /= double(std::max<size_t>(1, d->GetNumCols()));
+    }
+    NS_TEST_ASSERT_MSG_LT(worstPsd,
+                          2e-3 * incoherentPeak,
+                          label << ": a resource block's power is " << worstPsd / incoherentPeak
+                                << " of the ports' incoherent power away from the CPU (RB "
+                                << worstPsdRb << ": delivered " << (*delivered->psd)[worstPsdRb]
+                                << ", CPU " << (*reference->psd)[worstPsdRb]
+                                << ", implied by the delivered matrix " << fromMatrix << ")");
+}
+
+void
+ThreeGppGpuPortMappingTest::CheckOneModel(Ptr<MatrixBasedChannelModel> channelModel,
+                                          const std::string& label,
+                                          bool crossLink,
+                                          bool quasiOmni)
+{
+    // The dense urban calibration layout: 8x8 dual-polarized site array with
+    // one vertical and eight horizontal ports, 1x2 dual-polarized terminal
+    // array with one element per port.
+    auto siteAnt = CreateObjectWithAttributes<UniformPlanarArray>(
+        "NumRows",
+        UintegerValue(8),
+        "NumColumns",
+        UintegerValue(8),
+        "IsDualPolarized",
+        BooleanValue(true),
+        "NumVerticalPorts",
+        UintegerValue(1),
+        "NumHorizontalPorts",
+        UintegerValue(8),
+        "AntennaElement",
+        PointerValue(CreateObject<ThreeGppAntennaModel>()));
+    // A cross link's receiver is another site: the same sectored array,
+    // turned to face the transmitter, at a site's height.
+    auto termAnt = crossLink ? CreateObjectWithAttributes<UniformPlanarArray>(
+                                   "NumRows",
+                                   UintegerValue(8),
+                                   "NumColumns",
+                                   UintegerValue(8),
+                                   "IsDualPolarized",
+                                   BooleanValue(true),
+                                   "NumVerticalPorts",
+                                   UintegerValue(1),
+                                   "NumHorizontalPorts",
+                                   UintegerValue(8),
+                                   "BearingAngle",
+                                   DoubleValue(M_PI),
+                                   "AntennaElement",
+                                   PointerValue(CreateObject<ThreeGppAntennaModel>()))
+                             : CreateObjectWithAttributes<UniformPlanarArray>(
+                                   "NumRows",
+                                   UintegerValue(1),
+                                   "NumColumns",
+                                   UintegerValue(2),
+                                   "IsDualPolarized",
+                                   BooleanValue(true),
+                                   "NumVerticalPorts",
+                                   UintegerValue(1),
+                                   "NumHorizontalPorts",
+                                   UintegerValue(2),
+                                   "AntennaElement",
+                                   PointerValue(CreateObject<IsotropicAntennaModel>()));
+
+    auto siteMob = CreateObject<ConstantPositionMobilityModel>();
+    auto termMob = CreateObject<ConstantPositionMobilityModel>();
+    siteMob->SetPosition(Vector(0.0, 0.0, 25.0));
+    termMob->SetPosition(crossLink ? Vector(60.0, 30.0, 25.0) : Vector(30.0, 15.0, 1.5));
+    auto siteNode = CreateObject<Node>();
+    auto termNode = CreateObject<Node>();
+    siteNode->AggregateObject(siteMob);
+    termNode->AggregateObject(termMob);
+
+    // Beams pointed at each other, as the ideal beamforming would; or the
+    // quasi-omni transmit beam of the control channel, a quadratic phase over
+    // every element of every port (the NR CreateQuasiOmniBfv), which spans the
+    // ports the way no steered beam does.
+    if (quasiOmni)
+    {
+        const uint32_t rows = siteAnt->GetNumRows();
+        const uint32_t cols = siteAnt->GetNumColumns();
+        const uint32_t pols = siteAnt->IsDualPol() ? 2 : 1;
+        PhasedArrayModel::ComplexVector omni(rows * cols * pols);
+        const double power = 1.0 / std::sqrt(double(siteAnt->GetNumElemsPerPort()));
+        size_t k = 0;
+        for (uint32_t pol = 0; pol < pols; ++pol)
+        {
+            for (uint32_t r = 0; r < rows; ++r)
+            {
+                const double pr = rows % 2 == 0 ? M_PI * r * r / rows : M_PI * r * (r + 1) / rows;
+                for (uint32_t c = 0; c < cols; ++c)
+                {
+                    const double pc =
+                        cols % 2 == 0 ? M_PI * c * c / cols : M_PI * c * (c + 1) / cols;
+                    omni[k++] = std::polar(power, pr + pc);
+                }
+            }
+        }
+        siteAnt->SetBeamformingVector(omni);
+    }
+    else
+    {
+        siteAnt->SetBeamformingVector(
+            siteAnt->GetBeamformingVector(Angles(termMob->GetPosition(), siteMob->GetPosition())));
+    }
+    termAnt->SetBeamformingVector(
+        termAnt->GetBeamformingVector(Angles(siteMob->GetPosition(), termMob->GetPosition())));
+
+    auto splm = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    splm->SetChannelModel(channelModel);
+    splm->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    splm->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    splm->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+            "LinkO2iConditionToAntennaHeight",
+            BooleanValue(true))));
+
+    SpectrumValue5MhzFactory sf;
+    auto txPsd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+
+    // Both ends of a cross link transmit, which is what makes the device
+    // classify the receiver as a site.
+    if (crossLink)
+    {
+        channelModel->PrepareLinks(
+            {{siteMob, termMob, siteAnt, termAnt}, {termMob, siteMob, termAnt, siteAnt}});
+    }
+    else
+    {
+        channelModel->PrepareLinks({{siteMob, termMob, siteAnt, termAnt}});
+    }
+
+    auto channel = CreateObject<MultiModelSpectrumChannel>();
+    channel->SetPropagationDelayModel(CreateObject<ConstantSpeedPropagationDelayModel>());
+    channel->AddPhasedArraySpectrumPropagationLossModel(splm);
+
+    auto sitePhy = CreateObject<DeliveredSignalPhy>();
+    sitePhy->m_mobility = siteMob;
+    sitePhy->m_antenna = siteAnt;
+    sitePhy->m_model = txPsd->GetSpectrumModel();
+    auto termPhy = CreateObject<DeliveredSignalPhy>();
+    termPhy->m_mobility = termMob;
+    termPhy->m_antenna = termAnt;
+    termPhy->m_model = txPsd->GetSpectrumModel();
+    channel->AddRx(sitePhy);
+    channel->AddRx(termPhy);
+
+    auto send = [&](Ptr<DeliveredSignalPhy> from) {
+        auto p = Create<SpectrumSignalParameters>();
+        p->psd = txPsd->Copy();
+        p->duration = MilliSeconds(1);
+        p->txPhy = from;
+        channel->StartTx(p);
+    };
+    // A device-resident back-end hands the receiver a matrix it fills in a
+    // batch once the reception ends; the receiver in a simulation asks for
+    // that batch at the end of the slot, and so does this.
+    auto settle = [&](Ptr<DeliveredSignalPhy> at) {
+        auto mez = DynamicCast<ThreeGppChannelModelWgpuMezzanine>(channelModel);
+        if (mez && at->m_rx && at->m_rx->spectrumChannelMatrix)
+        {
+            mez->FlushDeferredSpec();
+            mez->MaterializeResidentHBatch({at->m_rx->spectrumChannelMatrix});
+        }
+    };
+    Simulator::Schedule(MilliSeconds(10), [&]() { send(sitePhy); }); // downlink
+    Simulator::Schedule(MilliSeconds(11), [&]() { settle(termPhy); });
+    Simulator::Schedule(MilliSeconds(20), [&]() { send(termPhy); }); // uplink
+    Simulator::Schedule(MilliSeconds(21), [&]() { settle(sitePhy); });
+    Simulator::Stop(MilliSeconds(30));
+    Simulator::Run();
+
+    // The realization the back-end used, evaluated again by the CPU loss
+    // model with the same antennas and beams. Nothing moves, so the time of
+    // the evaluation does not matter.
+    auto fixed = CreateObject<FixedChannelModel>();
+    fixed->m_matrix = channelModel->GetChannel(siteMob, termMob, siteAnt, termAnt);
+    fixed->m_params = channelModel->GetParams(siteMob, termMob);
+    NS_TEST_ASSERT_MSG_NE(fixed->m_matrix, nullptr, label << ": no realization was published");
+    NS_TEST_ASSERT_MSG_NE(fixed->m_params, nullptr, label << ": no parameters were published");
+    NS_TEST_ASSERT_MSG_EQ(fixed->m_matrix->m_channel.GetNumRows(),
+                          termAnt->GetNumElems(),
+                          label << ": the realization is not an element matrix (rows)");
+    NS_TEST_ASSERT_MSG_EQ(fixed->m_matrix->m_channel.GetNumCols(),
+                          siteAnt->GetNumElems(),
+                          label << ": the realization is not an element matrix (columns)");
+    fixed->SetAttribute("Frequency", DoubleValue(4e9));
+    fixed->SetAttribute("Scenario", StringValue("UMa"));
+    auto cpu = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    cpu->SetChannelModel(fixed);
+    auto reference = [&](Ptr<const MobilityModel> aMob,
+                         Ptr<const MobilityModel> bMob,
+                         Ptr<const PhasedArrayModel> aAnt,
+                         Ptr<const PhasedArrayModel> bAnt) {
+        auto p = Create<SpectrumSignalParameters>();
+        p->psd = txPsd->Copy();
+        return cpu->CalcRxPowerSpectralDensity(p,
+                                               aMob,
+                                               bMob,
+                                               aAnt,
+                                               bAnt,
+                                               aAnt->GetBeamformingVector(),
+                                               bAnt->GetBeamformingVector());
+    };
+    CheckAgainstCpu(termPhy->m_rx,
+                    reference(siteMob, termMob, siteAnt, termAnt),
+                    label + ", downlink");
+    CheckAgainstCpu(sitePhy->m_rx,
+                    reference(termMob, siteMob, termAnt, siteAnt),
+                    label + ", uplink");
+    Simulator::Destroy();
+}
+
+void
+ThreeGppGpuPortMappingTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModel>(), "CPU channel model");
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModelWgpuMezzanine>(), "GPU channel model");
+
+    // The device's own long-term generation packs the beam weights on the host
+    // by a route of its own, separate from the refresh path just checked.
+    setenv("MEZ_LT_GEN", "1", 1);
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModelWgpuMezzanine>(),
+                  "GPU channel model, long terms generated on the device");
+    unsetenv("MEZ_LT_GEN");
+
+    // The ray long-term kernel never sees a matrix: it contracts the beams
+    // against the resident ray parameters, in both directions.
+    setenv("MEZ_LT_RAY", "1", 1);
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModelWgpuMezzanine>(),
+                  "GPU channel model, long terms from the ray parameters");
+    setenv("MEZ_LT_RAY", "0", 1);
+
+    // Site to site: the receiver is a sectored array at a site's height, the
+    // long term has 16 x 16 ports, and the device carries the link on its grid
+    // as it does a terminal.
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModel>(), "CPU channel model, site to site", true);
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModelWgpuMezzanine>(),
+                  "GPU channel model, site to site",
+                  true);
+    // The ray kernel needs no element matrix on the host for a port-rich link;
+    // the comparison below does, so ask for it.
+    setenv("MEZ_LT_RAY", "1", 1);
+    setenv("MEZ_HOST_MATRIX", "1", 1);
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModelWgpuMezzanine>(),
+                  "GPU channel model, site to site, long terms from the ray parameters",
+                  true);
+    unsetenv("MEZ_HOST_MATRIX");
+    setenv("MEZ_LT_RAY", "0", 1);
+
+    // The control channel's quasi-omni transmit beam, on each device route.
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModel>(),
+                  "CPU channel model, quasi-omni",
+                  false,
+                  true);
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModelWgpuMezzanine>(),
+                  "GPU channel model, quasi-omni",
+                  false,
+                  true);
+    setenv("MEZ_LT_RAY", "1", 1);
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModelWgpuMezzanine>(),
+                  "GPU channel model, quasi-omni, long terms from the ray parameters",
+                  false,
+                  true);
+    setenv("MEZ_LT_RAY", "0", 1);
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * A long term the device computed for one beam pair must not be handed out for
+ * another. The device keeps, per link, the long term of the beams the antennas
+ * held when the channel was generated; a request names its own beams (the
+ * transmitter's of the transmission, which the antenna may have left since),
+ * and it is those that must match, not the antennas' current ones.
+ */
+class ThreeGppGpuCachedLongTermBeamTest : public TestCase
+{
+  public:
+    ThreeGppGpuCachedLongTermBeamTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuCachedLongTermBeamTest::ThreeGppGpuCachedLongTermBeamTest()
+    : TestCase("A device long term is served only for the beams it was computed for")
+{
+}
+
+void
+ThreeGppGpuCachedLongTermBeamTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto siteAnt = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(2),
+                                                                  "NumColumns",
+                                                                  UintegerValue(2));
+    auto termAnt = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(1),
+                                                                  "NumColumns",
+                                                                  UintegerValue(2));
+    auto beam = [](Ptr<UniformPlanarArray> ant, bool alternate) {
+        const size_t n = ant->GetNumElems();
+        PhasedArrayModel::ComplexVector w(n);
+        const double a = 1.0 / std::sqrt(double(n));
+        for (size_t e = 0; e < n; ++e)
+        {
+            w[e] = std::complex<double>(alternate && (e % 2) ? -a : a, 0.0);
+        }
+        return w;
+    };
+    siteAnt->SetBeamformingVector(beam(siteAnt, false));
+    termAnt->SetBeamformingVector(beam(termAnt, false));
+
+    auto siteNode = CreateObject<Node>();
+    auto termNode = CreateObject<Node>();
+    auto siteMob = CreateObject<ConstantPositionMobilityModel>();
+    auto termMob = CreateObject<ConstantPositionMobilityModel>();
+    siteMob->SetPosition(Vector(0.0, 0.0, 25.0));
+    termMob->SetPosition(Vector(70.0, 40.0, 1.5));
+    siteNode->AggregateObject(siteMob);
+    termNode->AggregateObject(termMob);
+
+    auto channelModel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    channelModel->SetAttribute("Frequency", DoubleValue(4e9));
+    channelModel->SetAttribute("Scenario", StringValue("UMa"));
+    channelModel->SetAttribute("ChannelConditionModel",
+                               PointerValue(CreateObject<ThreeGppUmaChannelConditionModel>()));
+    channelModel->PrepareLinks({{siteMob, termMob, siteAnt, termAnt}});
+    auto matrix = channelModel->GetChannel(siteMob, termMob, siteAnt, termAnt);
+    NS_TEST_ASSERT_MSG_NE(matrix, nullptr, "no channel matrix");
+    const bool reverse = matrix->IsReverse(siteAnt->GetId(), termAnt->GetId());
+    Ptr<const PhasedArrayModel> sAnt = reverse ? termAnt : siteAnt;
+    Ptr<const PhasedArrayModel> uAnt = reverse ? siteAnt : termAnt;
+
+    auto own = channelModel->GetCachedLongTerm(matrix,
+                                               sAnt,
+                                               uAnt,
+                                               sAnt->GetBeamformingVector(),
+                                               uAnt->GetBeamformingVector());
+    NS_TEST_ASSERT_MSG_NE(own,
+                          nullptr,
+                          "the device kept no long term for the link's own beams, so the "
+                          "test does not reach the cache it is about");
+
+    // Another site beam, while the antenna still holds the first one.
+    const auto other = beam(siteAnt, true);
+    auto asked = channelModel->GetCachedLongTerm(matrix,
+                                                 sAnt,
+                                                 uAnt,
+                                                 reverse ? sAnt->GetBeamformingVector() : other,
+                                                 reverse ? other : uAnt->GetBeamformingVector());
+    if (asked && own)
+    {
+        double diff = 0.0;
+        for (size_t i = 0; i < own->GetSize() && i < asked->GetSize(); ++i)
+        {
+            diff += std::norm(own->GetValues()[i] - asked->GetValues()[i]);
+        }
+        NS_TEST_ASSERT_MSG_GT(diff,
+                              0.0,
+                              "the long term of the antennas' current beams was served for "
+                              "another beam pair");
+    }
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * Under wraparound the channel must use the wrapped link distance, on the
+ * device as on the CPU, in both directions.
+ *
+ * The wraparound model hands the channel a copy of the transmitter placed at a
+ * virtual, receiver-relative position, and that copy still reports the real
+ * node id, so the distance cannot be recovered by resolving the mobility from
+ * the node list. A device that does resolve it that way evaluates the unwrapped
+ * layout: the same link is then longer than the host thinks it is, which moves
+ * every distance-dependent parameter, the zenith spread of departure most of
+ * all. The wraparound model itself is the oracle here.
+ */
+class ThreeGppGpuWraparoundTest : public TestCase
+{
+  public:
+    ThreeGppGpuWraparoundTest();
+
+  private:
+    void DoRun() override;
+
+    /**
+     * @param channelModel the channel model to install
+     * @param label name used in the failure messages
+     */
+    void CheckOneModel(Ptr<MatrixBasedChannelModel> channelModel, const std::string& label);
+};
+
+ThreeGppGpuWraparoundTest::ThreeGppGpuWraparoundTest()
+    : TestCase("Under wraparound the channel uses the wrapped link distance")
+{
+}
+
+void
+ThreeGppGpuWraparoundTest::CheckOneModel(Ptr<MatrixBasedChannelModel> channelModel,
+                                         const std::string& label)
+{
+    const double isd = 200.0;
+    auto bigAnt = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                 UintegerValue(4),
+                                                                 "NumColumns",
+                                                                 UintegerValue(4));
+    auto smallAnt = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                   UintegerValue(1),
+                                                                   "NumColumns",
+                                                                   UintegerValue(2));
+    auto uniform = [](Ptr<UniformPlanarArray> ant) {
+        const size_t n = ant->GetNumElems();
+        PhasedArrayModel::ComplexVector w(n);
+        const std::complex<double> v(1.0 / std::sqrt(double(n)), 0.0);
+        for (size_t e = 0; e < n; ++e)
+        {
+            w[e] = v;
+        }
+        ant->SetBeamformingVector(w);
+    };
+    uniform(bigAnt);
+    uniform(smallAnt);
+
+    // A terminal placed far from its site, so that the wrapped image is the
+    // near one and the wrapped distance differs from the raw one.
+    auto siteMob = CreateObject<ConstantPositionMobilityModel>();
+    auto termMob = CreateObject<ConstantPositionMobilityModel>();
+    siteMob->SetPosition(Vector(0.0, 0.0, 25.0));
+    termMob->SetPosition(Vector(2.0 * isd, 0.0, 1.5));
+    auto siteNode = CreateObject<Node>();
+    auto termNode = CreateObject<Node>();
+    siteNode->AggregateObject(siteMob);
+    termNode->AggregateObject(termMob);
+
+    auto wrap = CreateObject<HexagonalWraparoundModel>(isd, 7);
+    wrap->AddSitePosition(Vector3D(0.0, 0.0, 25.0));
+
+    auto splm = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    splm->SetChannelModel(channelModel);
+    splm->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    splm->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    splm->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+            "LinkO2iConditionToAntennaHeight",
+            BooleanValue(true))));
+
+    // What the wrapped geometry of this link is, taken from the model that
+    // defines it rather than recomputed here.
+    auto virtualSite = wrap->GetVirtualMobilityModel(siteMob, termMob);
+    NS_TEST_ASSERT_MSG_NE(virtualSite, nullptr, label << ": no virtual mobility was produced");
+    const Vector vs = virtualSite->GetPosition();
+    const Vector t = termMob->GetPosition();
+    const double wrapped2D = std::hypot(vs.x - t.x, vs.y - t.y);
+    const double raw2D = std::hypot(siteMob->GetPosition().x - t.x, siteMob->GetPosition().y - t.y);
+    NS_TEST_ASSERT_MSG_GT(raw2D - wrapped2D,
+                          1.0,
+                          label << ": the scenario does not exercise wraparound, the wrapped and "
+                                   "raw distances agree");
+
+    SpectrumValue5MhzFactory sf;
+    auto txPsd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+    channelModel->PrepareLinks({{virtualSite, termMob, bigAnt, smallAnt}});
+
+    auto evaluate = [&](Ptr<const MobilityModel> aMob,
+                        Ptr<const MobilityModel> bMob,
+                        Ptr<const PhasedArrayModel> aAnt,
+                        Ptr<const PhasedArrayModel> bAnt) {
+        auto p = Create<SpectrumSignalParameters>();
+        p->psd = txPsd->Copy();
+        splm->CalcRxPowerSpectralDensity(p,
+                                         aMob,
+                                         bMob,
+                                         aAnt,
+                                         bAnt,
+                                         aAnt->GetBeamformingVector(),
+                                         bAnt->GetBeamformingVector());
+    };
+
+    // Both directions, with the transmitter always at its virtual position,
+    // which is what the channel is handed under wraparound.
+    evaluate(virtualSite, termMob, bigAnt, smallAnt);
+    evaluate(termMob, virtualSite, smallAnt, bigAnt);
+
+    auto params = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+        channelModel->GetParams(virtualSite, termMob));
+    NS_TEST_ASSERT_MSG_NE(params, nullptr, label << ": no channel parameters were published");
+    NS_TEST_ASSERT_MSG_EQ_TOL(params->m_dis2D,
+                              wrapped2D,
+                              1e-3,
+                              label << ": the channel used a link distance of " << params->m_dis2D
+                                    << " m where the wrapped geometry is " << wrapped2D
+                                    << " m (unwrapped would be " << raw2D << " m)");
+    Simulator::Destroy();
+}
+
+void
+ThreeGppGpuWraparoundTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModel>(), "CPU channel model");
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckOneModel(CreateObject<ThreeGppChannelModelWgpuMezzanine>(), "GPU channel model");
+}
+#endif // NS3_3GPP_GPU
+
 /**
  * @ingroup spectrum-tests
  *
@@ -4212,6 +5721,806 @@ ThreeGppBeamChangeInFlightTest::DoRun()
     // re-steered while the signal is still in flight.
     CheckOneModel(CreateObject<ThreeGppChannelModel>(), "CPU channel model");
 }
+
+#ifdef NS3_3GPP_GPU
+/**
+ * @ingroup spectrum-tests
+ *
+ * Several sites transmitting at one instant to several terminals, the way a
+ * simulation's wave puts a cell layout through the device: every delivered
+ * signal, serving or interfering, must carry the power the CPU computes on the
+ * published realization of its own link with the beams in force. The
+ * single-link checks above pass while a layout still hands a terminal another
+ * link's slot, beam or instant.
+ */
+class ThreeGppGpuMultiCellTest : public ThreeGppGpuPortMappingTest
+{
+  public:
+    ThreeGppGpuMultiCellTest();
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Deliver one instant of the layout and check every delivered signal.
+     * @param channelModel the channel model to install
+     * @param label name used in the failure messages
+     * @param quasiOmni transmit the control channel's quasi-omni beam instead of a steered one
+     * @param scale 0: one site and a sector of another; 1: the seven-site, 21-sector,
+     *        210-terminal layout of the calibration; 2: the same sites with three terminals each
+     * @param gains out: per link class, the delivered gain of every signal relative to its
+     *        path loss, in dB
+     */
+    void CheckLayout(Ptr<MatrixBasedChannelModel> channelModel,
+                     const std::string& label,
+                     bool quasiOmni,
+                     int scale = 0,
+                     std::map<std::string, std::vector<double>>* gains = nullptr);
+
+    /**
+     * The delivered gain distributions of the two generators on one layout
+     * must agree per link class: the realizations are independent draws, so
+     * the quantiles are compared, not the links.
+     */
+    void CheckEnsemble();
+
+    /// Read the delivered matrices only after every instant was dispatched.
+    bool m_lateRead{false};
+    /// Read each instant together with a target whose device copy was lost.
+    bool m_lostTarget{false};
+    /// Re-steer the sites after transmitting, before the channel evaluates.
+    bool m_resteerBeforeEval{false};
+};
+
+ThreeGppGpuMultiCellTest::ThreeGppGpuMultiCellTest()
+    : ThreeGppGpuPortMappingTest(
+          "Every signal of a multi-cell instant matches the CPU on its own realization")
+{
+}
+
+void
+ThreeGppGpuMultiCellTest::CheckLayout(Ptr<MatrixBasedChannelModel> channelModel,
+                                      const std::string& label,
+                                      bool quasiOmni,
+                                      int scale,
+                                      std::map<std::string, std::vector<double>>* gains)
+{
+    const bool calibrationScale = scale != 0;
+    // Three co-located sectors of one site, as the hexagonal layout has them,
+    // and one sector of another site.
+    // Or, at the calibration's scale, the seven sites of one ring with their
+    // 21 sectors and ten terminals each, whose one instant fills the device's
+    // slot rings and chunks the way a simulation's wave does.
+    std::vector<Vector> sitePos;
+    std::vector<double> bearing;
+    const double sectorBearing[3] = {M_PI / 6.0, 5.0 * M_PI / 6.0, -M_PI / 2.0};
+    const Vector sectorOffset[3] = {Vector(0.866, 0.5, 0.0),
+                                    Vector(-0.866, 0.5, 0.0),
+                                    Vector(0.0, -1.0, 0.0)};
+    std::vector<Vector> centres{Vector(0.0, 0.0, 25.0)};
+    if (calibrationScale)
+    {
+        for (int k = 0; k < 6; ++k)
+        {
+            const double a = M_PI / 6.0 + k * M_PI / 3.0;
+            centres.emplace_back(200.0 * std::cos(a), 200.0 * std::sin(a), 25.0);
+        }
+    }
+    for (const auto& c : centres)
+    {
+        for (int q = 0; q < 3; ++q)
+        {
+            sitePos.push_back(c + sectorOffset[q]);
+            bearing.push_back(sectorBearing[q]);
+        }
+    }
+    if (!calibrationScale)
+    {
+        sitePos.emplace_back(173.2, 100.0, 25.0);
+        bearing.push_back(-5.0 * M_PI / 6.0);
+    }
+    const size_t kSites = sitePos.size();
+    const size_t kTermsPerSite = scale == 1 ? 10 : (scale == 2 ? 3 : 2);
+
+    std::vector<Ptr<MobilityModel>> siteMob;
+    std::vector<Ptr<UniformPlanarArray>> siteAnt;
+    std::vector<Ptr<MobilityModel>> termMob;
+    std::vector<Ptr<UniformPlanarArray>> termAnt;
+    std::vector<size_t> serving;
+    // Every site node before any terminal node, as the calibration's grid
+    // creates them: the CPU model draws a link from its lower node id, so a
+    // terminal created before its site would take the site's departure
+    // spreads (ASD, ZSD) and the comparison would be of two conventions.
+    // Only the ensemble needs that; the per-link legs create each site just
+    // before its terminals, so that most sites have a larger node id than some
+    // terminal, which is where a wrongly oriented parameter set shows.
+    std::vector<Ptr<Node>> siteNodes(kSites);
+    for (auto& nd : siteNodes)
+    {
+        nd = gains ? CreateObject<Node>() : nullptr;
+    }
+    for (size_t i = 0; i < kSites; ++i)
+    {
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(sitePos[i]);
+        if (!siteNodes[i])
+        {
+            siteNodes[i] = CreateObject<Node>();
+        }
+        siteNodes[i]->AggregateObject(mob);
+        siteMob.push_back(mob);
+        siteAnt.push_back(CreateObjectWithAttributes<UniformPlanarArray>(
+            "NumRows",
+            UintegerValue(8),
+            "NumColumns",
+            UintegerValue(8),
+            "IsDualPolarized",
+            BooleanValue(true),
+            "NumVerticalPorts",
+            UintegerValue(1),
+            "NumHorizontalPorts",
+            UintegerValue(8),
+            "BearingAngle",
+            DoubleValue(bearing[i]),
+            "PolSlantAngle",
+            DoubleValue(M_PI / 4.0),
+            "DowntiltAngle",
+            DoubleValue(10.0 * M_PI / 180.0),
+            "AntennaElement",
+            PointerValue(CreateObject<ThreeGppAntennaModel>())));
+        for (size_t t = 0; t < kTermsPerSite; ++t)
+        {
+            // Along the sector's bearing, turned a little off it, at several
+            // ranges; at scale also on the floors of the calibration's buildings.
+            const double r = 40.0 + (calibrationScale ? 14.0 : 50.0) * double(t);
+            const double ang = bearing[i] + (t % 2 == 0 ? 0.2 : -0.35) + 0.05 * double(t);
+            const double h = calibrationScale ? 1.5 + 3.0 * double(t % 5) : 1.5;
+            // On foot, as the calibration terminals are: the Doppler of every
+            // instant and the geometry the device evaluates at must follow.
+            auto ue = CreateObject<ConstantVelocityMobilityModel>();
+            ue->SetPosition(sitePos[i] + Vector(r * std::cos(ang), r * std::sin(ang), h - 25.0));
+            ue->SetVelocity(Vector(0.6 * std::cos(ang + 1.0), 0.6 * std::sin(ang + 1.0), 0.0));
+            CreateObject<Node>()->AggregateObject(ue);
+            termMob.push_back(ue);
+            termAnt.push_back(CreateObjectWithAttributes<UniformPlanarArray>(
+                "NumRows",
+                UintegerValue(1),
+                "NumColumns",
+                UintegerValue(2),
+                "IsDualPolarized",
+                BooleanValue(true),
+                "NumVerticalPorts",
+                UintegerValue(1),
+                "NumHorizontalPorts",
+                UintegerValue(2),
+                "AntennaElement",
+                PointerValue(CreateObject<IsotropicAntennaModel>())));
+            serving.push_back(i);
+        }
+    }
+
+    // A site's beam: steered at its first terminal, or the control channel's
+    // quasi-omni quadratic phase over every element. A terminal's beam is
+    // steered at its serving site. The instants alternate between the two
+    // site beams as a slot's control and data symbols do.
+    auto setBeams = [&](bool omni) {
+        for (size_t i = 0; i < kSites; ++i)
+        {
+            if (omni)
+            {
+                const uint32_t rows = siteAnt[i]->GetNumRows();
+                const uint32_t cols = siteAnt[i]->GetNumColumns();
+                const uint32_t pols = siteAnt[i]->IsDualPol() ? 2 : 1;
+                PhasedArrayModel::ComplexVector v(rows * cols * pols);
+                const double power = 1.0 / std::sqrt(double(siteAnt[i]->GetNumElemsPerPort()));
+                size_t k = 0;
+                for (uint32_t pol = 0; pol < pols; ++pol)
+                {
+                    for (uint32_t r = 0; r < rows; ++r)
+                    {
+                        for (uint32_t c = 0; c < cols; ++c)
+                        {
+                            v[k++] = std::polar(power, M_PI * r * r / rows + M_PI * c * c / cols);
+                        }
+                    }
+                }
+                siteAnt[i]->SetBeamformingVector(v);
+            }
+            else
+            {
+                const auto& ue = termMob[i * kTermsPerSite];
+                siteAnt[i]->SetBeamformingVector(siteAnt[i]->GetBeamformingVector(
+                    Angles(ue->GetPosition(), siteMob[i]->GetPosition())));
+            }
+        }
+        for (size_t j = 0; j < termMob.size(); ++j)
+        {
+            termAnt[j]->SetBeamformingVector(termAnt[j]->GetBeamformingVector(
+                Angles(siteMob[serving[j]]->GetPosition(), termMob[j]->GetPosition())));
+        }
+    };
+
+    auto condModel = CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+        "LinkO2iConditionToAntennaHeight",
+        BooleanValue(true));
+    auto splm = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    splm->SetChannelModel(channelModel);
+    splm->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    splm->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    splm->SetChannelModelAttribute("ChannelConditionModel", PointerValue(condModel));
+    // Every receiver of a transmission gets its own path loss before the
+    // fading: a deferred request served with another receiver's scaling keeps
+    // every marginal and breaks every ratio, which no lossless layout shows.
+    auto pathLoss =
+        CreateObjectWithAttributes<ThreeGppUmaPropagationLossModel>("Frequency",
+                                                                    DoubleValue(4e9),
+                                                                    "ShadowingEnabled",
+                                                                    BooleanValue(true),
+                                                                    "ChannelConditionModel",
+                                                                    PointerValue(condModel));
+
+    SpectrumValue5MhzFactory sf;
+    auto txPsd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+
+    // The link states of both generators must be the same, or the classes hold
+    // different geometries: draw every link's condition up front, from a fixed
+    // stream, before any channel model consumes random numbers.
+    condModel->AssignStreams(4242);
+    for (size_t si = 0; si < kSites; ++si)
+    {
+        for (size_t tj = 0; tj < termMob.size(); ++tj)
+        {
+            condModel->GetChannelCondition(siteMob[si], termMob[tj]);
+        }
+    }
+
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (size_t i = 0; i < kSites; ++i)
+    {
+        for (size_t j = 0; j < termMob.size(); ++j)
+        {
+            specs.push_back({siteMob[i], termMob[j], siteAnt[i], termAnt[j]});
+        }
+    }
+    setBeams(quasiOmni); // the links are prepared with beams in place
+    channelModel->PrepareLinks(specs);
+
+    auto channel = CreateObject<MultiModelSpectrumChannel>();
+    channel->SetPropagationDelayModel(CreateObject<ConstantSpeedPropagationDelayModel>());
+    channel->AddPropagationLossModel(pathLoss);
+    channel->AddPhasedArraySpectrumPropagationLossModel(splm);
+
+    std::vector<Ptr<DeliveredSignalPhy>> sitePhy;
+    std::vector<Ptr<DeliveredSignalPhy>> termPhy;
+    for (size_t i = 0; i < kSites; ++i)
+    {
+        // A site only transmits here: what a site hears from another site
+        // during a downlink slot is not this test's subject.
+        auto phy = CreateObject<DeliveredSignalPhy>();
+        phy->m_mobility = siteMob[i];
+        phy->m_antenna = siteAnt[i];
+        phy->m_model = txPsd->GetSpectrumModel();
+        sitePhy.push_back(phy);
+    }
+    for (size_t j = 0; j < termMob.size(); ++j)
+    {
+        auto phy = CreateObject<DeliveredSignalPhy>();
+        phy->m_mobility = termMob[j];
+        phy->m_antenna = termAnt[j];
+        phy->m_model = txPsd->GetSpectrumModel();
+        channel->AddRx(phy);
+        termPhy.push_back(phy);
+    }
+
+    // Four instants half a slot apart: every site transmits in each, with the
+    // site beams alternating between the two kinds, starting with the one
+    // asked for. The CPU reference of every link is taken in the same
+    // instant, after the transmissions, on the realization then published;
+    // the terminals ask for the device's batch before the next instant.
+    const size_t kInstants = calibrationScale ? 2 : 4;
+    std::vector<std::vector<Ptr<SpectrumSignalParameters>>> references(kInstants);
+    auto mez = DynamicCast<ThreeGppChannelModelWgpuMezzanine>(channelModel);
+    for (size_t n = 0; n < kInstants; ++n)
+    {
+        const Time at = MilliSeconds(10) + MicroSeconds(500 * n);
+        const bool omni = (n % 2 == 0) ? quasiOmni : !quasiOmni;
+        Simulator::Schedule(at, [&, omni]() {
+            setBeams(omni);
+            for (const auto& from : sitePhy)
+            {
+                auto p = Create<SpectrumSignalParameters>();
+                p->psd = txPsd->Copy();
+                p->duration = MicroSeconds(400);
+                p->txPhy = from;
+                channel->StartTx(p);
+            }
+        });
+        Simulator::Schedule(at, [&, n, omni]() {
+            for (size_t i = 0; i < kSites; ++i)
+            {
+                for (size_t j = 0; j < termMob.size(); ++j)
+                {
+                    // The realization published for a link must be the
+                    // realization of THAT link: its first cluster of a LOS
+                    // link leaves the site towards the terminal, and the
+                    // clusters of any link centre on that direction. Two
+                    // links whose realizations were swapped keep every
+                    // marginal and still fail here.
+                    auto par = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+                        channelModel->GetParams(siteMob[i], termMob[j]));
+                    // Whichever way round the pair was generated, one angle row
+                    // of the parameters (departure or arrival) is seen from the
+                    // site, and the LOS cluster of a LOS link lies on the
+                    // terminal in that row. Realizations swapped between two
+                    // links keep every marginal and match neither row. (The
+                    // other clusters are no invariant: the CPU model too puts a
+                    // fifth of them, the weak ones, on the far side.)
+                    if (par && n == 0 && !par->m_rayAodRadian.empty() &&
+                        !par->m_rayAodRadian[0].empty())
+                    {
+                        // The published parameters must describe the matrix the
+                        // device built: rebuilt on the CPU from them, the element
+                        // matrix is the same. A parameter set labelled with the
+                        // wrong endpoint first keeps every marginal and rebuilds a
+                        // different, uncorrelated channel.
+                        auto device = channelModel->GetChannel(siteMob[i],
+                                                               termMob[j],
+                                                               siteAnt[i],
+                                                               termAnt[j]);
+                        auto replay = CreateObject<CpuChannelReplay>();
+                        replay->SetAttribute("Frequency", DoubleValue(4e9));
+                        replay->SetAttribute("Scenario", StringValue("UMa"));
+                        auto table = replay->GetThreeGppTable(
+                            siteMob[i],
+                            termMob[j],
+                            condModel->GetChannelCondition(siteMob[i], termMob[j]));
+                        // The device publishes the rays but not their count.
+                        auto copy = Create<ThreeGppChannelModel::ThreeGppChannelParams>(*par);
+                        copy->m_numRaysPerCluster = uint8_t(par->m_rayAodRadian[0].size());
+                        auto rebuilt = replay->GetNewChannel(copy,
+                                                             table,
+                                                             siteMob[i],
+                                                             termMob[j],
+                                                             siteAnt[i],
+                                                             termAnt[j]);
+                        NS_TEST_ASSERT_MSG_NE(device, nullptr, label << ": no device matrix");
+                        const auto& dv = device->m_channel.GetValues();
+                        const auto& rv = rebuilt->m_channel.GetValues();
+                        NS_TEST_ASSERT_MSG_EQ(dv.size(),
+                                              rv.size(),
+                                              label << ", site " << i << " to terminal " << j
+                                                    << ": the rebuild has another shape");
+                        double pa = 0.0;
+                        double pb = 0.0;
+                        std::complex<double> dot{0.0, 0.0};
+                        for (size_t e = 0; e < dv.size() && e < rv.size(); ++e)
+                        {
+                            pa += std::norm(dv[e]);
+                            pb += std::norm(rv[e]);
+                            dot += dv[e] * std::conj(rv[e]);
+                        }
+                        const double coherence =
+                            (pa > 0.0 && pb > 0.0) ? std::abs(dot) / std::sqrt(pa * pb) : 0.0;
+                        NS_TEST_ASSERT_MSG_GT(coherence,
+                                              0.999,
+                                              label << ", site " << i << " to terminal " << j
+                                                    << " (parameters labelled "
+                                                    << par->m_nodeIds.first << ","
+                                                    << par->m_nodeIds.second
+                                                    << "): the device matrix and the rebuild of "
+                                                       "its published parameters differ, coherence "
+                                                    << coherence);
+                    }
+                    // Only a link with a LOS ray centres its first cluster on the
+                    // LOS direction; an O2I link has none.
+                    if (par && par->m_angle.size() > 3 && !par->m_angle[2].empty() &&
+                        par->HasLosRay())
+                    {
+                        const Vector sp = siteMob[i]->GetPosition();
+                        const Vector tp = termMob[j]->GetPosition();
+                        const double geoAod = std::atan2(tp.y - sp.y, tp.x - sp.x) * 180.0 / M_PI;
+                        auto off = [](double a) { return std::abs(std::remainder(a, 360.0)); };
+                        const double firstErr = std::min(off(par->m_angle[0][0] - geoAod),
+                                                         off(par->m_angle[2][0] - geoAod));
+                        NS_TEST_ASSERT_MSG_LT(firstErr,
+                                              1.0,
+                                              label << ", instant " << n << ", site " << i
+                                                    << " to terminal " << j
+                                                    << ": the LOS cluster is " << firstErr
+                                                    << " deg off the terminal in both rows");
+                    }
+                    auto fixed = CreateObject<FixedChannelModel>();
+                    fixed->m_matrix =
+                        channelModel->GetChannel(siteMob[i], termMob[j], siteAnt[i], termAnt[j]);
+                    fixed->m_params = channelModel->GetParams(siteMob[i], termMob[j]);
+                    fixed->SetAttribute("Frequency", DoubleValue(4e9));
+                    fixed->SetAttribute("Scenario", StringValue("UMa"));
+                    auto cpu = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+                    cpu->SetChannelModel(fixed);
+                    auto p = Create<SpectrumSignalParameters>();
+                    p->psd = txPsd->Copy();
+                    *p->psd *=
+                        std::pow(10.0, pathLoss->CalcRxPower(0.0, siteMob[i], termMob[j]) / 10.0);
+                    references[n].push_back(
+                        fixed->m_matrix
+                            ? cpu->CalcRxPowerSpectralDensity(p,
+                                                              siteMob[i],
+                                                              termMob[j],
+                                                              siteAnt[i],
+                                                              termAnt[j],
+                                                              siteAnt[i]->GetBeamformingVector(),
+                                                              termAnt[j]->GetBeamformingVector())
+                            : nullptr);
+                }
+            }
+            if (m_resteerBeforeEval)
+            {
+                // A site that has already moved on to its next beam when the
+                // channel evaluates this instant's signals: they keep the
+                // beams they were transmitted with.
+                setBeams(!omni);
+            }
+        });
+        // The sites turn to their data beams while the control signals are
+        // still in flight, as a slot does: what was delivered keeps the beams
+        // of its own transmission.
+        Simulator::Schedule(at + MicroSeconds(100), [&, omni]() { setBeams(!omni); });
+        // Normally each instant is read before the next is dispatched; read
+        // late, the device's wave pool has to keep (or save) every earlier
+        // wave's matrices until the receivers ask for them.
+        Simulator::Schedule(m_lateRead ? MilliSeconds(18) : at + MicroSeconds(450), [&]() {
+            if (!mez)
+            {
+                return;
+            }
+            mez->FlushDeferredSpec();
+            std::vector<Ptr<const MatrixBasedChannelModel::Complex3DVector>> mats;
+            for (const auto& phy : termPhy)
+            {
+                for (const auto& rx : phy->m_all)
+                {
+                    if (rx->spectrumChannelMatrix)
+                    {
+                        mats.push_back(rx->spectrumChannelMatrix);
+                    }
+                }
+            }
+            if (m_lostTarget)
+            {
+                // Its wave was evicted before anyone saved it: the device copy
+                // is gone, and the rest of the batch must still be read.
+                auto lost = Create<MatrixBasedChannelModel::Complex3DVector>(1, 1, 1);
+                mez->m_residentH.Assign(PeekPointer(lost),
+                                        ThreeGppChannelModelWgpuMezzanine::ResidentH{
+                                            std::numeric_limits<uint64_t>::max(),
+                                            0,
+                                            1,
+                                            1});
+                mats.insert(mats.begin(), lost);
+            }
+            mez->MaterializeResidentHBatch(mats);
+        });
+    }
+    Simulator::Stop(MilliSeconds(20));
+    Simulator::Run();
+
+    for (size_t j = 0; j < termPhy.size(); ++j)
+    {
+        NS_TEST_ASSERT_MSG_EQ(termPhy[j]->m_all.size(),
+                              kSites * kInstants,
+                              label << ": terminal " << j
+                                    << " did not receive every site in every instant");
+        for (size_t n = 0; n < kInstants; ++n)
+        {
+            for (size_t k = 0; k < kSites && n * kSites + k < termPhy[j]->m_all.size(); ++k)
+            {
+                const auto& delivered = termPhy[j]->m_all[n * kSites + k];
+                size_t i = 0;
+                while (i < kSites && PeekPointer(sitePhy[i]) != PeekPointer(delivered->txPhy))
+                {
+                    ++i;
+                }
+                NS_TEST_ASSERT_MSG_LT(i, kSites, label << ": a signal came from no site");
+                std::ostringstream tag;
+                tag << label << ", instant " << n << ", site " << i << " to terminal " << j
+                    << (serving[j] == i ? " (serving)" : " (interfering)");
+                NS_TEST_ASSERT_MSG_NE(references[n][i * termMob.size() + j],
+                                      nullptr,
+                                      tag.str() << ": no realization was published");
+                CheckAgainstCpu(delivered, references[n][i * termMob.size() + j], tag.str());
+                if (gains && delivered->psd)
+                {
+                    // Path loss is evaluated at the terminal's current position;
+                    // the deliveries were half a millimetre ago, which is nothing.
+                    const double got = Sum(*delivered->psd);
+                    const double sent = Sum(*txPsd);
+                    const double pl = pathLoss->CalcRxPower(0.0, siteMob[i], termMob[j]);
+                    const bool los =
+                        condModel->GetChannelCondition(siteMob[i], termMob[j])->GetLosCondition() ==
+                        ChannelCondition::LosConditionValue::LOS;
+                    if (got > 0.0)
+                    {
+                        const bool o2iG =
+                            condModel->GetChannelCondition(siteMob[i], termMob[j])
+                                ->GetO2iCondition() == ChannelCondition::O2iConditionValue::O2I;
+                        (*gains)[std::string(los ? "LOS" : "NLOS") + (o2iG ? "-O2I" : "-OUT")]
+                            .push_back(10.0 * std::log10(got / sent) - pl);
+                    }
+                }
+            }
+        }
+    }
+    Simulator::Destroy();
+}
+
+void
+ThreeGppGpuMultiCellTest::DoRun()
+{
+    for (const bool quasiOmni : {false, true})
+    {
+        const std::string beam = quasiOmni ? ", quasi-omni" : ", steered";
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+        CheckLayout(CreateObject<ThreeGppChannelModel>(), "CPU channel model" + beam, quasiOmni);
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+        CheckLayout(CreateObject<ThreeGppChannelModelWgpuMezzanine>(),
+                    "GPU channel model" + beam,
+                    quasiOmni);
+        setenv("MEZ_LT_RAY", "1", 1);
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+        CheckLayout(CreateObject<ThreeGppChannelModelWgpuMezzanine>(),
+                    "GPU channel model, long terms from the ray parameters" + beam,
+                    quasiOmni);
+        setenv("MEZ_LT_RAY", "0", 1);
+    }
+    // The calibration's own scale, on the device routes only: the CPU
+    // references are what the layout is checked against.
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckLayout(CreateObject<ThreeGppChannelModelWgpuMezzanine>(),
+                "GPU channel model, calibration scale",
+                true,
+                1);
+    setenv("MEZ_LT_RAY", "1", 1);
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckLayout(CreateObject<ThreeGppChannelModelWgpuMezzanine>(),
+                "GPU channel model, long terms from the ray parameters, calibration scale",
+                true,
+                1);
+    setenv("MEZ_LT_RAY", "0", 1);
+
+    // The receivers read only after all four instants: with the suite's
+    // 1 MB wave pool every earlier wave is evicted before it is read, so
+    // what a receiver still holds must be saved ahead of the eviction, or it
+    // is delivered as a zero channel with its interferers missing.
+    m_lateRead = true;
+    for (const bool ray : {false, true})
+    {
+        if (ray)
+        {
+            setenv("MEZ_LT_RAY", "1", 1);
+        }
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+        CheckLayout(CreateObject<ThreeGppChannelModelWgpuMezzanine>(),
+                    ray ? "GPU channel model, long terms from the ray parameters, read late"
+                        : "GPU channel model, read late",
+                    true);
+        setenv("MEZ_LT_RAY", "0", 1);
+    }
+    m_lateRead = false;
+
+    m_lostTarget = true;
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckLayout(CreateObject<ThreeGppChannelModelWgpuMezzanine>(),
+                "GPU channel model, read with a lost target",
+                true);
+    m_lostTarget = false;
+
+    m_resteerBeforeEval = true;
+    setenv("MEZ_LT_RAY", "1", 1);
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    CheckLayout(CreateObject<ThreeGppChannelModelWgpuMezzanine>(),
+                "GPU channel model, long terms from the ray parameters, sites re-steered before "
+                "the evaluation",
+                true);
+    setenv("MEZ_LT_RAY", "0", 1);
+    m_resteerBeforeEval = false;
+
+    CheckEnsemble();
+}
+
+void
+ThreeGppGpuMultiCellTest::CheckEnsemble()
+{
+    // Independent draws on the same 21 sectors and 63 terminals, with the same
+    // link states, quasi-omni and steered site beams in turn: per link class,
+    // the distribution of the delivered gain relative to the path loss must be
+    // the same on both generators. It is what the calibration's SINR tails
+    // come from, and no per-link comparison can see it.
+    std::map<std::string, std::vector<double>> cpu;
+    std::map<std::string, std::vector<double>> gpu;
+    RngSeedManager::SetSeed(3);
+    RngSeedManager::SetRun(1);
+    CheckLayout(CreateObject<ThreeGppChannelModel>(), "CPU ensemble", true, 2, &cpu);
+    RngSeedManager::SetSeed(3);
+    RngSeedManager::SetRun(1);
+    CheckLayout(CreateObject<ThreeGppChannelModelWgpuMezzanine>(), "GPU ensemble", true, 2, &gpu);
+    NS_TEST_ASSERT_MSG_EQ(cpu.size(), 4u, "expected the four LOS / O2I link classes");
+    for (const auto& [cls, c] : cpu)
+    {
+        std::vector<double> cs = c;
+        std::vector<double> g = gpu[cls];
+        NS_TEST_ASSERT_MSG_EQ(g.size(), cs.size(), cls << ": the classes hold other links");
+        std::sort(cs.begin(), cs.end());
+        std::sort(g.begin(), g.end());
+        // Two-sample Kolmogorov-Smirnov distance, against the 0.1% critical
+        // value for the number of distinct links (two deliveries per link).
+        double ks = 0.0;
+        for (size_t a = 0, b = 0; a < cs.size() && b < g.size();)
+        {
+            (cs[a] <= g[b]) ? ++a : ++b;
+            ks = std::max(ks, std::abs(double(a) / cs.size() - double(b) / g.size()));
+        }
+        const double links = cs.size() / 2.0;
+        const double critical = 1.95 * std::sqrt(2.0 / links);
+        auto q = [](const std::vector<double>& v, double p) {
+            return v[std::min(v.size() - 1, size_t(p * v.size()))];
+        };
+        NS_TEST_ASSERT_MSG_LT(ks,
+                              critical,
+                              cls << ": delivered gain relative to path loss differs, KS " << ks
+                                  << " (critical " << critical << "); median " << q(g, 0.5)
+                                  << " dB on the device against " << q(cs, 0.5)
+                                  << " dB on the CPU, 5th percentile " << q(g, 0.05) << " against "
+                                  << q(cs, 0.05));
+    }
+}
+#endif // NS3_3GPP_GPU
+
+#ifdef NS3_CU3GPPCHAN
+/**
+ * @ingroup spectrum-tests
+ *
+ * The CUDA generator writes each link's element matrix on the host, and a
+ * host evaluation outside a channel delivery (the calibration example, a
+ * radio environment map) reads it there. The model once recorded only the
+ * WebGPU refresh's copies as materialised, so such an evaluation of a CUDA
+ * link aborted as if its matrix lived only on the device.
+ */
+class ThreeGppCudaHostEvaluationTest : public TestCase
+{
+  public:
+    ThreeGppCudaHostEvaluationTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppCudaHostEvaluationTest::ThreeGppCudaHostEvaluationTest()
+    : TestCase("Check host evaluations of links the CUDA generator produced")
+{
+}
+
+void
+ThreeGppCudaHostEvaluationTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    const char* previous = std::getenv("MEZ_BACKEND");
+    const std::string saved = previous ? previous : "";
+    setenv("MEZ_BACKEND", "aerial", 1);
+    auto channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    if (previous)
+    {
+        setenv("MEZ_BACKEND", saved.c_str(), 1);
+    }
+    else
+    {
+        unsetenv("MEZ_BACKEND");
+    }
+
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(3.5e9));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+            "LinkO2iConditionToAntennaHeight",
+            BooleanValue(true))));
+
+    auto makeEnd = [](const Vector& pos, uint32_t rows, uint32_t cols) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(pos);
+        node->AggregateObject(mob);
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        PhasedArrayModel::ComplexVector w(ant->GetNumElems());
+        for (size_t e = 0; e < ant->GetNumElems(); ++e)
+        {
+            w[e] = 1.0 / std::sqrt(double(ant->GetNumElems()));
+        }
+        ant->SetBeamformingVector(w);
+        return std::make_pair(Ptr<MobilityModel>(mob), Ptr<PhasedArrayModel>(ant));
+    };
+    std::vector<std::pair<Ptr<MobilityModel>, Ptr<PhasedArrayModel>>> sites;
+    for (uint32_t s = 0; s < 3; ++s)
+    {
+        const double a = 2.0 * M_PI * s / 3.0;
+        sites.push_back(makeEnd(Vector(300.0 * std::cos(a), 300.0 * std::sin(a), 25.0), 2, 2));
+    }
+    std::vector<std::pair<Ptr<MobilityModel>, Ptr<PhasedArrayModel>>> terminals;
+    for (uint32_t u = 0; u < 8; ++u)
+    {
+        const double a = 2.0 * M_PI * u / 8.0;
+        const double h = (u % 2) ? 1.5 : 7.5; // some terminals on an upper floor
+        terminals.push_back(makeEnd(Vector(150.0 * std::cos(a), 150.0 * std::sin(a), h), 1, 2));
+    }
+
+    Bands bands;
+    for (uint32_t rb = 0; rb < 12; ++rb)
+    {
+        BandInfo bi;
+        bi.fl = 3.5e9 + rb * 180e3;
+        bi.fc = bi.fl + 90e3;
+        bi.fh = bi.fl + 180e3;
+        bands.push_back(bi);
+    }
+    auto spectrumModel = Create<SpectrumModel>(bands);
+    auto evaluate = [&](size_t s, size_t u) {
+        auto params = Create<SpectrumSignalParameters>();
+        params->psd = Create<SpectrumValue>(spectrumModel);
+        (*params->psd) = 1.0;
+        return Sum(*spectrumLoss
+                        ->CalcRxPowerSpectralDensity(params,
+                                                     sites[s].first,
+                                                     terminals[u].first,
+                                                     sites[s].second,
+                                                     terminals[u].second,
+                                                     sites[s].second->GetBeamformingVector(),
+                                                     terminals[u].second->GetBeamformingVector())
+                        ->psd);
+    };
+
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (const auto& site : sites)
+    {
+        for (const auto& terminal : terminals)
+        {
+            specs.push_back({site.first, terminal.first, site.second, terminal.second});
+        }
+    }
+    channel->PrepareLinks(specs);
+    for (size_t s = 0; s < sites.size(); ++s)
+    {
+        for (size_t u = 0; u < terminals.size(); ++u)
+        {
+            evaluate(s, u);
+        }
+    }
+    channel->EnsureBatchFresh();
+    uint32_t bad = 0;
+    for (size_t s = 0; s < sites.size(); ++s)
+    {
+        for (size_t u = 0; u < terminals.size(); ++u)
+        {
+            const double p = evaluate(s, u);
+            bad += !(std::isfinite(p) && p > 0.0);
+        }
+    }
+    NS_TEST_ASSERT_MSG_EQ(bad, 0, "a CUDA link evaluated on the host carried no power");
+    Simulator::Destroy();
+}
+#endif // NS3_CU3GPPCHAN
 
 /**
  * @ingroup spectrum-tests
@@ -4796,10 +7105,51 @@ class ThreeGppChannelTestSuite : public TestSuite
 ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     : TestSuite("three-gpp-channel", Type::UNIT)
 {
+#ifdef NS3_3GPP_GPU
+    // The device publishes its per-ray angles, cross-polarisation ratios and
+    // initial phases only on request; the CPU replay of a device realization
+    // needs all of them, and the back-end reads the flag once. (MEZ_DIAG_H
+    // would publish them too, but it also turns the deferred delivery off,
+    // which is the route the tests are here to check.)
+    setenv("MEZ_PUBLISH_RAYS", "1", 0);
+    // A small resident wave pool, so that the device evicts waves while
+    // receivers still hold their matrices (the multi-cell test reads late).
+    setenv("MEZ_DH_POOL_MB", "1", 0);
+    // The device serves long terms from its ray parameters by default; the
+    // legs not named after the rays check the host long-term route, which
+    // every request the ray route declines takes.
+    setenv("MEZ_LT_RAY", "0", 0);
+    // The rest of the default device route (what MEZ_USE_GPU=1 turns on, read
+    // too early for a suite to set): matrices delivered through the channel's
+    // waves stay on the device until a receiver reads them.
+    for (const char* knob : {"MEZ_CHANNEL_HOOK",
+                             "MEZ_WAVE",
+                             "MEZ_DEFER_H",
+                             "MEZ_H_RESIDENT",
+                             "MEZ_LT_RESIDENT",
+                             "MEZ_PSD_KERNEL"})
+    {
+        setenv(knob, "1", 0);
+    }
+    setenv("MEZ_DH_POOL", "3", 0);
+    setenv("MEZ_DH_NOZERO", "1", 0);
+#endif
     // First: the port-to-element contract every ported evaluation, on the CPU
     // or on a device, is checked against further down.
     AddTestCase(new ThreeGppCalcLongTermPortOffsetTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppLongTermCacheRefillTest(), TestCase::Duration::QUICK);
+#ifdef NS3_3GPP_GPU
+    AddTestCase(new ThreeGppGpuElementPatternTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuReverseLinkTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuDeliveredPowerTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuPortMappingTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuMultiCellTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuWraparoundTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuCachedLongTermBeamTest(), TestCase::Duration::QUICK);
+#endif
+#ifdef NS3_CU3GPPCHAN
+    AddTestCase(new ThreeGppCudaHostEvaluationTest(), TestCase::Duration::QUICK);
+#endif
     AddTestCase(new ThreeGppBeamChangeInFlightTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppChannelWrapAnglesTest(), TestCase::Duration::QUICK);
     AddTestCase(

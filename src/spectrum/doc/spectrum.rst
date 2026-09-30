@@ -1307,6 +1307,229 @@ The test suite ``ThreeGppChannelTestSuite`` includes five test cases:
 the model, but it requires some additional features which are not currently
 implemented, thus is left as future work.
 
+GPU-accelerated channel generation
+##################################
+
+The class ``ThreeGppChannelModelWgpuMezzanine`` is a drop-in replacement for
+``ThreeGppChannelModel`` that generates the TR 38.901 channel on the GPU.
+It produces results that are element-exact with respect to the CPU model
+(verified by feeding the GPU-drawn channel parameters back through the CPU
+``GetNewChannel`` and comparing the channel matrices element-wise: the
+relative Frobenius error is at single-precision noise level), so it can be
+selected purely as a performance option without changing the modeled physics.
+
+**Capabilities.** The GPU back-end covers the full TR 38.901 generation
+chain:
+
+* Spatially-correlated large-scale parameters (DS, AS, SF, K) via correlated
+  random number grids per site and condition, replacing the per-link
+  independent draws with map-based draws so that nearby UTs observe
+  correlated LSPs.
+* Cluster and ray generation (delays, powers, angles per Eqs. 7.5-1 to
+  7.5-20, XPR, random initial phases), the channel matrix assembly
+  (Eqs. 7.5-22/7.5-28/7.5-29 including the Rician term, dual polarization
+  and the strongest-2 subcluster split), the per-port long-term (beamformed)
+  component, and the frequency-domain spectrum channel matrix used by
+  ``ThreeGppSpectrumPropagationLossModel``.
+* Spatial consistency (procedure A) updates, LOS/NLOS conditions
+  synchronized with the ns-3 channel condition model, and multi-slot
+  Doppler lookahead (see ``MezBatchSlots`` below).
+* Validated scenarios: UMa, RMa, UMi-StreetCanyon and InH-OfficeOpen
+  (system-level SINR and RSRP distributions match the CPU model within
+  fractions of a dB at equal seeds). NTN and V2V scenario tables are not
+  yet wired to the GPU path and fall back to the CPU model.
+
+**How it works.** Instead of regenerating one link at a time inside
+``GetChannel``, the model batches ALL tracked links and refreshes them
+together on a periodic schedule (``MezRefreshPeriod``, default 100 ms,
+matching the typical small-scale update granularity). One refresh runs a
+GPU pipeline of compute kernels -- correlated-grid generation and
+convolution, per-link LSP draws, cluster/ray draws, channel matrix assembly
+(with per-ray antenna field components precomputed once per link), per-port
+long-term contraction, and an M-slot spectrum-matrix batch -- and reads the
+results back into the standard ``ChannelMatrix`` / ``ChannelParams``
+structures, so every downstream consumer (including
+``ThreeGppSpectrumPropagationLossModel``) works unchanged. Between
+refreshes, per-link evaluations are served from caches: repeated
+evaluations of a link within a slot return the previously computed
+spectrum matrix (an identity cache keyed on the batch, slot and a PSD
+fingerprint), and beam changes are filled on demand from the cached
+per-port channel. The implementation lives in
+``three-gpp-channel-model-wgpu-mezzanine.{h,cc}`` (the model logic),
+``three-gpp-channel-model-wgpu.{h,cc}`` (the WebGPU host layer, using Dawn) and
+``three-gpp-channel-model-wgpu.wgsl`` (the kernels). The WGSL is loaded at run time, so kernel
+changes do not require recompilation.
+
+**Batched evaluation of one transmission.** ``MultiModelSpectrumChannel``
+can evaluate every receiver of a transmission together instead of one at a
+time. When the batching hook is enabled, ``StartTx`` resolves each
+receiver's path loss and spectrum conversion as usual, but instead of
+scheduling a per-receiver ``StartRx`` it collects the requests of the
+instant and hands the whole set to the phased-array loss model in a single
+``PhasedArraySpectrumPropagationLossModel::CalcRxPowerSpectralDensityBatch``
+call, scheduling each delivery afterwards at its own propagation delay. The
+default implementation of that method loops over the requests and calls
+``CalcRxPowerSpectralDensity`` for each, so every existing loss model
+behaves exactly as before and the event stream is unchanged; a model that
+overrides it can prepare all links first and evaluate them in one pass,
+which is what the GPU back-end does.
+
+.. note::
+
+   Both beamforming vectors of a batched request are read when the
+   transmission starts, whereas the per-receiver path reads the receiver's
+   vector when the signal arrives. The two differ only if a receiver is
+   re-steered while the signal is in flight, which needs a beamforming
+   update to fall inside one propagation delay. This does not arise in
+   terrestrial scenarios, where the delay is of the order of microseconds,
+   but it can in non-terrestrial ones, where it reaches milliseconds.
+
+**Building it.** Neither back-end is built by default. ``NS3_WEBGPU=ON``
+makes CMake fetch a WebGPU implementation (Dawn by default) at configure
+time and builds the portable back-end; it is the preferred one, and it runs
+on GPUs of any vendor and, through a software Vulkan implementation, on the
+CPU. ``NS3_CU3GPPCHAN=ON`` adds NVIDIA's CUDA generator as the generation
+stage, and needs a CUDA toolkit. The generator is gpu3GPPChan from the Aerial
+SDK: by default it is fetched at configure time from
+``NS3_CU3GPPCHAN_REPOSITORY`` at ``NS3_CU3GPPCHAN_TAG`` (only its own
+directory is checked out), built with NVIDIA's mathdx (``NS3_MATHDX_URL``)
+for ``NS3_CU3GPPCHAN_CUDA_ARCHITECTURES``, and uses the TR 38.901 Rel-18
+tables the CPU model implements; building it needs nvcc, HDF5 and yaml-cpp.
+``CU3GPPCHAN_ROOT`` and ``CU3GPPCHAN_LIBRARY`` point at an existing build
+instead. The generator is Apache-2.0 licensed and is never copied into the
+ns-3 tree. When the toolkit or the library is missing, the channel model
+simply stays on the CPU. With both options off, no GPU source file is
+compiled and no GPU dependency is fetched.
+
+.. note::
+
+   Inside WSL2 there is no native Vulkan driver for the GPU, and the Mesa
+   Dozen translation layer does not report a feature that Dawn requires, so
+   the WebGPU implementation silently falls back to a software device. The
+   back-end prints the adapter it opened, which is worth checking before
+   trusting a measurement; ``src/spectrum/utils/dzn-dawn-layer`` contains a
+   small Vulkan layer and instructions that work around it.
+
+**Two integration paths.** The back-end can be used in two ways, which
+differ in how much of the per-receiver work leaves the host.
+
+The first is the drop-in of Fig. :ref:`fig-spectrum-gpu-dropin`: only the
+channel *generation* moves to the device. The element channel matrices of
+every tracked link are produced in one batch per refresh and read back into
+the ordinary ``ChannelMatrix`` structures, and each receiver's long-term
+projection and frequency-domain contraction still run on the host, once per
+received transmission. Nothing outside the channel model changes.
+
+.. _fig-spectrum-gpu-dropin:
+
+.. figure:: figures/spectrum-gpu-dropin.*
+   :align: center
+
+   Drop-in data flow: the device generates the channel, the host contracts
+   it per receiver.
+
+The second keeps the channel on the device (Fig.
+:ref:`fig-spectrum-gpu-resident`). It relies on the batching hook described
+above: all receivers of one transmission are evaluated together, so the
+element channel never has to be materialized on the host, the long-term
+projections stay resident per beam pair, and only the received power
+spectral densities are read back. This is what removes the per-receiver
+contraction from the host, which otherwise bounds the achievable speedup
+however fast generation becomes.
+
+.. _fig-spectrum-gpu-resident:
+
+.. figure:: figures/spectrum-gpu-resident.*
+   :align: center
+
+   Device-resident data flow: the channel is generated, evolved and
+   contracted on the device; only power spectral densities return.
+
+**Configuration.** Select the model by aggregating it in place of
+``ThreeGppChannelModel`` (helpers that accept a channel-model TypeId can
+simply be given ``ns3::ThreeGppChannelModelWgpuMezzanine``). Attributes:
+
+* ``MezRefreshPeriod`` (default 100 ms): period of the batched GPU refresh.
+  Genuine reconfigurations (antenna reshuffles, new links) are still caught
+  immediately by the evaluation path; the periodic loop only guarantees a
+  maximum staleness. Set 0 to disable the periodic loop.
+* ``MezBatchSlots`` (default 1, up to 64): number of future slots to
+  pre-compute per refresh. With M > 1 the spectrum-matrix batch is
+  dispatched M times with the Doppler phase extrapolated per slot, and the
+  next M slots of evaluations are served without any GPU dispatch. This is
+  physically sound within the channel coherence time: cluster geometry is
+  frozen and only carrier phase rotates.
+* ``MezSlotDuration`` (default 0.5 ms = NR numerology mu=1): slot duration
+  used for the lookahead extrapolation; set to match the simulated
+  numerology.
+
+For best results pair the model with
+``ThreeGppSpectrumPropagationLossModel::InPlaceParams=true`` (avoids a
+per-evaluation deep copy) and a coherent
+``ThreeGppChannelModel::UpdatePeriod`` (e.g. 100 ms).
+
+**Selecting an execution path.** Three configurations are supported. They
+differ in where the channel is generated and where each receiver's channel
+is contracted, not in the modeled physics.
+
+* **A, CPU.** The default. Build without ``NS3_WEBGPU`` and
+  ``NS3_CU3GPPCHAN``, or leave ``MEZ_USE_GPU`` unset in a GPU build, and use
+  ``ns3::ThreeGppChannelModel``. Nothing else is needed.
+* **B, GPU drop-in.** Build with ``NS3_WEBGPU=ON``, create
+  ``ns3::ThreeGppChannelModelWgpuMezzanine`` in place of
+  ``ThreeGppChannelModel``, set ``MEZ_USE_GPU=1``, and turn the device data
+  plane off. The device then only generates the channel, and every receiver
+  is contracted on the host (Fig. :ref:`fig-spectrum-gpu-dropin`):
+
+  .. sourcecode:: bash
+
+     MEZ_USE_GPU=1 MEZ_DEFER_H=0 MEZ_H_RESIDENT=0 MEZ_LT_RESIDENT=0 \
+     MEZ_CHANNEL_HOOK=0 MEZ_WAVE=0 MEZ_PSD_KERNEL=0 ./ns3 run '<program>'
+
+* **D, GPU resident.** Build with ``NS3_WEBGPU=ON``, create
+  ``ns3::ThreeGppChannelModelWgpuMezzanine``, and set ``MEZ_USE_GPU=1`` alone.
+  The variable applies the resident defaults when the library loads: wave
+  batching in the channel (``MEZ_CHANNEL_HOOK``, ``MEZ_WAVE``), deferred and
+  resident channel matrices (``MEZ_DEFER_H``, ``MEZ_H_RESIDENT``), resident
+  long terms (``MEZ_LT_RESIDENT``), and the device PSD reduction
+  (``MEZ_PSD_KERNEL``). The long terms are computed on the device from the
+  ray parameters; ``MEZ_LT_RAY=0`` computes them on the host instead, with
+  statistically equivalent results.
+
+  .. sourcecode:: bash
+
+     MEZ_USE_GPU=1 ./ns3 run '<program>'
+
+``MEZ_USE_GPU`` only sets defaults and does not replace the channel model:
+the program has to create ``ThreeGppChannelModelWgpuMezzanine``, for example
+through ``ThreeGppSpectrumPropagationLossModel::SetChannelModel`` or by
+giving its TypeId to a helper. A variable that is already set keeps its
+value, so any default above can be overridden individually. On both GPU
+paths ``MEZ_BACKEND=aerial`` swaps the generation stage for NVIDIA's CUDA
+generator when the build includes it.
+
+**Performance.** The speedup is the ratio of channel-generation work
+removed to total simulation work, so it grows with the share of channel
+computation in the scenario:
+
+* Large antenna arrays and many ports benefit most: an 8x8 dual-polarized
+  panel with 4x4x2 ports (32 logical ports) measured 7.75x end-to-end at a
+  21-cell NR system-level simulation, while the same deployment with a
+  small 4x8 single-polarized array measures about 2x (the channel is only
+  ~10 percent of the remaining wall time there).
+* Many links amplify the gain: a 57-cell, 570-UE deployment measured 3.75x
+  end-to-end.
+* Frequent updates with multi-slot lookahead are the strongest lever at the
+  channel-model level: in an isolated channel benchmark, steady-state
+  generation is ~10x faster than the CPU model, and with ``MezBatchSlots=20`` the amortized per-evaluation
+  cost drops by a further order of magnitude (~150x vs. the CPU model),
+  because one refresh serves 20 slots of evaluations.
+
+End-to-end figures are smaller than kernel-level figures because the
+non-channel part of the simulation (PHY/MAC processing, interference
+bookkeeping, event scheduling) is unchanged and bounds the total gain
+(Amdahl's law); profile before assuming the channel is the bottleneck.
+
 References
 ##########
 
