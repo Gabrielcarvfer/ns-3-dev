@@ -144,6 +144,7 @@ struct SlsChanAerial::Impl
     // LSP/cluster regeneration) when nothing changed -- REQUIRED in
     // continuous mode, harmless dedup in redraw mode.
     std::vector<uint8_t> lastLosOverride;
+    std::vector<float> lastLinkSites; ///< last per-link site positions handed over
     std::vector<std::vector<std::complex<float>>> hostCoe;
     std::vector<std::vector<uint16_t>> hostIdx;
     std::vector<std::vector<uint16_t>> hostNtaps;
@@ -456,6 +457,27 @@ SlsChanAerial::SetLosOverride(const std::vector<uint8_t>& losInd)
     NS_ABORT_MSG_IF(!ApplyLosOverride(m_impl->model.get(), losInd.data(), losInd.size()),
                     "the CUDA generator rejected the LOS override");
     m_impl->lastLosOverride = losInd;
+}
+
+void
+SlsChanAerial::SetLinkSiteLocations(const std::vector<float>& siteXy)
+{
+    NS_ABORT_MSG_IF(!m_impl->model, "SlsChanAerial::SetLinkSiteLocations before Configure");
+    if (siteXy == m_impl->lastLinkSites)
+    {
+        return;
+    }
+#ifdef NS3_CU3GPPCHAN_LINK_SITES
+    NS_ABORT_MSG_IF(!setStatisChanModelLinkSiteLocations(m_impl->model.get(),
+                                                         siteXy.empty() ? nullptr : siteXy.data(),
+                                                         siteXy.size() / 2),
+                    "the CUDA generator rejected the per-link site positions");
+#else
+    NS_ABORT_MSG_IF(!siteXy.empty(),
+                    "this gpu3GPPChan cannot place a site per link, which wraparound needs; "
+                    "build it from ns-3's fetch (leave CU3GPPCHAN_ROOT empty)");
+#endif
+    m_impl->lastLinkSites = siteXy;
 }
 
 void

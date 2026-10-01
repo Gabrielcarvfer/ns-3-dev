@@ -272,7 +272,11 @@ if(NS3_CU3GPPCHAN)
     find_package(Git REQUIRED)
     set(_g3_deps "${CMAKE_BINARY_DIR}/_deps")
     set(_g3_src "${_g3_deps}/gpu3gppchan-src")
-    set(_g3_stamp "${NS3_CU3GPPCHAN_REPOSITORY}@${NS3_CU3GPPCHAN_TAG}")
+    # ns-3 carries one change to the generator: a per-link site position, so
+    # that under wraparound each terminal sees the wrapped copy of a site.
+    set(_g3_patch "${CMAKE_CURRENT_SOURCE_DIR}/model/gpu3gppchan-link-site-location.patch")
+    file(MD5 "${_g3_patch}" _g3_patch_md5)
+    set(_g3_stamp "${NS3_CU3GPPCHAN_REPOSITORY}@${NS3_CU3GPPCHAN_TAG}+${_g3_patch_md5}")
     set(_g3_stamp_file "${_g3_src}.stamp")
     set(_g3_have "")
     if(EXISTS "${_g3_stamp_file}")
@@ -289,6 +293,12 @@ if(NS3_CU3GPPCHAN)
         execute_process(
           COMMAND ${GIT_EXECUTABLE} -C ${_g3_src} sparse-checkout set testBenches/gpu3GPPChan
                   cuPHY/examples/common RESULT_VARIABLE _g3_result
+        )
+      endif()
+      if(_g3_result EQUAL 0)
+        execute_process(
+          COMMAND ${GIT_EXECUTABLE} -C ${_g3_src} apply --whitespace=nowarn ${_g3_patch}
+          RESULT_VARIABLE _g3_result
         )
       endif()
       if(_g3_result EQUAL 0)
@@ -475,6 +485,16 @@ if(NS3_3GPP_CUDA_ACTIVE)
   # CUDA back-end. libnvrtc compiles the data-plane kernels at start-up for
   # the generator's device, so the ns-3 build itself needs no CUDA compiler.
   target_compile_definitions(${libspectrum} PRIVATE NS3_CU3GPPCHAN=1)
+  # A generator built from ns-3's fetch places wrapped sites per link; one
+  # supplied through CU3GPPCHAN_ROOT may not.
+  if(EXISTS "${CU3GPPCHAN_ROOT}/src/gpu3gppchanApi.hpp")
+    file(STRINGS "${CU3GPPCHAN_ROOT}/src/gpu3gppchanApi.hpp" _g3_link_sites
+         REGEX "setStatisChanModelLinkSiteLocations"
+    )
+    if(_g3_link_sites)
+      target_compile_definitions(${libspectrum} PRIVATE NS3_CU3GPPCHAN_LINK_SITES=1)
+    endif()
+  endif()
   # The test library guards its CUDA-only cases on the same definition.
   if(TARGET spectrum-test)
     target_compile_definitions(spectrum-test PRIVATE NS3_CU3GPPCHAN=1)

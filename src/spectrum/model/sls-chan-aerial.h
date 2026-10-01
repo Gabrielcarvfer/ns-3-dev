@@ -127,6 +127,12 @@ class SlsChanAerial
     /// at the next Run().
     void SetLosOverride(const std::vector<uint8_t>& losInd);
 
+    /// Per-link site position (x, y), indexed cell*NUts()+ut, two floats per
+    /// link: under wraparound each terminal sees the wrapped copy of a site.
+    /// An empty vector restores the cells' own positions. Regenerates the
+    /// large-scale state at the next Run() only when the positions change.
+    void SetLinkSiteLocations(const std::vector<float>& siteXy);
+
     /// Generate the channel for every (cell, ut) link at simulation time
     /// timeSec and copy the CIR results to host mirrors.
     void Run(double timeSec);

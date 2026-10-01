@@ -8720,6 +8720,49 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
     }
     aerial->SetLosOverride(losInd);
 
+    // Under wraparound a terminal sees the wrapped copy of a site: hand the
+    // generator each link's own site position, or none without wraparound.
+    std::vector<float> linkSites;
+    if (m_wraparound)
+    {
+        // The generator's cell index was frozen at configuration; the
+        // workspace's can differ, so each cell's own position is taken
+        // through the links rather than by index.
+        std::vector<float> cellXy(static_cast<size_t>(ws.nSite) * 2, 0.0F);
+        for (const auto& ctx : ws.runtimeLinks)
+        {
+            uint32_t aCell = 0;
+            uint32_t aUt = 0;
+            if (aerialIdx(ctx, aCell, aUt))
+            {
+                cellXy[2 * aCell] = ws.cells[ctx.cid].loc[0];
+                cellXy[2 * aCell + 1] = ws.cells[ctx.cid].loc[1];
+            }
+        }
+        linkSites.resize(static_cast<size_t>(ws.nSite) * ws.nUt * 2);
+        for (uint32_t c = 0; c < ws.nSite; ++c)
+        {
+            for (uint32_t u = 0; u < ws.nUt; ++u)
+            {
+                const size_t k = (static_cast<size_t>(c) * ws.nUt + u) * 2;
+                linkSites[k] = cellXy[2 * c];
+                linkSites[k + 1] = cellXy[2 * c + 1];
+            }
+        }
+        for (const auto& ctx : ws.runtimeLinks)
+        {
+            uint32_t aCell = 0;
+            uint32_t aUt = 0;
+            if (ctx.sLocPerLinkValid && aerialIdx(ctx, aCell, aUt))
+            {
+                const size_t k = (static_cast<size_t>(aCell) * ws.nUt + aUt) * 2;
+                linkSites[k] = static_cast<float>(ctx.sLocPerLink.x);
+                linkSites[k + 1] = static_cast<float>(ctx.sLocPerLink.y);
+            }
+        }
+    }
+    aerial->SetLinkSiteLocations(linkSites);
+
     // -- Generate on the GPU and pull the CIR host mirrors ------------
     static const bool s_ucTime = []() {
         const char* e = std::getenv("MEZ_UC_TIME");
