@@ -816,23 +816,10 @@ fn cal_link_param_kernel(
             cal_sf_std(sc.scenario, is_los, is_indoor, fc, d2d, h_bs, h_ut, link_uni.updateOptionalPl);
 
         if uni.updateAllLSPs != 0u {
-            // K-factor (Rician). Drawn whenever the link is LOS, using
-            // the LOS LSP slot (mu_K[0] / sigma_K[0]). Earlier code
-            // gated on `lsp_idx == 0u`, but lsp_idx is 2 (O2I) for ANY
-            // indoor UE -- so all 291 indoor-LOS links in Phase-1 UMa
-            // were forced to K=0, which made the NVIDIA analyser
-            // produce empty SINR tables (K=0 -> no Rician term ->
-            // CIR-derived RX signal NaN). Outdoor LOS links (lsp_idx==0)
-            // were unaffected, masking this on simple PL/CL plots.
-            // mu_K / sigma_K are stored in dB; convert once to linear
-            // here for downstream cluster/CIR kernels. NLOS gets K=0.
-            // Calibration parity with ns-3 (2026-09-20): the K mean/sigma
-            // come from the link's OWN condition slot. TR 38.901 Table 7.5-6
-            // has no K row for O2I and ns-3 stores uK = sigK = 0 for it, so
-            // an indoor LOS link gets K = 0 dB (linear 1, never 0: the LOS
-            // ray stays, as in ns-3) instead of the outdoor 9 dB draw that
-            // made every indoor-LOS link a strong Rician channel.
-            if is_los {
+            // K-factor (Rician), linear, for the links with a LOS ray: LOS
+            // and not O2I (TR 38.901 Table 7.5-6 has no K-factor for O2I).
+            // K = 0 removes the LOS term of the matrix and ray kernels.
+            if is_los && !is_indoor {
                 let K_lin = pow(10.0,
                     (cl.mu_K[lsp_idx] + cv[K_IDX] * cl.sigma_K[lsp_idx]) / 10.0);
                 link_params[link_idx].K = K_lin;
@@ -856,7 +843,7 @@ fn cal_link_param_kernel(
             var mu_zsd: f32;  var sigma_zsd: f32;  var mu_off: f32;
             switch sc.scenario {
                 case SCENARIO_UMA: {
-                    if is_los && !is_indoor {  // O2I links take the NLOS/O2I ZSD column (ns-3 GetThreeGppTable)
+                    if is_los {  // an O2I link takes the LOS state of its outdoor part (Table 7.5-7 note 5)
                         mu_zsd    = max(-0.5, -2.1*(d2d/1000.0) - 0.01*(h_ut-1.5) + 0.75);
                         sigma_zsd = 0.4;  mu_off = 0.0;
                     } else {
@@ -873,7 +860,7 @@ fn cal_link_param_kernel(
                     }
                 }
                 case SCENARIO_UMI: {
-                    if is_los && !is_indoor {  // O2I links take the NLOS/O2I ZSD column (ns-3 GetThreeGppTable)
+                    if is_los {  // an O2I link takes the LOS state of its outdoor part (Table 7.5-8 note 5)
                         mu_zsd    = max(-0.21, -14.8*(d2d/1000.0) - 0.01*abs(h_ut-h_bs) + 0.83);
                         sigma_zsd = 0.35;  mu_off = 0.0;
                     } else {
@@ -889,7 +876,8 @@ fn cal_link_param_kernel(
                     } else {
                         mu_zsd    = max(-1.0, -0.19*(d2d/1000.0) - 0.01*(h_ut-1.5) + 0.28);
                         sigma_zsd = 0.30;
-                        mu_off    = atan((35.0-3.5)/d2d) - atan((35.0-1.5)/d2d);
+                        // Table 7.5-9 gives the offset through arctangents, in radians
+                        mu_off    = degrees(atan((35.0-3.5)/d2d) - atan((35.0-1.5)/d2d));
                     }
                 }
                 case SCENARIO_INH_MIXED, SCENARIO_INH_OPEN: {
@@ -1535,6 +1523,8 @@ fn cal_cluster_ray_kernel(
 
     let is_o2i   = u32(ut.outdoor_ind == 0u);
     let lsp_idx  = select(select(1u, 0u, lk.losInd != 0u), 2u, is_o2i != 0u);
+    // The fast fading of an O2I link has no LOS ray, whatever its LOS state.
+    let has_los_ray = lk.losInd != 0u && is_o2i == 0u;
 
     // per-thread RNG state
     var rng = cray_buf_rng[link_idx];
@@ -1592,40 +1582,22 @@ fn cal_cluster_ray_kernel(
     // lk.DS is in seconds, and it bloated tap_idx by 1e9 (and made delays in
     // the cluster_buf nonsensically large for downstream consumers).
 
-    // Filter clusters below threshold, relative to the max cluster power.
-    // TR 38.901 removes clusters weaker than -25 dB; the ns-3 CPU model
-    // (three-gpp-channel-model.cc GenerateClusterPowers) uses thresh = 0.0032
-    // (= 10^-2.5). This kernel previously used 1e-3 (-30 dB), which kept the
-    // extra -25..-30 dB clusters -> more clusters than the CPU (nG > nC) and,
-    // since those weak clusters carry large -ln(P/Pmax), a 2-4x wider cluster
-    // angle spread. Match the CPU threshold exactly.
-    // Calibration parity with ns-3 (2026-09-20): for a LOS link the CPU
-    // thresholds on the K-scaled powers of TR 38.901 (7.5-8) (cluster 0 gets
-    // p0/(1+K) + K/(1+K), the others p/(1+K); RemoveWeakClusters), not on
-    // the normalised powers (7.5-6). With K = 9 dB that removes far more
-    // clusters (CPU 7.5 vs GPU 11.7 kept on outdoor UMa LOS). The powers
-    // and delays themselves stay unscaled, as in ns-3.
-    var pa : array<f32, 20>;
-    let k_lin = select(0.0, lk.K, lk.losInd != 0u);
-    for (var n = 0u; n < n_cluster; n++) {
-        pa[n] = powers[n] / (1.0 + k_lin) + select(0.0, k_lin / (1.0 + k_lin), n == 0u);
-    }
-    var max_p = pa[0];
-    for (var n = 1u; n < n_cluster; n++) { if pa[n] > max_p { max_p = pa[n]; } }
-    let threshold = max_p * 0.0032;
+    // Remove the clusters more than 25 dB below the strongest one (TR 38.901
+    // Step 6). The powers with the LOS component of (7.5-8) are used only in
+    // (7.5-9) and (7.5-14), so the threshold applies to the powers of (7.5-6),
+    // as in ns-3's RemoveWeakClusters.
+    var max_p = powers[0];
+    for (var n = 1u; n < n_cluster; n++) { if powers[n] > max_p { max_p = powers[n]; } }
+    let threshold = max_p * pow(10.0, -2.5);
     var valid = 0u;
     for (var i = 0u; i < n_cluster; i++) {
-        if pa[i] >= threshold {
+        if powers[i] >= threshold {
             if valid != i {
                 delays[valid] = delays[i];
                 powers[valid] = powers[i];
                 zeta[valid]   = zeta[i];
             }
             valid++;
-        } else if lk.losInd != 0u && ut.outdoor_ind != 0u && i == 0u {
-            // LOS outdoor: keep cluster 0 with power 0
-            powers[0] = 0.0;
-            valid = 1u;
         }
     }
     n_cluster = valid;
@@ -1634,7 +1606,7 @@ fn cal_cluster_ray_kernel(
     // on indoor LOS), exactly as ns-3's AdjustClusterDelaysForLosCondition.
     // It was missing: LOS links carried 2.4x shorter cluster delays than the
     // CPU at K = 9 dB (chanparam-20260920, tauMax/DS 2.6 vs 6.4).
-    if lk.losInd != 0u {
+    if has_los_ray {
         let kdb   = 10.0 * log10(max(lk.K, 1e-10));
         let c_tau = 0.7705 - 0.0433 * kdb + 2e-4 * kdb * kdb + 17e-6 * kdb * kdb * kdb;
         for (var n = 0u; n < n_cluster; n++) { delays[n] = delays[n] / c_tau; }
@@ -1658,7 +1630,7 @@ fn cal_cluster_ray_kernel(
     // scatter and deepened the same-site interference floor by ~9 dB.
     var powers_exp : array<f32, 20>;
     for (var n = 0u; n < n_cluster; n++) { powers_exp[n] = powers[n]; }
-    if lk.losInd != 0u {
+    if has_los_ray {
         let K_lin = lk.K;
         let sc    = 1.0 / (1.0 + K_lin);
         for (var n = 1u; n < n_cluster; n++) { powers[n] *= sc; }
@@ -1688,12 +1660,9 @@ fn cal_cluster_ray_kernel(
     // LOS zenith spread. Matches CalculateCphi / CalculateCtheta.
     var C_phi_scaled   = C_phi;
     var C_theta_scaled = C_theta;
-    // Every LOS link, indoor included: ns-3 scales C_phi/C_theta for any
-    // LOS condition (CalculateCphi/CalculateCtheta), with K = 0 dB on O2I
-    // links, i.e. factors 1.1035 and 1.3086. Gating this on outdoor made the
-    // indoor-LOS cluster ZOA spread 31% and the AOA spread 10% too wide
-    // (chanparam-20260920 per-class CDFs).
-    if lk.losInd != 0u {
+    // The links with a LOS ray only (LOS and not O2I), as ns-3's
+    // CalculateCphi / CalculateCtheta.
+    if has_los_ray {
         let K_dB = 10.0 * log10(max(lk.K, 1e-10));
         let KfacPhi   = 1.1035 - 0.028 * K_dB - 0.002 * K_dB * K_dB + 0.0001 * K_dB * K_dB * K_dB;
         let KfacTheta = 1.3086 + 0.0339 * K_dB - 0.0077 * K_dB * K_dB + 0.0002 * K_dB * K_dB * K_dB;
@@ -1751,7 +1720,7 @@ fn cal_cluster_ray_kernel(
     // recentering a NO-OP for every cluster but the first: LOS links' non-c0
     // clusters stayed scattered around the un-shifted random center, costing
     // ~7 dB of beamformed gain on those pages vs the CPU model.
-    if lk.losInd != 0u {
+    if has_los_ray {
         let d_aoa = phi_n_AoA[0]   - lk.phi_LOS_AOA;
         let d_aod = phi_n_AoD[0]   - lk.phi_LOS_AOD;
         let d_zoa = theta_n_ZOA[0] - lk.theta_LOS_ZOA;
@@ -1887,7 +1856,7 @@ fn drift_cluster_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let DS_s  = max(cray_state[link].DS, 1e-30) * 1e-9;
     let vRx = vec2f(ut.velocity[0], ut.velocity[1]);
     let vTx = vec2f(0.0, 0.0);
-    let los = lk.losInd != 0u;
+    let los = lk.losInd != 0u && is_o2i == 0u; // has a LOS ray
 
     // Per-cluster shadowing update (CPU UpdateClusterShadowingTerm): a
     // correlated random walk with the UE displacement since the last update
@@ -2960,7 +2929,7 @@ fn gen_channel_matrix_kernel(
     // linear units (cal_link_param_kernel converted from dB before
     // writing LinkParams).
     if lk.losInd != 0u {
-        let k_lin = max(lk.K, 1e-10);
+        let k_lin = lk.K; // 0 on O2I links: no LOS term
         let atten1 = sqrt(1.0 / (k_lin + 1.0));
         let attenK = sqrt(k_lin / (k_lin + 1.0));
         cell_val = cell_val * atten1;
@@ -4290,7 +4259,7 @@ fn lt_ray_kernel(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
     var Tt_los = vec2f(0.0, 0.0);
     var Tp_los = vec2f(0.0, 0.0);
     if lk.losInd != 0u {
-        let k_lin = max(lk.K, 1e-10);
+        let k_lin = lk.K; // 0 on O2I links: no LOS term
         atten1 = sqrt(1.0 / (k_lin + 1.0));
         attenK = sqrt(k_lin / (k_lin + 1.0));
         if page == 0u && lr_par.lambda0 > 0.0 {

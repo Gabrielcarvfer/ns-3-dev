@@ -4367,7 +4367,20 @@ ThreeGppChannelModelWgpuMezzanine::RunLspPipeline(RefreshWorkspace& ws)
         }
 
         CmnLinkParamsGPU clp{};
-        clp.lgfc = static_cast<float>(std::log10(m_frequency / 1e9));
+        // The frequency-dependent ZSD and ZOD terms, evaluated on the device,
+        // take the same lower bound on fc as the tables (TR 38.901 Tables
+        // 7.5-6 to 7.5-10 notes): 6 GHz for UMa and InH, 2 GHz for UMi.
+        double fcLspGHz = m_frequency / 1e9;
+        if (m_scenario == "UMa" || m_scenario == "InH-OfficeMixed" ||
+            m_scenario == "InH-OfficeOpen")
+        {
+            fcLspGHz = std::max(fcLspGHz, 6.0);
+        }
+        else if (m_scenario == "UMi-StreetCanyon" || m_scenario == "UMi")
+        {
+            fcLspGHz = std::max(fcLspGHz, 2.0);
+        }
+        clp.lgfc = static_cast<float>(std::log10(fcLspGHz));
         const auto fillSlot = [&clp](uint32_t s, const Ptr<const ParamsTable>& t) {
             clp.mu_lgDS[s] = static_cast<float>(t->m_uLgDS);
             clp.sigma_lgDS[s] = static_cast<float>(t->m_sigLgDS);
@@ -4390,18 +4403,17 @@ ThreeGppChannelModelWgpuMezzanine::RunLspPipeline(RefreshWorkspace& ws)
                 clp.sqrtCorrMatLos[i * 7 + j] = static_cast<float>(tLos->m_sqrtC[i][j]);
             }
         }
+        // The tables hold every correlation matrix in the 7-parameter order
+        // [SF,K,DS,ASD,ASA,ZSD,ZSA]; the NLOS and O2I ones, which have no
+        // K-factor, go to the device without the K row and column.
+        constexpr int kNoK[6] = {0, 2, 3, 4, 5, 6};
         for (int i = 0; i < 6; ++i)
         {
             for (int j = 0; j < 6; ++j)
             {
-                clp.sqrtCorrMatNlos[i * 6 + j] = static_cast<float>(tNlos->m_sqrtC[i][j]);
-            }
-        }
-        for (int i = 0; i < 6; ++i)
-        {
-            for (int j = 0; j < 6; ++j)
-            {
-                clp.sqrtCorrMatO2i[i * 6 + j] = static_cast<float>(tO2i->m_sqrtC[i][j]);
+                clp.sqrtCorrMatNlos[i * 6 + j] =
+                    static_cast<float>(tNlos->m_sqrtC[kNoK[i]][kNoK[j]]);
+                clp.sqrtCorrMatO2i[i * 6 + j] = static_cast<float>(tO2i->m_sqrtC[kNoK[i]][kNoK[j]]);
             }
         }
         gpu->uploadCmnLinkParams(clp);
@@ -7874,8 +7886,7 @@ ThreeGppChannelModelWgpuMezzanine::RunDiagnosticAudits(RefreshWorkspace& ws)
                                     size_t uIndex = startU;
                                     for (size_t r = 0; r < uPortElems; ++r)
                                     {
-                                        rxSum +=
-                                            uW[uIndex - startU] * cm(uIndex, sIndex, c);
+                                        rxSum += uW[uIndex - startU] * cm(uIndex, sIndex, c);
                                         ++uIndex;
                                         if (uElemsPerPort > 0 &&
                                             (r % uElemsPerPort) == uElemsPerPort - 1)
