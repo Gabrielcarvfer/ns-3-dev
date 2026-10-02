@@ -6569,6 +6569,157 @@ ThreeGppCudaHostEvaluationTest::DoRun()
     NS_TEST_ASSERT_MSG_EQ(bad, 0, "a CUDA link evaluated on the host carried no power");
     Simulator::Destroy();
 }
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * Check that the Ricean K-factor the CUDA generator publishes follows the
+ * TR 38.901 UMa LOS distribution (mean 9 dB, deviation 3.5 dB). The library
+ * stores K in dB, and converting it to dB a second time compressed the spread.
+ */
+class ThreeGppCudaKFactorTest : public TestCase
+{
+  public:
+    ThreeGppCudaKFactorTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppCudaKFactorTest::ThreeGppCudaKFactorTest()
+    : TestCase("Check the K-factor distribution of links the CUDA generator produced")
+{
+}
+
+void
+ThreeGppCudaKFactorTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    const char* previous = std::getenv("MEZ_BACKEND");
+    const std::string saved = previous ? previous : "";
+    setenv("MEZ_BACKEND", "aerial", 1);
+    auto channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    if (previous)
+    {
+        setenv("MEZ_BACKEND", saved.c_str(), 1);
+    }
+    else
+    {
+        unsetenv("MEZ_BACKEND");
+    }
+
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+            "LinkO2iConditionToAntennaHeight",
+            BooleanValue(true))));
+
+    auto makeEnd = [](const Vector& pos, uint32_t rows, uint32_t cols) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(pos);
+        node->AggregateObject(mob);
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        PhasedArrayModel::ComplexVector w(ant->GetNumElems());
+        for (size_t e = 0; e < ant->GetNumElems(); ++e)
+        {
+            w[e] = 1.0 / std::sqrt(double(ant->GetNumElems()));
+        }
+        ant->SetBeamformingVector(w);
+        return std::make_pair(Ptr<MobilityModel>(mob), Ptr<PhasedArrayModel>(ant));
+    };
+
+    // Every site draws K from its own field, and terminals within 18 m of a
+    // site are always in LOS. Terminals of one site sit about 17 m apart, past
+    // the 12 m correlation distance of K, so the draws are nearly independent.
+    const uint32_t numSites = 30;
+    const uint32_t terminalsPerSite = 4;
+    std::vector<std::pair<Ptr<MobilityModel>, Ptr<PhasedArrayModel>>> sites;
+    std::vector<std::pair<Ptr<MobilityModel>, Ptr<PhasedArrayModel>>> terminals;
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (uint32_t s = 0; s < numSites; ++s)
+    {
+        const Vector sitePos(60.0 * (s % 6), 60.0 * (s / 6), 25.0);
+        sites.push_back(makeEnd(sitePos, 2, 2));
+        for (uint32_t u = 0; u < terminalsPerSite; ++u)
+        {
+            const double a = 2.0 * M_PI * u / terminalsPerSite;
+            terminals.push_back(
+                makeEnd(Vector(sitePos.x + 12.0 * std::cos(a), sitePos.y + 12.0 * std::sin(a), 1.5),
+                        1,
+                        2));
+            specs.push_back({sites.back().first,
+                             terminals.back().first,
+                             sites.back().second,
+                             terminals.back().second});
+        }
+    }
+
+    Bands bands;
+    for (uint32_t rb = 0; rb < 12; ++rb)
+    {
+        BandInfo bi;
+        bi.fl = 4e9 + rb * 180e3;
+        bi.fc = bi.fl + 90e3;
+        bi.fh = bi.fl + 180e3;
+        bands.push_back(bi);
+    }
+    auto spectrumModel = Create<SpectrumModel>(bands);
+    auto evaluate = [&](const MatrixBasedChannelModel::LinkSpec& spec) {
+        auto params = Create<SpectrumSignalParameters>();
+        params->psd = Create<SpectrumValue>(spectrumModel);
+        (*params->psd) = 1.0;
+        spectrumLoss->CalcRxPowerSpectralDensity(params,
+                                                 spec.a,
+                                                 spec.b,
+                                                 spec.aAntenna,
+                                                 spec.bAntenna,
+                                                 spec.aAntenna->GetBeamformingVector(),
+                                                 spec.bAntenna->GetBeamformingVector());
+    };
+
+    channel->PrepareLinks(specs);
+    for (const auto& spec : specs)
+    {
+        evaluate(spec);
+    }
+    channel->EnsureBatchFresh();
+    std::vector<double> kDb;
+    for (const auto& spec : specs)
+    {
+        evaluate(spec);
+        auto params = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+            channel->GetParams(spec.a, spec.b));
+        NS_TEST_ASSERT_MSG_NE(params, nullptr, "no parameters for a CUDA link");
+        NS_TEST_ASSERT_MSG_EQ(params->m_losCondition,
+                              ChannelCondition::LOS,
+                              "a link within 18 m of its site is not in LOS");
+        kDb.push_back(params->m_K_factor);
+    }
+    double mean = 0;
+    for (const double k : kDb)
+    {
+        mean += k;
+    }
+    mean /= kDb.size();
+    double var = 0;
+    for (const double k : kDb)
+    {
+        var += (k - mean) * (k - mean);
+    }
+    const double sd = std::sqrt(var / (kDb.size() - 1));
+    NS_TEST_EXPECT_MSG_EQ_TOL(mean, 9.0, 1.2, "K-factor mean is not that of UMa LOS");
+    NS_TEST_EXPECT_MSG_EQ_TOL(sd, 3.5, 0.75, "K-factor deviation is not that of UMa LOS");
+    Simulator::Destroy();
+}
 #endif // NS3_CU3GPPCHAN
 
 /**
@@ -7199,6 +7350,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
 #endif
 #ifdef NS3_CU3GPPCHAN
     AddTestCase(new ThreeGppCudaHostEvaluationTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppCudaKFactorTest(), TestCase::Duration::QUICK);
 #endif
     AddTestCase(new ThreeGppBeamChangeInFlightTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppChannelWrapAnglesTest(), TestCase::Duration::QUICK);

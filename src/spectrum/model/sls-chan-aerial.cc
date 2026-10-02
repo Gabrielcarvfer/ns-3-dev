@@ -538,7 +538,7 @@ SlsChanAerial::Lsp(uint32_t cell, uint32_t ut) const
     const LinkParams& l = lp[linkIdx];
     out.dsSec = static_cast<double>(l.DS) * 1e-9; // library stores DS in ns
     out.los = l.losInd != 0;
-    out.kDb = (l.K > 0.0f) ? 10.0 * std::log10(static_cast<double>(l.K)) : 0.0;
+    out.kDb = out.los ? static_cast<double>(l.K) : 0.0; // the library stores K in dB
     out.asdDeg = l.ASD;
     out.asaDeg = l.ASA;
     out.zsdDeg = l.ZSD;
