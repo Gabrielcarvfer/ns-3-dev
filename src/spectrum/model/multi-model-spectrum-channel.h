@@ -167,6 +167,21 @@ class MultiModelSpectrumChannel : public SpectrumChannel
     };
 
     /**
+     * Schedule the delivery of one evaluated signal in the receiver's node
+     * context, as the unhooked path schedules StartRx: the evaluation runs in
+     * the transmitter's context, which the receiver must not inherit.
+     *
+     * @param delay propagation delay of the signal
+     * @param params the evaluated per-receiver signal parameters
+     * @param receiver destination phy
+     * @param check what the evaluation assumed about the receiver
+     */
+    void ScheduleDelivery(Time delay,
+                          Ptr<SpectrumSignalParameters> params,
+                          Ptr<SpectrumPhy> receiver,
+                          const DeliveryCheck& check);
+
+    /**
      * Deliver one evaluated signal, re-evaluating it first if the receiver's
      * beamforming vector changed after the evaluation.
      *

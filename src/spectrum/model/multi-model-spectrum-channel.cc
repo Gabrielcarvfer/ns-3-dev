@@ -742,6 +742,26 @@ MultiModelSpectrumChannel::ComputeAndDeliver(const RxInfo& rxInfo, Time delay)
     // Deliver at the original delay with the finished parameters (the wave
     // flush event, scheduled by the first deferred eval above, runs before
     // any of these deliveries).
+    ScheduleDelivery(delay, params, receiver, check);
+}
+
+void
+MultiModelSpectrumChannel::ScheduleDelivery(Time delay,
+                                            Ptr<SpectrumSignalParameters> params,
+                                            Ptr<SpectrumPhy> receiver,
+                                            const DeliveryCheck& check)
+{
+    if (auto device = receiver->GetDevice())
+    {
+        Simulator::ScheduleWithContext(device->GetNode()->GetId(),
+                                       delay,
+                                       &MultiModelSpectrumChannel::DeliverChecked,
+                                       this,
+                                       params,
+                                       receiver,
+                                       check);
+        return;
+    }
     Simulator::Schedule(delay,
                         &MultiModelSpectrumChannel::DeliverChecked,
                         this,
@@ -827,12 +847,7 @@ MultiModelSpectrumChannel::FlushWave()
                             req.rxAntenna,
                             req.txBeamformingVector,
                             req.rxBeamHash};
-        Simulator::Schedule(req.delay,
-                            &MultiModelSpectrumChannel::DeliverChecked,
-                            this,
-                            req.params,
-                            req.receiver,
-                            check);
+        ScheduleDelivery(req.delay, req.params, req.receiver, check);
     }
     wave.clear();
     m_waveSpare.swap(wave);

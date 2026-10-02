@@ -5,6 +5,8 @@
  */
 
 #include "ns3/abort.h"
+#include "ns3/adhoc-aloha-noack-ideal-phy-helper.h"
+#include "ns3/aloha-noack-net-device.h"
 #include "ns3/angles.h"
 #include "ns3/boolean.h"
 #include "ns3/channel-condition-model.h"
@@ -12,6 +14,7 @@
 #include "ns3/constant-position-mobility-model.h"
 #include "ns3/constant-velocity-mobility-model.h"
 #include "ns3/double.h"
+#include "ns3/half-duplex-ideal-phy.h"
 #include "ns3/hexagonal-wraparound-model.h"
 #include "ns3/ism-spectrum-value-helper.h"
 #include "ns3/isotropic-antenna-model.h"
@@ -29,6 +32,7 @@
 #include "ns3/rng-seed-manager.h"
 #include "ns3/simple-net-device.h"
 #include "ns3/simulator.h"
+#include "ns3/spectrum-helper.h"
 #include "ns3/spectrum-phy.h"
 #include "ns3/spectrum-signal-parameters.h"
 #include "ns3/string.h"
@@ -7481,6 +7485,73 @@ ThreeGppIndoorLosLspOrderingTest::DoRun()
                           "The K-factor of indoor LOS links must be drawn from the LOS column");
 
     Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * A signal reaches its receiver in the receiver's node context, whichever
+ * delivery route the channel takes. The hooked route evaluates every receiver
+ * of a transmission at StartTx, in the transmitter's context, and used to
+ * schedule the deliveries in that context too.
+ */
+class MultiModelSpectrumChannelRxContextTest : public TestCase
+{
+  public:
+    MultiModelSpectrumChannelRxContextTest();
+
+  private:
+    void DoRun() override;
+};
+
+MultiModelSpectrumChannelRxContextTest::MultiModelSpectrumChannelRxContextTest()
+    : TestCase("A signal reaches its receiver in the receiver's node context")
+{
+}
+
+void
+MultiModelSpectrumChannelRxContextTest::DoRun()
+{
+    NodeContainer nodes;
+    nodes.Create(2);
+    for (uint32_t i = 0; i < nodes.GetN(); ++i)
+    {
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(Vector(5.0 * i, 0.0, 0.0));
+        nodes.Get(i)->AggregateObject(mob);
+    }
+
+    SpectrumChannelHelper channelHelper;
+    channelHelper.SetChannel("ns3::MultiModelSpectrumChannel");
+    channelHelper.SetPropagationDelay("ns3::ConstantSpeedPropagationDelayModel");
+    Ptr<SpectrumChannel> channel = channelHelper.Create();
+
+    SpectrumValue5MhzFactory sf;
+    AdhocAlohaNoackIdealPhyHelper deviceHelper;
+    deviceHelper.SetChannel(channel);
+    deviceHelper.SetTxPowerSpectralDensity(sf.CreateTxPowerSpectralDensity(0.1, 1));
+    deviceHelper.SetNoisePowerSpectralDensity(sf.CreateConstant(1e-20));
+    NetDeviceContainer devices = deviceHelper.Install(nodes);
+
+    std::vector<std::pair<uint32_t, uint32_t>> starts; // (receiver node, context)
+    auto rxDevice = DynamicCast<AlohaNoackNetDevice>(devices.Get(1));
+    auto rxPhy = DynamicCast<HalfDuplexIdealPhy>(rxDevice->GetPhy());
+    rxPhy->TraceConnectWithoutContext(
+        "RxStart",
+        Callback<void, Ptr<const Packet>>(
+            [&starts](Ptr<const Packet>) { starts.emplace_back(1, Simulator::GetContext()); }));
+
+    Simulator::ScheduleWithContext(nodes.Get(0)->GetId(), MilliSeconds(1), [&devices]() {
+        devices.Get(0)->Send(Create<Packet>(100), devices.Get(1)->GetAddress(), 1);
+    });
+    Simulator::Stop(MilliSeconds(10));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_EQ(starts.size(), 1, "the receiver did not see the signal");
+    NS_TEST_EXPECT_MSG_EQ(starts[0].second,
+                          nodes.Get(starts[0].first)->GetId(),
+                          "the signal arrived in another node's context");
 }
 
 /**
