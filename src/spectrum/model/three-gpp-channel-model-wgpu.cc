@@ -466,6 +466,25 @@ createDevice()
     return s_shared;
 }
 
+uint64_t
+ns3::SlsLtCacheBytes()
+{
+    static const uint64_t bytes = []() -> uint64_t {
+        const char* e = std::getenv("MEZ_LT_CACHE_MB");
+        const long v = e ? std::atol(e) : 0;
+        if (v > 0)
+        {
+            return uint64_t(v) << 20;
+        }
+        constexpr uint64_t kMin = 120ull << 20;
+        constexpr uint64_t kMax = 1024ull << 20;
+        constexpr uint64_t kHeadroom = 8ull << 20;
+        const uint64_t limit = createDevice().maxStorageBufferBindingSize;
+        return limit > kMin + kHeadroom ? std::min(kMax, limit - kHeadroom) : kMin;
+    }();
+    return bytes;
+}
+
 void
 ns3::RaiseSlsDeviceValidationErrorForTesting()
 {
@@ -4181,7 +4200,11 @@ SlsChanWgpu::ltRayDispatch(const std::vector<uint32_t>& metaMaps,
     auto pass = enc.beginComputePass(wgpu::Default);
     pass.setPipeline(lrFieldPipeline_);
     pass.setBindGroup(0, bg1, 0, nullptr);
-    pass.dispatchWorkgroups(uint32_t((uint64_t(nLinks) * 481ull + 63) / 64), 1, 1);
+    // One thread per (link, cluster-ray); past the per-dimension limit the
+    // groups spread over y, and the kernel linearises (x, y).
+    const uint64_t fieldGroups = (uint64_t(nLinks) * 481ull + 63) / 64;
+    const uint32_t fieldX = uint32_t(std::min<uint64_t>(fieldGroups, 65535u));
+    pass.dispatchWorkgroups(fieldX, uint32_t((fieldGroups + fieldX - 1) / fieldX), 1);
     pass.setPipeline(lrPipeline_);
     pass.setBindGroup(0, bg2, 0, nullptr);
     pass.dispatchWorkgroups(wgX, wgY, 1);
@@ -5099,11 +5122,7 @@ SlsChanWgpu::uploadLtSlotsFlat(const std::vector<uint64_t>& offsets,
     }
     if (!dhLtCacheBuf_)
     {
-        static const uint64_t capBytes = []() -> uint64_t {
-            const char* e = std::getenv("MEZ_LT_CACHE_MB");
-            const long v = e ? std::atol(e) : 0;
-            return (v > 0 ? uint64_t(v) : 120ull) << 20;
-        }();
+        const uint64_t capBytes = ns3::SlsLtCacheBytes();
         dropBuffer(dhLtCacheBuf_);
         dhLtCacheBuf_ =
             makeBuffer(capBytes,

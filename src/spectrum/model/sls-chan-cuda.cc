@@ -561,12 +561,7 @@ struct SlsChanCuda::Impl
 
     bool EnsureLtCache()
     {
-        static const uint64_t cap = []() -> uint64_t {
-            const char* e = std::getenv("MEZ_LT_CACHE_MB");
-            const long v = e ? std::atol(e) : 0;
-            return (v > 0 ? uint64_t(v) : 120ull) << 20;
-        }();
-        return ltCache.Ensure(cap);
+        return ltCache.Ensure(SlsLtCacheBytes());
     }
 };
 

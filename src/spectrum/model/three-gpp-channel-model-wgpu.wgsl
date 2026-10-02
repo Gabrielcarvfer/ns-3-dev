@@ -4047,9 +4047,10 @@ struct LrPar
 // depends on the ray angles and the panel only, so it is evaluated once per
 // link here instead of once per port pair in lt_ray_kernel.
 @compute @workgroup_size(64)
-fn lt_ray_field_kernel(@builtin(global_invocation_id) gid: vec3<u32>)
+fn lt_ray_field_kernel(@builtin(global_invocation_id) gid: vec3<u32>,
+                       @builtin(num_workgroups) nwg: vec3<u32>)
 {
-    let tid = gid.x;
+    let tid = gid.x + gid.y * nwg.x * 64u;
     if (tid >= lr_par.n_links * MAT_FIELD_PRE_CR)
     {
         return;

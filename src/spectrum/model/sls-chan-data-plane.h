@@ -368,6 +368,16 @@ SlsDeviceErrorHandler SetSlsDeviceErrorHandler(SlsDeviceErrorHandler handler);
 void ReportSlsDeviceError(const char* message);
 
 /**
+ * Size of the device long-term ring, shared by the ring geometry and every
+ * data plane. MEZ_LT_CACHE_MB overrides it; otherwise it grows with the
+ * device's storage binding limit, from 120 MB to 1 GB, so that a large wave
+ * still fits in one ring instead of falling back to the host.
+ *
+ * @return the ring size in bytes
+ */
+uint64_t SlsLtCacheBytes();
+
+/**
  * Provoke a validation error on the shared WebGPU device, so that tests can
  * check that device errors reach the installed handler.
  */

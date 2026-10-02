@@ -822,7 +822,7 @@ ThreeGppChannelModelWgpuMezzanine::LtRing()
             const long v = e ? std::atol(e) : 0;
             return v > 0 ? v : dflt;
         };
-        const uint64_t capBytes = uint64_t(envU("MEZ_LT_CACHE_MB", 120)) << 20;
+        const uint64_t capBytes = SlsLtCacheBytes();
         const uint64_t wideBytes =
             std::min<uint64_t>(uint64_t(envU("MEZ_LT_WIDE_MB", 32)) << 20, capBytes / 2);
         LtRingGeometry r;
