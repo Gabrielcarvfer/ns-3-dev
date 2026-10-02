@@ -7566,10 +7566,18 @@ class ThreeGppChannelTestSuite : public TestSuite
      * Constructor
      */
     ThreeGppChannelTestSuite();
+
+  private:
+    /**
+     * Select the device route the GPU tests check. The knobs are set here
+     * rather than in the constructor, which every suite of a test runner
+     * process constructs: there they leaked into the other suites.
+     */
+    void DoSetup() override;
 };
 
-ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
-    : TestSuite("three-gpp-channel", Type::UNIT)
+void
+ThreeGppChannelTestSuite::DoSetup()
 {
 #ifdef NS3_3GPP_GPU
     // The device publishes its per-ray angles, cross-polarisation ratios and
@@ -7600,9 +7608,15 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     setenv("MEZ_DH_POOL", "3", 0);
     setenv("MEZ_DH_NOZERO", "1", 0);
 #endif
+}
+
+ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
+    : TestSuite("three-gpp-channel", Type::UNIT)
+{
     // First: the port-to-element contract every ported evaluation, on the CPU
     // or on a device, is checked against further down.
     AddTestCase(new ThreeGppCalcLongTermPortOffsetTest(), TestCase::Duration::QUICK);
+    AddTestCase(new MultiModelSpectrumChannelRxContextTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppLongTermCacheRefillTest(), TestCase::Duration::QUICK);
 #ifdef NS3_3GPP_GPU
     AddTestCase(new ThreeGppGpuElementPatternTest(), TestCase::Duration::QUICK);
