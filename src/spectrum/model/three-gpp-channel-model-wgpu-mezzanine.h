@@ -21,6 +21,7 @@
 class SlsChanWgpu;              // forward declaration because we use an opaque pointer here
 class ThreeGppGpuMultiCellTest; // plants a lost resident target
 class ThreeGppGpuMatrixRegistrationTest; // reads the matrix registrations
+class ThreeGppGpuWaveSplitTest;          // caps the long-term ring
 
 namespace ns3
 {
@@ -1330,6 +1331,17 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
      */
     void StampChanSlot(uint32_t slot) const;
 
+    /**
+     * Dispatch the requests queued so far when a ring has no slot left for
+     * this wave, so the rest of the wave continues in the freed rings instead
+     * of falling back to the host.
+     *
+     * @return true if a queued wave was dispatched
+     */
+    bool SplitWave() const;
+    mutable uint64_t m_waveSplits{0}; ///< waves dispatched early because a ring was full
+    uint32_t m_ltRegionCap{0};        ///< slots per long-term ring region, if nonzero (tests)
+
     /// Element-channel resident ring (GPU-LT-on-miss): pairKey -> slot.
     struct GpuChanSlot
     {
@@ -1680,6 +1692,7 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     /// The test plants a resident target whose wave the pool evicted unsaved.
     friend class ::ThreeGppGpuMultiCellTest;
     friend class ::ThreeGppGpuMatrixRegistrationTest;
+    friend class ::ThreeGppGpuWaveSplitTest;
 
     /// Recycled deferred-H target matrices. Every request used to
     /// Create<Complex3DVector> (54 KB zero-init valarray) -- measured as the

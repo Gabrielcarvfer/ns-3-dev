@@ -6053,6 +6053,162 @@ class StaticFadingTerminalMobility : public ConstantPositionMobilityModel
 /**
  * @ingroup spectrum-tests
  *
+ * A wave with more deliveries than the long-term ring holds is dispatched in
+ * several waves, each filling the ring, and every delivery is still served on
+ * the device with the power of an undivided wave. A full ring used to make the
+ * rest of the wave decline and evaluate on the host.
+ */
+class ThreeGppGpuWaveSplitTest : public TestCase
+{
+  public:
+    ThreeGppGpuWaveSplitTest();
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Deliver one transmission from a site to every terminal around it.
+     * @param rayLongTerm whether the long terms come from the ray route
+     * @param regionCap slots per long-term ring region, 0 for the whole ring
+     * @param splits set to the number of waves dispatched early
+     * @return the power delivered to each terminal
+     */
+    std::vector<double> Deliver(bool rayLongTerm, uint32_t regionCap, uint64_t& splits);
+};
+
+ThreeGppGpuWaveSplitTest::ThreeGppGpuWaveSplitTest()
+    : TestCase("A wave larger than the long-term ring is served on the device in several waves")
+{
+}
+
+std::vector<double>
+ThreeGppGpuWaveSplitTest::Deliver(bool rayLongTerm, uint32_t regionCap, uint64_t& splits)
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    const char* prevRay = std::getenv("MEZ_LT_RAY");
+    const std::string savedRay = prevRay ? prevRay : "";
+    setenv("MEZ_LT_RAY", rayLongTerm ? "1" : "0", 1);
+    auto mez = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    if (prevRay)
+    {
+        setenv("MEZ_LT_RAY", savedRay.c_str(), 1);
+    }
+    else
+    {
+        unsetenv("MEZ_LT_RAY");
+    }
+    mez->m_ltRegionCap = regionCap;
+    auto splm = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    splm->SetChannelModel(mez);
+    splm->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    splm->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    auto condition = CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+        "LinkO2iConditionToAntennaHeight",
+        BooleanValue(true));
+    // Both deliveries must draw the same realization.
+    condition->AssignStreams(100);
+    mez->AssignStreams(200);
+    splm->SetChannelModelAttribute("ChannelConditionModel", PointerValue(condition));
+
+    SpectrumValue5MhzFactory sf;
+    auto txPsd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+    auto channel = CreateObject<MultiModelSpectrumChannel>();
+    channel->SetPropagationDelayModel(CreateObject<ConstantSpeedPropagationDelayModel>());
+    channel->AddPhasedArraySpectrumPropagationLossModel(splm);
+
+    auto makePhy = [&](const Vector& pos, uint32_t rows, uint32_t cols) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(pos);
+        node->AggregateObject(mob);
+        auto phy = CreateObject<DeliveredSignalPhy>();
+        phy->m_mobility = mob;
+        phy->m_antenna = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                        UintegerValue(rows),
+                                                                        "NumColumns",
+                                                                        UintegerValue(cols));
+        phy->m_model = txPsd->GetSpectrumModel();
+        channel->AddRx(phy);
+        return phy;
+    };
+    auto site = makePhy(Vector(0.0, 0.0, 25.0), 2, 2);
+    auto siteAnt = DynamicCast<PhasedArrayModel>(site->m_antenna);
+    std::vector<Ptr<DeliveredSignalPhy>> terms;
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (uint32_t u = 0; u < 6; ++u)
+    {
+        const double a = 2.0 * M_PI * u / 6;
+        terms.push_back(makePhy(Vector(60.0 * std::cos(a), 60.0 * std::sin(a), 1.5), 1, 2));
+        auto termAnt = DynamicCast<PhasedArrayModel>(terms.back()->m_antenna);
+        termAnt->SetBeamformingVector(termAnt->GetBeamformingVector(
+            Angles(site->m_mobility->GetPosition(), terms.back()->m_mobility->GetPosition())));
+        specs.push_back({site->m_mobility, terms.back()->m_mobility, siteAnt, termAnt});
+    }
+    siteAnt->SetBeamformingVector(siteAnt->GetBeamformingVector(
+        Angles(terms[0]->m_mobility->GetPosition(), site->m_mobility->GetPosition())));
+    mez->PrepareLinks(specs);
+
+    Simulator::Schedule(MilliSeconds(10), [&]() {
+        auto p = Create<SpectrumSignalParameters>();
+        p->psd = txPsd->Copy();
+        p->duration = MilliSeconds(1);
+        p->txPhy = site;
+        channel->StartTx(p);
+    });
+    Simulator::Schedule(MilliSeconds(11), [&]() {
+        mez->FlushDeferredSpec();
+        std::vector<Ptr<const MatrixBasedChannelModel::Complex3DVector>> held;
+        for (const auto& t : terms)
+        {
+            if (t->m_rx && t->m_rx->spectrumChannelMatrix)
+            {
+                held.push_back(t->m_rx->spectrumChannelMatrix);
+            }
+        }
+        mez->MaterializeResidentHBatch(held);
+    });
+    Simulator::Stop(MilliSeconds(20));
+    Simulator::Run();
+    splits = mez->m_waveSplits;
+    std::vector<double> power;
+    for (const auto& t : terms)
+    {
+        power.push_back(t->m_rx ? Sum(*t->m_rx->psd) : -1.0);
+    }
+    Simulator::Destroy();
+    return power;
+}
+
+void
+ThreeGppGpuWaveSplitTest::DoRun()
+{
+    for (bool ray : {false, true})
+    {
+        const std::string route = ray ? "ray route" : "host long-term route";
+        uint64_t wholeSplits = 0;
+        uint64_t cappedSplits = 0;
+        const auto whole = Deliver(ray, 0, wholeSplits);
+        const auto capped = Deliver(ray, 2, cappedSplits);
+        NS_TEST_EXPECT_MSG_EQ(wholeSplits, 0, route << ": a wave the ring holds was split");
+        // Six links in regions of two slots: every third and fifth delivery
+        // finds the region full. A delivery served on the host takes no slot,
+        // which would leave fewer splits.
+        NS_TEST_EXPECT_MSG_EQ(cappedSplits, 2, route << ": the wave was not split per region");
+        for (size_t i = 0; i < whole.size(); ++i)
+        {
+            NS_TEST_ASSERT_MSG_GT(whole[i], 0.0, route << ": terminal " << i << " got no power");
+            NS_TEST_EXPECT_MSG_EQ_TOL(capped[i],
+                                      whole[i],
+                                      1e-5 * whole[i],
+                                      route << ": terminal " << i << " differs once split");
+        }
+    }
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * A periodic device refresh leaves the realization of a link whose endpoints
  * did not move unchanged, as the CPU model does (no displacement, no channel
  * update), and still updates a link whose terminal walked. The device used to
@@ -8288,6 +8444,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuMatrixRegistrationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuOnDemandHostMatrixTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuDeviceBeamSweepTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuWaveSplitTest(), TestCase::Duration::QUICK);
 #endif
 #ifdef NS3_CU3GPPCHAN
     AddTestCase(new ThreeGppCudaHostEvaluationTest(), TestCase::Duration::QUICK);

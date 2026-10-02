@@ -885,6 +885,10 @@ ThreeGppChannelModelWgpuMezzanine::AllocLtSlot(uint64_t key,
         regionN = (g.nNarrow / 4) * 3;
         cursor = &m_gpuLtCursor;
     }
+    if (m_ltRegionCap > 0)
+    {
+        regionN = std::min(regionN, m_ltRegionCap);
+    }
     if (regionN == 0)
     {
         return UINT32_MAX;
@@ -955,6 +959,18 @@ ThreeGppChannelModelWgpuMezzanine::StampChanSlot(uint32_t slot) const
         m_chanSlotUse = {m_ltWaveEpoch, 0};
     }
     ++m_chanSlotUse.second;
+}
+
+bool
+ThreeGppChannelModelWgpuMezzanine::SplitWave() const
+{
+    if (m_deferredSpecQueue.empty())
+    {
+        return false;
+    }
+    ++m_waveSplits;
+    FlushDeferredSpec();
+    return true;
 }
 
 Ptr<MatrixBasedChannelModel::Complex3DVector>
@@ -1042,6 +1058,24 @@ ThreeGppChannelModelWgpuMezzanine::TryDeferSpectrumChannelMatrixLtGen(
     {
         m_gpuChanSlotKey.resize(nChanSlots, 0);
         m_chanSlotWaveStamp.resize(nChanSlots, 0);
+    }
+    // The channel slot is staged before the long-term slot, so both rings
+    // must have room before either is touched.
+    {
+        const LtRingGeometry& g = LtRing();
+        const bool wide = nClus * rxtx > g.narrowElems;
+        const auto& ltUse = m_ltRegionUse[wide ? 2 : 0];
+        uint32_t ltSlots = wide ? g.nWide : (g.nNarrow / 4) * 3;
+        if (m_ltRegionCap > 0)
+        {
+            ltSlots = std::min(ltSlots, m_ltRegionCap);
+        }
+        if ((m_chanSlotUse.first == m_ltWaveEpoch && m_chanSlotUse.second >= nChanSlots) ||
+            (ltUse.first == m_ltWaveEpoch && ltUse.second >= ltSlots) ||
+            m_ltUpOffsets.size() + 2 >= g.nNarrow + g.nWide)
+        {
+            SplitWave();
+        }
     }
     auto cit = m_gpuChanDir.find(ltPairKey);
     if (cit == m_gpuChanDir.end() || cit->second.gen != ltGeneratedTime)
@@ -1252,6 +1286,10 @@ ThreeGppChannelModelWgpuMezzanine::TryDeferSpectrumChannelMatrixLtRay(
     const uint64_t ltKey = (ltPairKey * 1099511628211ull) ^ ltBeamsKey;
     GpuLtSlot lrec;
     lrec.offElems = AllocLtSlot(ltKey, ltGeneratedTime, nClus * rxtx, false);
+    if (lrec.offElems == UINT32_MAX && SplitWave())
+    {
+        lrec.offElems = AllocLtSlot(ltKey, ltGeneratedTime, nClus * rxtx, false);
+    }
     if (lrec.offElems == UINT32_MAX)
     {
         return nullptr;
@@ -1593,12 +1631,16 @@ ThreeGppChannelModelWgpuMezzanine::TryDeferSpectrumChannelMatrix(
             // Intra-wave ring-wrap guard: a wave with more NEW entries than
             // slots would reuse a slot before its first user is flushed.
             // Decline instead (this eval computes synchronously).
-            if (m_ltUpOffsets.size() + 2 >= LtRing().nNarrow + LtRing().nWide)
+            if (m_ltUpOffsets.size() + 2 >= LtRing().nNarrow + LtRing().nWide && !SplitWave())
             {
                 return nullptr;
             }
             const bool classB = (ltPairKey >> 63) != 0;
-            const uint32_t off = AllocLtSlot(key, ltGeneratedTime, uint32_t(ltElems), classB);
+            uint32_t off = AllocLtSlot(key, ltGeneratedTime, uint32_t(ltElems), classB);
+            if (off == UINT32_MAX && SplitWave())
+            {
+                off = AllocLtSlot(key, ltGeneratedTime, uint32_t(ltElems), classB);
+            }
             if (off == UINT32_MAX)
             {
                 return nullptr;
