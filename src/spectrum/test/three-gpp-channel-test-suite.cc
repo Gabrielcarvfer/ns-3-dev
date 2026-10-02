@@ -19,6 +19,7 @@
 #include "ns3/node-container.h"
 #include "ns3/nstime.h"
 #ifdef NS3_3GPP_GPU
+#include "ns3/sls-chan-data-plane.h"
 #include "ns3/three-gpp-channel-model-wgpu-mezzanine.h"
 #endif
 #include "ns3/multi-model-spectrum-channel.h"
@@ -5455,6 +5456,54 @@ ThreeGppGpuWraparoundTest::DoRun()
     RngSeedManager::SetRun(1);
     CheckOneModel(CreateObject<ThreeGppChannelModelWgpuMezzanine>(), "GPU channel model");
 }
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * Check that an error on the WebGPU device reaches the device error handler,
+ * whose default aborts, instead of letting the simulation continue with
+ * dropped dispatches and stale readbacks.
+ */
+class ThreeGppGpuDeviceErrorTest : public TestCase
+{
+  public:
+    ThreeGppGpuDeviceErrorTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuDeviceErrorTest::ThreeGppGpuDeviceErrorTest()
+    : TestCase("A WebGPU device error reaches the device error handler")
+{
+}
+
+namespace
+{
+uint32_t g_deviceErrors{0}; ///< device errors seen by RecordDeviceError
+
+/**
+ * Device error handler counting the errors instead of aborting.
+ *
+ * @param message description of the error
+ */
+void
+RecordDeviceError([[maybe_unused]] const char* message)
+{
+    ++g_deviceErrors;
+}
+} // namespace
+
+void
+ThreeGppGpuDeviceErrorTest::DoRun()
+{
+    g_deviceErrors = 0;
+    auto previous = SetSlsDeviceErrorHandler(&RecordDeviceError);
+    RaiseSlsDeviceValidationErrorForTesting();
+    SetSlsDeviceErrorHandler(previous);
+    NS_TEST_EXPECT_MSG_EQ(g_deviceErrors, 1, "The validation error did not reach the handler");
+}
+
 #endif // NS3_3GPP_GPU
 
 /**
@@ -7146,6 +7195,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuMultiCellTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuWraparoundTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuCachedLongTermBeamTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuDeviceErrorTest(), TestCase::Duration::QUICK);
 #endif
 #ifdef NS3_CU3GPPCHAN
     AddTestCase(new ThreeGppCudaHostEvaluationTest(), TestCase::Duration::QUICK);

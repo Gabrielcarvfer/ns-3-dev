@@ -305,6 +305,37 @@ class SlsChanDataPlane
                                          const std::vector<std::complex<float>>& dopFlat) = 0;
 };
 
+/**
+ * @ingroup spectrum
+ *
+ * Handler for an unrecoverable device error (out of memory, validation
+ * failure, device loss). After such an error dispatches are dropped and
+ * readbacks return stale or zero data, so the default handler aborts the
+ * process rather than let a simulation finish with corrupted results.
+ */
+using SlsDeviceErrorHandler = void (*)(const char* message);
+
+/**
+ * Install the handler called on an unrecoverable device error.
+ *
+ * @param handler the new handler; nullptr restores the aborting default
+ * @return the previously installed handler
+ */
+SlsDeviceErrorHandler SetSlsDeviceErrorHandler(SlsDeviceErrorHandler handler);
+
+/**
+ * Report an unrecoverable device error to the installed handler.
+ *
+ * @param message description of the error
+ */
+void ReportSlsDeviceError(const char* message);
+
+/**
+ * Provoke a validation error on the shared WebGPU device, so that tests can
+ * check that device errors reach the installed handler.
+ */
+void RaiseSlsDeviceValidationErrorForTesting();
+
 } // namespace ns3
 
 #endif // SLS_CHAN_DATA_PLANE_H

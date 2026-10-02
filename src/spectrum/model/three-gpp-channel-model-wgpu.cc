@@ -14,6 +14,7 @@
 #include "sls-phase-timer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cctype>
 #include <cmath>
@@ -210,6 +211,31 @@ resolveBackendOrder()
     return {WGPUBackendType_D3D12, WGPUBackendType_Vulkan, WGPUBackendType_Undefined};
 }
 
+namespace
+{
+void
+AbortOnDeviceError(const char* message)
+{
+    std::fprintf(stderr, "[FATAL] WebGPU device error: %s\n", message);
+    std::fflush(stderr);
+    std::abort();
+}
+
+std::atomic<ns3::SlsDeviceErrorHandler> g_deviceErrorHandler{&AbortOnDeviceError};
+} // namespace
+
+ns3::SlsDeviceErrorHandler
+ns3::SetSlsDeviceErrorHandler(SlsDeviceErrorHandler handler)
+{
+    return g_deviceErrorHandler.exchange(handler ? handler : &AbortOnDeviceError);
+}
+
+void
+ns3::ReportSlsDeviceError(const char* message)
+{
+    g_deviceErrorHandler.load()(message);
+}
+
 struct DeviceBundle
 {
     wgpu::Instance instance;
@@ -317,6 +343,21 @@ createDeviceImpl()
             // readbacks return zeros while the simulation self-heals through
             // CPU fallback paths, masking the failure entirely.
             std::fprintf(stderr, "[wgpu error %d] %.*s\n", (int)t, (int)msg.length, msg.data);
+            const std::string text(msg.data ? msg.data : "", msg.data ? msg.length : 0);
+            ns3::ReportSlsDeviceError(text.c_str());
+        };
+    ddesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+    ddesc.deviceLostCallbackInfo.callback =
+        [](const WGPUDevice*, WGPUDeviceLostReason reason, WGPUStringView msg, void*, void*) {
+            // Destruction at exit and a failed creation (handled below) are
+            // not errors of a running simulation.
+            if (reason != WGPUDeviceLostReason_Unknown)
+            {
+                return;
+            }
+            const std::string text =
+                "device lost: " + std::string(msg.data ? msg.data : "", msg.data ? msg.length : 0);
+            ns3::ReportSlsDeviceError(text.c_str());
         };
     // Set unlimited buffer size limit
     WGPULimits limits{};
@@ -423,6 +464,22 @@ createDevice()
 {
     static DeviceBundle s_shared = createDeviceImpl();
     return s_shared;
+}
+
+void
+ns3::RaiseSlsDeviceValidationErrorForTesting()
+{
+    auto bundle = createDevice();
+    // MapRead may only be combined with CopyDst.
+    WGPUBufferDescriptor desc{};
+    desc.size = 16;
+    desc.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_Storage;
+    WGPUBuffer buf = wgpuDeviceCreateBuffer(bundle.device, &desc);
+    wgpuInstanceProcessEvents(bundle.instance);
+    if (buf)
+    {
+        wgpuBufferRelease(buf);
+    }
 }
 
 // -- Constructor ---------------------------------------------------------------
