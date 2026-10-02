@@ -4207,6 +4207,73 @@ SlsChanWgpu::pairSweep(uint32_t nPairs,
                        const std::vector<std::complex<float>>& rxwFlat,
                        const std::vector<std::complex<float>>& dopFlat)
 {
+    return pairSweepImpl(nPairs,
+                         nTx,
+                         nRx,
+                         numRb,
+                         sElems,
+                         uElems,
+                         uPorts,
+                         meta,
+                         &hFlat,
+                         delayFlat,
+                         rbfRel,
+                         txwFlat,
+                         rxwFlat,
+                         dopFlat);
+}
+
+std::vector<float>
+SlsChanWgpu::pairSweepDeviceH(uint32_t nPairs,
+                              uint32_t nTx,
+                              uint32_t nRx,
+                              uint32_t numRb,
+                              uint32_t sElems,
+                              uint32_t uElems,
+                              uint32_t uPorts,
+                              const std::vector<std::array<uint32_t, 4>>& meta,
+                              const std::vector<float>& delayFlat,
+                              const std::vector<float>& rbfRel,
+                              const std::vector<std::complex<float>>& txwFlat,
+                              const std::vector<std::complex<float>>& rxwFlat,
+                              const std::vector<std::complex<float>>& dopFlat)
+{
+    if (!channelMatrixBuf_)
+    {
+        return {};
+    }
+    return pairSweepImpl(nPairs,
+                         nTx,
+                         nRx,
+                         numRb,
+                         sElems,
+                         uElems,
+                         uPorts,
+                         meta,
+                         nullptr,
+                         delayFlat,
+                         rbfRel,
+                         txwFlat,
+                         rxwFlat,
+                         dopFlat);
+}
+
+std::vector<float>
+SlsChanWgpu::pairSweepImpl(uint32_t nPairs,
+                           uint32_t nTx,
+                           uint32_t nRx,
+                           uint32_t numRb,
+                           uint32_t sElems,
+                           uint32_t uElems,
+                           uint32_t uPorts,
+                           const std::vector<std::array<uint32_t, 4>>& meta,
+                           const std::vector<std::complex<float>>* hFlat,
+                           const std::vector<float>& delayFlat,
+                           const std::vector<float>& rbfRel,
+                           const std::vector<std::complex<float>>& txwFlat,
+                           const std::vector<std::complex<float>>& rxwFlat,
+                           const std::vector<std::complex<float>>& dopFlat)
+{
     if (!device_ || nPairs == 0 || nTx == 0 || nRx == 0 || numRb == 0)
     {
         return {};
@@ -4236,7 +4303,8 @@ SlsChanWgpu::pairSweep(uint32_t nPairs,
     const uint64_t outBytes = uint64_t(nPairs) * nTx * nRx * sizeof(float);
     if (!ensureB(psParBuf_, sizeof(par), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst) ||
         !ensureB(psMetaBuf_, meta.size() * 16, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst) ||
-        !ensureB(psHBuf_, hFlat.size() * 8, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst) ||
+        (hFlat &&
+         !ensureB(psHBuf_, hFlat->size() * 8, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst)) ||
         !ensureB(psDelayBuf_,
                  delayFlat.size() * 4,
                  WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst) ||
@@ -4257,7 +4325,10 @@ SlsChanWgpu::pairSweep(uint32_t nPairs,
     }
     queue_.writeBuffer(psParBuf_, 0, &par, sizeof(par));
     queue_.writeBuffer(psMetaBuf_, 0, meta.data(), meta.size() * 16);
-    queue_.writeBuffer(psHBuf_, 0, hFlat.data(), hFlat.size() * 8);
+    if (hFlat)
+    {
+        queue_.writeBuffer(psHBuf_, 0, hFlat->data(), hFlat->size() * 8);
+    }
     queue_.writeBuffer(psDelayBuf_, 0, delayFlat.data(), delayFlat.size() * 4);
     queue_.writeBuffer(psRbfBuf_, 0, rbfRel.data(), rbfRel.size() * 4);
     queue_.writeBuffer(psTxwBuf_, 0, txwFlat.data(), txwFlat.size() * 8);
@@ -4273,7 +4344,14 @@ SlsChanWgpu::pairSweep(uint32_t nPairs,
     };
     E(0, 110, psParBuf_, sizeof(par));
     E(1, 111, psMetaBuf_, std::max<uint64_t>(meta.size() * 16, 256));
-    E(2, 112, psHBuf_, std::max<uint64_t>(hFlat.size() * 8, 256));
+    if (hFlat)
+    {
+        E(2, 112, psHBuf_, std::max<uint64_t>(hFlat->size() * 8, 256));
+    }
+    else
+    {
+        E(2, 112, channelMatrixBuf_, channelMatrixBuf_.getSize());
+    }
     E(3, 113, psDelayBuf_, std::max<uint64_t>(delayFlat.size() * 4, 256));
     E(4, 114, psRbfBuf_, std::max<uint64_t>(rbfRel.size() * 4, 256));
     E(5, 115, psTxwBuf_, std::max<uint64_t>(txwFlat.size() * 8, 256));

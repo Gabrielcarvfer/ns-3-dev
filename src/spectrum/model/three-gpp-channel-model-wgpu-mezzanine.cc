@@ -43,6 +43,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -1291,7 +1292,12 @@ ThreeGppChannelModelWgpuMezzanine::HostMatrixMaterialised(Ptr<const ChannelMatri
     const uint64_t key = GetKey(matrix->m_antennaPair.first, matrix->m_antennaPair.second);
     // Links the grid does not carry are generated on the host and always hold
     // their values; grid links hold them once a refresh copied them.
-    return !m_deviceLinkKeys.contains(key) || m_matValuesFilled.count(key) != 0;
+    if (!m_deviceLinkKeys.contains(key))
+    {
+        return true;
+    }
+    const auto it = m_matValuesFilled.find(key);
+    return it != m_matValuesFilled.end() && it->second == matrix->m_generatedTime;
 }
 
 std::string
@@ -1951,12 +1957,20 @@ ThreeGppChannelModelWgpuMezzanine::FlushDeferredSpec() const
                 std::vector<uint64_t> fbOffs;
                 std::vector<uint32_t> fbLens;
                 std::vector<std::complex<float>> fbArena;
+                {
+                    std::vector<uint64_t> keys;
+                    for (uint32_t r = 0; r < nRay; ++r)
+                    {
+                        const auto& ch = m_ltRayFb[r].chan;
+                        keys.push_back(GetKey(ch->m_antennaPair.first, ch->m_antennaPair.second));
+                    }
+                    MaterializeHostMatrices(keys);
+                }
                 for (uint32_t r = 0; r < nRay; ++r)
                 {
                     const uint32_t* m = m_ltRayMeta.data() + r * 16;
                     const auto& fbChan = m_ltRayFb[r].chan;
-                    NS_ABORT_MSG_IF(!m_matValuesFilled.count(GetKey(fbChan->m_antennaPair.first,
-                                                                    fbChan->m_antennaPair.second)),
+                    NS_ABORT_MSG_IF(!HostMatrixMaterialised(fbChan),
                                     "ray long-term dispatch failed on a link whose element "
                                     "matrix was never materialised on the host");
                     const auto& H = fbChan->m_channel;
@@ -3109,6 +3123,10 @@ struct ThreeGppChannelModelWgpuMezzanine::RefreshWorkspace
     /// GPU->CPU readback. Only the delay / spatial-projection arrays the
     /// spectrum batch needs are still produced.
     bool liteUncached{false};
+    /// Read every element matrix back (host materialisation on demand).
+    bool forceMatReadback{false};
+    /// Never read the element matrices back (they are consumed on the device).
+    bool suppressMatReadback{false};
 
     /// Scenario tables fetched in RunLspPipeline from the CPU-side
     /// GetThreeGppTable, consumed again by RunClusterPipeline.
@@ -3146,6 +3164,9 @@ struct ThreeGppChannelModelWgpuMezzanine::BucketWorkspace
     uint32_t nBucketLinks{0}; ///< number of links in this bucket
     /// Indices into RefreshWorkspace::runtimeLinks (owned by bucketMap).
     const std::vector<size_t>* bucketLinkIdxs{nullptr};
+    /// Called once a chunk's element matrices are on the device, before the
+    /// next chunk overwrites them: (first bucket link, link count).
+    std::function<void(uint32_t, uint32_t)> afterChunkMatrices;
     /// bucket-local sequential index (0..nBucketLinks-1) maps to
     /// matFlat/longTermFlat; lspReadIdx maps to LSP/cluster grid.
     std::vector<ActiveLink> bucketActiveLinks;
@@ -4348,26 +4369,7 @@ ThreeGppChannelModelWgpuMezzanine::RunLspPipeline(RefreshWorkspace& ws)
     // consumes them again for the small-scale parameter tables.)
     if (!runtimeLinks.empty())
     {
-        const auto& repCtx = runtimeLinks.front();
-        auto condLos = CreateObject<ChannelCondition>();
-        condLos->SetLosCondition(ChannelCondition::LOS);
-        auto condNlos = CreateObject<ChannelCondition>();
-        condNlos->SetLosCondition(ChannelCondition::NLOS);
-
-        tLos = GetThreeGppTable(repCtx.sMob, repCtx.uMob, condLos);
-        tNlos = GetThreeGppTable(repCtx.sMob, repCtx.uMob, condNlos);
-        // The O2I column only exists for UMa/UMi/RMa (InH asserts on o2i;
-        // V2V/NTN have no O2I table). Reuse NLOS for the others -- the
-        // O2I slot is only read for links the condition model marked O2I,
-        // which cannot happen in those scenarios.
-        tO2i = tNlos;
-        if (m_scenario == "UMa" || m_scenario == "UMi-StreetCanyon" || m_scenario == "RMa")
-        {
-            auto condO2i = CreateObject<ChannelCondition>();
-            condO2i->SetLosCondition(ChannelCondition::NLOS);
-            condO2i->SetO2iCondition(ChannelCondition::O2I);
-            tO2i = GetThreeGppTable(repCtx.sMob, repCtx.uMob, condO2i);
-        }
+        SelectParamTables(ws);
 
         CmnLinkParamsGPU clp{};
         // The frequency-dependent ZSD and ZOD terms, evaluated on the device,
@@ -4542,18 +4544,43 @@ ThreeGppChannelModelWgpuMezzanine::RunLspPipeline(RefreshWorkspace& ws)
 }
 
 void
-ThreeGppChannelModelWgpuMezzanine::RunClusterPipeline(RefreshWorkspace& ws)
+ThreeGppChannelModelWgpuMezzanine::SelectParamTables(RefreshWorkspace& ws) const
+{
+    if (ws.runtimeLinks.empty())
+    {
+        return;
+    }
+    const auto& repCtx = ws.runtimeLinks.front();
+    auto condLos = CreateObject<ChannelCondition>();
+    condLos->SetLosCondition(ChannelCondition::LOS);
+    auto condNlos = CreateObject<ChannelCondition>();
+    condNlos->SetLosCondition(ChannelCondition::NLOS);
+
+    ws.tLos = GetThreeGppTable(repCtx.sMob, repCtx.uMob, condLos);
+    ws.tNlos = GetThreeGppTable(repCtx.sMob, repCtx.uMob, condNlos);
+    // The O2I column only exists for UMa/UMi/RMa (InH asserts on o2i;
+    // V2V/NTN have no O2I table). Reuse NLOS for the others -- the
+    // O2I slot is only read for links the condition model marked O2I,
+    // which cannot happen in those scenarios.
+    ws.tO2i = ws.tNlos;
+    if (m_scenario == "UMa" || m_scenario == "UMi-StreetCanyon" || m_scenario == "RMa")
+    {
+        auto condO2i = CreateObject<ChannelCondition>();
+        condO2i->SetLosCondition(ChannelCondition::NLOS);
+        condO2i->SetO2iCondition(ChannelCondition::O2I);
+        ws.tO2i = GetThreeGppTable(repCtx.sMob, repCtx.uMob, condO2i);
+    }
+}
+
+void
+ThreeGppChannelModelWgpuMezzanine::UploadSmallScaleInputs(RefreshWorkspace& ws) const
 {
     auto* gpu = ws.gpu;
-    auto& runtimeLinks = ws.runtimeLinks;
     auto& antCfgs = ws.antCfgs;
     auto& antThetaFlat = ws.antThetaFlat;
     auto& antPhiFlat = ws.antPhiFlat;
     auto& cellsSS = ws.cellsSS;
     auto& utsSS = ws.utsSS;
-    auto& bucketMap = ws.bucketMap;
-    const uint32_t nSite = ws.nSite;
-    const uint32_t nUt = ws.nUt;
     const uint32_t globalBsAnt = ws.globalBsAnt;
     const uint32_t globalUeAnt = ws.globalUeAnt;
     const Ptr<const ParamsTable>& tLos = ws.tLos;
@@ -4742,6 +4769,18 @@ ThreeGppChannelModelWgpuMezzanine::RunClusterPipeline(RefreshWorkspace& ws)
     gpu->uploadCmnLinkParamsSmallScale(ss);
     gpu->uploadCellParamsSS(cellsSS);
     gpu->uploadUtParamsSS(utsSS);
+}
+
+void
+ThreeGppChannelModelWgpuMezzanine::RunClusterPipeline(RefreshWorkspace& ws)
+{
+    auto* gpu = ws.gpu;
+    auto& runtimeLinks = ws.runtimeLinks;
+    auto& antCfgs = ws.antCfgs;
+    auto& bucketMap = ws.bucketMap;
+    const uint32_t nSite = ws.nSite;
+    const uint32_t nUt = ws.nUt;
+    UploadSmallScaleInputs(ws);
 
     // -- Spatial consistency (TR 38.901 7.6.3.2 procedure A) -------------
     // Links that moved less than the consistency threshold since their
@@ -5489,14 +5528,20 @@ ThreeGppChannelModelWgpuMezzanine::GenerateMatricesAndLongTerm(RefreshWorkspace&
             const bool wideBucket =
                 m_ltRayOn && !m_hostMatrixAlways &&
                 uint64_t(bw.ltSPorts) * bw.ltUPorts * 24u > LtRing().narrowElems;
-            bool skipMatReadback = ws.liteUncached || wideBucket;
-            if (!skipMatReadback && s_skipMatCopy && bw.bucketLinkIdxs)
+            // With resident H the element matrices stay on the device: the
+            // spectrum kernels read them there, and the ray long-term kernel or
+            // MaterializeHostMatrices serves the host. Only the host long-term
+            // route (ray off) needs them on the host at every refresh.
+            const bool deviceOnly = HResidentEnabled() && m_ltRayOn && !m_hostMatrixAlways;
+            bool skipMatReadback = !ws.forceMatReadback && (ws.liteUncached || wideBucket ||
+                                                            deviceOnly || ws.suppressMatReadback);
+            if (!skipMatReadback && !ws.forceMatReadback && s_skipMatCopy && bw.bucketLinkIdxs)
             {
                 skipMatReadback = true;
                 for (uint32_t i = 0; i < chunkLen; ++i)
                 {
                     const size_t rl = (*bw.bucketLinkIdxs)[chunkStart + i];
-                    if (!m_matValuesFilled.count(ws.runtimeLinks[rl].matrixKey))
+                    if (!m_matValuesFilled.contains(ws.runtimeLinks[rl].matrixKey))
                     {
                         skipMatReadback = false; // a first-fill link still needs it
                         break;
@@ -5916,6 +5961,7 @@ ThreeGppChannelModelWgpuMezzanine::GenerateMatricesAndLongTerm(RefreshWorkspace&
                 {
                     mezPrintMem("c0-post-genMat");
                 }
+                if (!skipMatReadback)
                 {
                     SLS_PHASE_SCOPE("Mez::ReadChannelMatrix");
                     gpu->readChannelMatrixInto(chunkLen,
@@ -5927,6 +5973,10 @@ ThreeGppChannelModelWgpuMezzanine::GenerateMatricesAndLongTerm(RefreshWorkspace&
                 {
                     mezPrintMem("c0-post-readMat");
                 }
+            }
+            if (bw.afterChunkMatrices)
+            {
+                bw.afterChunkMatrices(chunkStart, chunkLen);
             }
         }
     }
@@ -6590,7 +6640,8 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
             const bool firstFill = !wideBucket &&
                                    matrix->m_channel.GetValues().size() == linkCells &&
                                    matrix->m_channel(0, 0, 0) == std::complex<double>{};
-            if (!wideBucket && (!skipMatCopy || firstFill))
+            const bool deviceOnly = HResidentEnabled() && m_ltRayOn && !m_hostMatrixAlways;
+            if (!wideBucket && !deviceOnly && (!skipMatCopy || firstFill))
             {
                 const std::complex<float>* __restrict__ src = matFlat.data() + linkBase;
                 std::complex<double>* __restrict__ dst = matrix->m_channel.GetPagePtr(0);
@@ -6605,7 +6656,7 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
                 // link of a chunk is recorded here, GenerateMatricesAndLongTerm
                 // stops reading the matrix back from the GPU under
                 // MEZ_SKIP_MATCOPY (see m_matValuesFilled).
-                m_matValuesFilled.insert(ctx.matrixKey);
+                m_matValuesFilled[ctx.matrixKey] = matrix->m_generatedTime;
                 if (auto pit = m_channelParamsMap.find(ctx.paramsKey);
                     pit != m_channelParamsMap.end() && pit->second)
                 {
@@ -9124,7 +9175,7 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
             }
         }
         // The values are on the host now, like those of a WGSL refresh.
-        m_matValuesFilled.insert(ctx.matrixKey);
+        m_matValuesFilled[ctx.matrixKey] = matrix->m_generatedTime;
         ++filled;
 
         // MEZ_AERIAL_DIAG=1: per-refresh mean per-element-pair channel power
@@ -9307,6 +9358,9 @@ ThreeGppChannelModelWgpuMezzanine::RunUncachedGpuBatch(const std::vector<LinkDes
     // this the base maps would grow without bound and stale entries could
     // shadow this batch's results.
     ClearChannelCaches();
+    // The batch overwrites the grid buffers: they no longer hold a refresh's
+    // realization for the ray kernel or for MaterializeHostMatrices.
+    m_rayGridGen = Seconds(-1);
 
     // Evaluate "now" with no Doppler lookahead -- force single-slot batches
     // for the duration of the call and restore the user setting afterwards.
@@ -10231,7 +10285,8 @@ ThreeGppChannelModelWgpuMezzanine::GetNewChannel(Ptr<const ThreeGppChannelParams
                                                           uAntenna);
     if (hostMatrix && sAntenna && uAntenna)
     {
-        m_matValuesFilled.insert(GetKey(sAntenna->GetId(), uAntenna->GetId()));
+        m_matValuesFilled[GetKey(sAntenna->GetId(), uAntenna->GetId())] =
+            hostMatrix->m_generatedTime;
     }
     return hostMatrix;
 }
@@ -11753,6 +11808,279 @@ ThreeGppChannelModelWgpuMezzanine::HashComplexVector(const PhasedArrayModel::Com
         h *= kPrime;
     }
     return h;
+}
+
+void
+ThreeGppChannelModelWgpuMezzanine::MaterializeHostMatrices(
+    const std::vector<uint64_t>& matrixKeys) const
+{
+    // Links the device holds the realization of, and whose host values are not
+    // of it yet.
+    std::unordered_set<uint64_t> wanted;
+    for (const uint64_t key : matrixKeys)
+    {
+        const auto it = m_channelMatrixMap.find(key);
+        if (it != m_channelMatrixMap.end() && m_deviceLinkKeys.contains(key) &&
+            it->second->m_generatedTime == m_rayGridGen && !HostMatrixMaterialised(it->second))
+        {
+            wanted.insert(key);
+        }
+    }
+    if (wanted.empty() || m_useAerialBackend || !m_wgpuChannel)
+    {
+        return;
+    }
+    SLS_PHASE_SCOPE("Mez::MaterializeHostMatrices");
+    auto* self = const_cast<ThreeGppChannelModelWgpuMezzanine*>(this);
+
+    // The refresh's topology, with every link on its grid slot, restricted to
+    // the wanted links; the cluster and ray kernels are not run, the matrix
+    // kernel reads their resident output.
+    RefreshWorkspace ws;
+    ws.gpu = m_wgpuChannel.get();
+    if (!self->CollectRefreshTopology(ws))
+    {
+        return;
+    }
+    // The resident cluster and ray state is the refresh's; the inputs the
+    // matrix kernel reads beside it (panels, per-cell and per-terminal
+    // small-scale parameters) are re-uploaded, as other dispatches reuse their
+    // buffers between refreshes.
+    SelectParamTables(ws);
+    UploadSmallScaleInputs(ws);
+    ws.skipLspCluster = true;
+    ws.forceMatReadback = true;
+    const uint64_t maxBuf = ws.gpu->getMaxStorageBufferBindingSize();
+    ws.effectiveBufCap = maxBuf == 0 ? (1ull << 31) : maxBuf;
+    ws.sbNumRb = static_cast<uint32_t>(m_batchRbFreqs.size());
+    ws.rbFreqsHash = HashFloatVector(m_batchRbFreqs);
+
+    auto& matFlat = g_mezScratch.matFlat;
+    for (const auto& [antKey, bucketLinkIdxs] : ws.bucketMap)
+    {
+        std::vector<size_t> idxs;
+        for (const size_t rl : bucketLinkIdxs)
+        {
+            if (wanted.contains(ws.runtimeLinks[rl].matrixKey))
+            {
+                idxs.push_back(rl);
+            }
+        }
+        if (idxs.empty())
+        {
+            continue;
+        }
+        BucketWorkspace bw;
+        bw.bSSize = antKey.first;
+        bw.bUSize = antKey.second;
+        bw.nBucketLinks = static_cast<uint32_t>(idxs.size());
+        bw.bucketLinkIdxs = &idxs;
+        self->PrepareBucket(ws, bw);
+        self->GenerateMatricesAndLongTerm(ws, bw);
+
+        const size_t perPage = size_t(bw.bUSize) * bw.bSSize;
+        for (uint32_t bi = 0; bi < bw.nBucketLinks; ++bi)
+        {
+            const auto& ctx = ws.runtimeLinks[idxs[bi]];
+            const auto matIt = m_channelMatrixMap.find(ctx.matrixKey);
+            if (matIt == m_channelMatrixMap.end())
+            {
+                continue;
+            }
+            ChannelMatrix* matrix = PeekPointer(matIt->second);
+            const size_t linkBase = bi * bw.perLinkMatLen;
+            const size_t linkCells = perPage * matrix->m_channel.GetNumPages();
+            if (matrix->m_channel.GetNumRows() != bw.bUSize ||
+                matrix->m_channel.GetNumCols() != bw.bSSize ||
+                linkBase + linkCells > matFlat.size())
+            {
+                continue;
+            }
+            const std::complex<float>* src = matFlat.data() + linkBase;
+            std::complex<double>* dst = matrix->m_channel.GetPagePtr(0);
+            for (size_t k = 0; k < linkCells; ++k)
+            {
+                dst[k] = std::complex<double>(src[k].real(), src[k].imag());
+            }
+            m_matValuesFilled[ctx.matrixKey] = matrix->m_generatedTime;
+        }
+    }
+}
+
+std::vector<float>
+ThreeGppChannelModelWgpuMezzanine::ComputeBeamPairSweepOnDevice(
+    const std::vector<uint64_t>& linkKeys,
+    const std::vector<std::vector<double>>& delays,
+    const std::vector<PhasedArrayModel::ComplexVector>& txW,
+    const std::vector<PhasedArrayModel::ComplexVector>& rxW,
+    Ptr<const SpectrumValue> txPsd,
+    uint32_t uPorts,
+    const std::vector<PhasedArrayModel::ComplexVector>& doppler) const
+{
+    SlsChanDataPlane* plane = DataPlane();
+    if (!plane || m_useAerialBackend || !m_wgpuChannel || linkKeys.empty() || txW.empty() ||
+        rxW.empty() || !txPsd || delays.size() != linkKeys.size())
+    {
+        return {};
+    }
+    // Every link must carry the realization the device grid holds.
+    std::unordered_map<uint64_t, size_t> pOfKey;
+    for (size_t p = 0; p < linkKeys.size(); ++p)
+    {
+        const auto it = m_channelMatrixMap.find(linkKeys[p]);
+        if (it == m_channelMatrixMap.end() || !m_deviceLinkKeys.contains(linkKeys[p]) ||
+            it->second->m_generatedTime != m_rayGridGen || !pOfKey.emplace(linkKeys[p], p).second)
+        {
+            return {};
+        }
+    }
+    const uint32_t sE = txW[0].GetSize();
+    const uint32_t uE = rxW[0].GetSize();
+    if (sE == 0 || uE == 0 || uPorts == 0 || (uE % uPorts) != 0)
+    {
+        return {};
+    }
+    SLS_PHASE_SCOPE("Mez::BeamPairSweepOnDevice");
+    auto* self = const_cast<ThreeGppChannelModelWgpuMezzanine*>(this);
+
+    RefreshWorkspace ws;
+    ws.gpu = m_wgpuChannel.get();
+    if (!self->CollectRefreshTopology(ws))
+    {
+        return {};
+    }
+    SelectParamTables(ws);
+    UploadSmallScaleInputs(ws);
+    ws.skipLspCluster = true;
+    ws.suppressMatReadback = true;
+    const uint64_t maxBuf = ws.gpu->getMaxStorageBufferBindingSize();
+    ws.effectiveBufCap = maxBuf == 0 ? (1ull << 31) : maxBuf;
+    ws.sbNumRb = static_cast<uint32_t>(m_batchRbFreqs.size());
+    ws.rbFreqsHash = HashFloatVector(m_batchRbFreqs);
+
+    // The sweep needs one bucket, in the orientation of its weights (site on
+    // the columns).
+    const std::vector<size_t>* bucket = nullptr;
+    std::vector<size_t> idxs;
+    for (const auto& [antKey, bucketLinkIdxs] : ws.bucketMap)
+    {
+        for (const size_t rl : bucketLinkIdxs)
+        {
+            if (pOfKey.contains(ws.runtimeLinks[rl].matrixKey))
+            {
+                if (antKey.first != sE || antKey.second != uE ||
+                    (bucket && bucket != &bucketLinkIdxs))
+                {
+                    return {};
+                }
+                bucket = &bucketLinkIdxs;
+                idxs.push_back(rl);
+            }
+        }
+    }
+    if (idxs.size() != linkKeys.size())
+    {
+        return {};
+    }
+
+    const uint32_t numRb = txPsd->GetValuesN();
+    auto sbit = txPsd->ConstBandsBegin();
+    const double f0 = sbit->fc;
+    std::vector<float> rbfRel(numRb);
+    for (uint32_t rb = 0; rb < numRb; ++rb, ++sbit)
+    {
+        rbfRel[rb] = static_cast<float>(sbit->fc - f0);
+    }
+    std::vector<std::complex<float>> txwFlat;
+    for (const auto& w : txW)
+    {
+        if (w.GetSize() != sE)
+        {
+            return {};
+        }
+        for (uint32_t e = 0; e < sE; ++e)
+        {
+            txwFlat.emplace_back(float(w[e].real()), float(w[e].imag()));
+        }
+    }
+    std::vector<std::complex<float>> rxwFlat;
+    for (const auto& w : rxW)
+    {
+        if (w.GetSize() != uE)
+        {
+            return {};
+        }
+        for (uint32_t e = 0; e < uE; ++e)
+        {
+            rxwFlat.emplace_back(float(w[e].real()), float(w[e].imag()));
+        }
+    }
+    const uint32_t nTx = static_cast<uint32_t>(txW.size());
+    const uint32_t nRx = static_cast<uint32_t>(rxW.size());
+    std::vector<float> powers(linkKeys.size() * nTx * nRx, 0.0f);
+    bool ok = true;
+
+    BucketWorkspace bw;
+    bw.bSSize = sE;
+    bw.bUSize = uE;
+    bw.nBucketLinks = static_cast<uint32_t>(idxs.size());
+    bw.bucketLinkIdxs = &idxs;
+    bw.afterChunkMatrices = [&](uint32_t chunkStart, uint32_t chunkLen) {
+        std::vector<std::array<uint32_t, 4>> meta;
+        std::vector<float> delayFlat;
+        std::vector<std::complex<float>> dopFlat;
+        std::vector<size_t> pOfPair;
+        for (uint32_t i = 0; i < chunkLen; ++i)
+        {
+            const size_t p = pOfKey.at(ws.runtimeLinks[idxs[chunkStart + i]].matrixKey);
+            const uint32_t nClus = std::min<uint32_t>(delays[p].size(), SlsChanWgpu::kMatMaxPages);
+            meta.push_back(
+                {uint32_t(size_t(i) * bw.perLinkMatLen), uint32_t(delayFlat.size() / 2), nClus, 0});
+            for (uint32_t cl = 0; cl < nClus; ++cl)
+            {
+                const double d = delays[p][cl];
+                const double t = f0 * d;
+                delayFlat.push_back(float(t - std::floor(t)));
+                delayFlat.push_back(float(d));
+                const std::complex<double> dp = (p < doppler.size() && cl < doppler[p].GetSize())
+                                                    ? doppler[p][cl]
+                                                    : std::complex<double>(1.0, 0.0);
+                dopFlat.emplace_back(float(dp.real()), float(dp.imag()));
+            }
+            pOfPair.push_back(p);
+        }
+        const auto out = plane->pairSweepDeviceH(chunkLen,
+                                                 nTx,
+                                                 nRx,
+                                                 numRb,
+                                                 sE,
+                                                 uE,
+                                                 uPorts,
+                                                 meta,
+                                                 delayFlat,
+                                                 rbfRel,
+                                                 txwFlat,
+                                                 rxwFlat,
+                                                 dopFlat);
+        if (out.size() != size_t(chunkLen) * nTx * nRx)
+        {
+            ok = false;
+            return;
+        }
+        for (uint32_t i = 0; i < chunkLen; ++i)
+        {
+            std::copy_n(out.begin() + size_t(i) * nTx * nRx,
+                        size_t(nTx) * nRx,
+                        powers.begin() + pOfPair[i] * nTx * nRx);
+        }
+    };
+    self->PrepareBucket(ws, bw);
+    self->GenerateMatricesAndLongTerm(ws, bw);
+    if (!ok)
+    {
+        return {};
+    }
+    return powers;
 }
 
 } // namespace ns3

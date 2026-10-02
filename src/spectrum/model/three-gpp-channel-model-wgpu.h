@@ -920,7 +920,42 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
                                  const std::vector<std::complex<float>>& txwFlat,
                                  const std::vector<std::complex<float>>& rxwFlat,
                                  const std::vector<std::complex<float>>& dopFlat) override;
+    std::vector<float> pairSweepDeviceH(uint32_t nPairs,
+                                        uint32_t nTx,
+                                        uint32_t nRx,
+                                        uint32_t numRb,
+                                        uint32_t sElems,
+                                        uint32_t uElems,
+                                        uint32_t uPorts,
+                                        const std::vector<std::array<uint32_t, 4>>& meta,
+                                        const std::vector<float>& delayFlat,
+                                        const std::vector<float>& rbfRel,
+                                        const std::vector<std::complex<float>>& txwFlat,
+                                        const std::vector<std::complex<float>>& rxwFlat,
+                                        const std::vector<std::complex<float>>& dopFlat) override;
 
+  private:
+    /**
+     * Shared body of pairSweep and pairSweepDeviceH.
+     * @param hFlat the matrices to upload, or nullptr for those in channelMatrixBuf_
+     * @return powers, empty on failure
+     */
+    std::vector<float> pairSweepImpl(uint32_t nPairs,
+                                     uint32_t nTx,
+                                     uint32_t nRx,
+                                     uint32_t numRb,
+                                     uint32_t sElems,
+                                     uint32_t uElems,
+                                     uint32_t uPorts,
+                                     const std::vector<std::array<uint32_t, 4>>& meta,
+                                     const std::vector<std::complex<float>>* hFlat,
+                                     const std::vector<float>& delayFlat,
+                                     const std::vector<float>& rbfRel,
+                                     const std::vector<std::complex<float>>& txwFlat,
+                                     const std::vector<std::complex<float>>& rxwFlat,
+                                     const std::vector<std::complex<float>>& dopFlat);
+
+  public:
     /**
      * LT-generation on directory miss: upload NEW element-channel slots to
      * the resident channel ring, then one lt_gen_kernel dispatch writes the

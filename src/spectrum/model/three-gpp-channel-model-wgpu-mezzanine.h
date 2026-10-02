@@ -183,6 +183,17 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     bool HostMatrixMaterialised(Ptr<const ChannelMatrix> matrix) const;
 
     /**
+     * Read the element values of device links back to their host matrices, for
+     * a host evaluation outside the device routes. With the channel resident,
+     * a refresh leaves them on the device only; this regenerates them there
+     * from the resident cluster and ray state of the refresh and copies only
+     * these links. Links whose matrix is not that of the refresh the device
+     * holds are left as they are.
+     * @param matrixKeys the antenna-pair keys of the matrices
+     */
+    void MaterializeHostMatrices(const std::vector<uint64_t>& matrixKeys) const;
+
+    /**
      * Why the ray long-term path would not take a request for this matrix and
      * antenna pair right now (diagnostic for the host-evaluation abort).
      * @param matrix the channel matrix
@@ -553,6 +564,30 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
         uint32_t uPorts,
         const std::vector<PhasedArrayModel::ComplexVector>& doppler) const;
 
+    /**
+     * ComputeBeamPairSweep fed from the device: the element matrices of the
+     * links are regenerated there from the resident cluster and ray state of
+     * the refresh and swept where they are, never crossing to the host.
+     *
+     * @param linkKeys the antenna-pair keys of the links, site first
+     * @param delays per link cluster delays [s]
+     * @param txW tx candidate weights
+     * @param rxW rx candidate weights
+     * @param txPsd PSD giving the RB centre frequencies
+     * @param uPorts rx ports
+     * @param doppler per link per-cluster Doppler phasors
+     * @return powers as ComputeBeamPairSweep, or empty when the device cannot
+     *         serve every link (the caller then sweeps the host matrices)
+     */
+    std::vector<float> ComputeBeamPairSweepOnDevice(
+        const std::vector<uint64_t>& linkKeys,
+        const std::vector<std::vector<double>>& delays,
+        const std::vector<PhasedArrayModel::ComplexVector>& txW,
+        const std::vector<PhasedArrayModel::ComplexVector>& rxW,
+        Ptr<const SpectrumValue> txPsd,
+        uint32_t uPorts,
+        const std::vector<PhasedArrayModel::ComplexVector>& doppler) const;
+
     std::vector<float> ComputeBeamSweepMultiTxPort0PerRb(
         const std::vector<UncachedBatchLink>& links,
         const std::vector<std::vector<PhasedArrayModel::ComplexVector>>& sBeamVariants,
@@ -710,6 +745,23 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
      * @param ws The per-refresh workspace (consumes ws.tLos/tNlos/tO2i).
      */
     void RunClusterPipeline(RefreshWorkspace& ws);
+
+    /**
+     * Pick the LOS, NLOS and O2I parameter tables of the refresh from a
+     * representative link.
+     *
+     * @param ws The per-refresh workspace (fills ws.tLos/tNlos/tO2i).
+     */
+    void SelectParamTables(RefreshWorkspace& ws) const;
+
+    /**
+     * Upload the small-scale inputs of the refresh topology: the OFDM-grid
+     * config, the antenna panels, the table-driven small-scale parameters and
+     * the per-cell and per-terminal small-scale parameters.
+     *
+     * @param ws The per-refresh workspace (consumes ws.tLos/tNlos/tO2i).
+     */
+    void UploadSmallScaleInputs(RefreshWorkspace& ws) const;
 
     /**
      * Stage 5: GPU->CPU readback of link and cluster params.
@@ -1909,7 +1961,7 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     /// that feeds the copy is also skipped (cmDst=nullptr) -- the same
     /// readback elision the REM/uncached lite path uses. genLongTerm still
     /// reads channelMatrixBuf_ on the GPU, so longTerm is unaffected.
-    mutable std::unordered_set<uint64_t> m_matValuesFilled;
+    mutable std::unordered_map<uint64_t, Time> m_matValuesFilled;
     /// Next free element offset in m_specHCpuFlat. Slots vary in size
     /// (numRb * rxtx differs per antenna bucket), so allocation is a
     /// running offset rather than fixed-size slots.

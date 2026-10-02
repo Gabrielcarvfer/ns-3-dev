@@ -783,6 +783,12 @@ ThreeGppSpectrumPropagationLossModel::CalcBeamformingGain(
 #ifdef NS3_3GPP_GPU
             if (auto mezHost = DynamicCast<ThreeGppChannelModelWgpuMezzanine>(m_channelModel))
             {
+                if (!mezHost->HostMatrixMaterialised(channelMatrix))
+                {
+                    mezHost->MaterializeHostMatrices(
+                        {MatrixBasedChannelModel::GetKey(channelMatrix->m_antennaPair.first,
+                                                         channelMatrix->m_antennaPair.second)});
+                }
                 NS_ABORT_MSG_IF(
                     !mezHost->HostMatrixMaterialised(channelMatrix),
                     "host evaluation of a link whose element matrix lives only on "
@@ -1769,6 +1775,21 @@ ThreeGppSpectrumPropagationLossModel::GetLongTerm(
         }
         else
         {
+#ifdef NS3_3GPP_GPU
+            // A resident channel keeps its element values on the device; the
+            // host contraction reads them back first.
+            if (auto mezHost = DynamicCast<ThreeGppChannelModelWgpuMezzanine>(m_channelModel);
+                mezHost && !mezHost->HostMatrixMaterialised(channelMatrix))
+            {
+                mezHost->MaterializeHostMatrices(
+                    {MatrixBasedChannelModel::GetKey(channelMatrix->m_antennaPair.first,
+                                                     channelMatrix->m_antennaPair.second)});
+                NS_ABORT_MSG_IF(!mezHost->HostMatrixMaterialised(channelMatrix),
+                                "host long term of a link whose element matrix the device no "
+                                "longer holds (t="
+                                    << Simulator::Now().GetSeconds() << " s)");
+            }
+#endif
             // compute the long term component
             longTerm = CalcLongTerm(channelMatrix, sAntenna, uAntenna, sW, uW);
         }

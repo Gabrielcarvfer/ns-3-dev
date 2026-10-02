@@ -303,6 +303,43 @@ class SlsChanDataPlane
                                          const std::vector<std::complex<float>>& txwFlat,
                                          const std::vector<std::complex<float>>& rxwFlat,
                                          const std::vector<std::complex<float>>& dopFlat) = 0;
+
+    /**
+     * pairSweep on the element matrices the matrix kernel left on the device
+     * (no host upload): meta[p][0] is the offset of pair p's matrix in that
+     * buffer, in complex elements. Back-ends without such a buffer decline.
+     *
+     * @param nPairs links
+     * @param nTx tx candidate weights
+     * @param nRx rx candidate weights (per rx port)
+     * @param numRb resource blocks
+     * @param sElems tx elements
+     * @param uElems rx elements
+     * @param uPorts rx ports
+     * @param meta per pair: {H offset, delay offset, clusters, 0}
+     * @param delayFlat per cluster: {fractional f0 delay phase, delay}
+     * @param rbfRel RB centre frequencies relative to the first
+     * @param txwFlat tx weights, nTx x sElems
+     * @param rxwFlat rx weights, nRx x uElems
+     * @param dopFlat per-cluster Doppler phasors, parallel to the delays
+     * @return powers [(p*nTx + bt)*nRx + br], empty when declined
+     */
+    virtual std::vector<float> pairSweepDeviceH(uint32_t nPairs,
+                                                uint32_t nTx,
+                                                uint32_t nRx,
+                                                uint32_t numRb,
+                                                uint32_t sElems,
+                                                uint32_t uElems,
+                                                uint32_t uPorts,
+                                                const std::vector<std::array<uint32_t, 4>>& meta,
+                                                const std::vector<float>& delayFlat,
+                                                const std::vector<float>& rbfRel,
+                                                const std::vector<std::complex<float>>& txwFlat,
+                                                const std::vector<std::complex<float>>& rxwFlat,
+                                                const std::vector<std::complex<float>>& dopFlat)
+    {
+        return {};
+    }
 };
 
 /**

@@ -5104,6 +5104,13 @@ ThreeGppGpuPortMappingTest::CheckOneModel(Ptr<MatrixBasedChannelModel> channelMo
     // model with the same antennas and beams. Nothing moves, so the time of
     // the evaluation does not matter.
     auto fixed = CreateObject<FixedChannelModel>();
+    // A resident channel keeps its element values on the device; read them back
+    // for the CPU, which uses them below.
+    if (auto mez = DynamicCast<ThreeGppChannelModelWgpuMezzanine>(channelModel))
+    {
+        mez->MaterializeHostMatrices(
+            {MatrixBasedChannelModel::GetKey(siteAnt->GetId(), termAnt->GetId())});
+    }
     fixed->m_matrix = channelModel->GetChannel(siteMob, termMob, siteAnt, termAnt);
     fixed->m_params = channelModel->GetParams(siteMob, termMob);
     NS_TEST_ASSERT_MSG_NE(fixed->m_matrix, nullptr, label << ": no realization was published");
@@ -5597,6 +5604,399 @@ ThreeGppGpuMatrixRegistrationTest::DoRun()
 
     NS_TEST_ASSERT_MSG_GT(checked, 0, "no host matrix came from a device refresh");
     NS_TEST_EXPECT_MSG_EQ(unregistered, 0, "a device refresh left a host matrix unregistered");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * With the channel resident and the ray long-term route on, a refresh leaves
+ * the element matrices on the device: no read-back, no host copy. A host
+ * evaluation outside the device routes then reads back only the links it needs,
+ * and gets the values the per-refresh copy used to give.
+ */
+class ThreeGppGpuOnDemandHostMatrixTest : public TestCase
+{
+  public:
+    ThreeGppGpuOnDemandHostMatrixTest();
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Run one device refresh and read the host matrices back.
+     * @param hostCopy keep the per-refresh host copy (the reference)
+     * @param materialisedAfterRefresh out: links whose host matrix held values
+     *        right after the refresh
+     * @param delays out: the cluster delays of every link, naming its realization
+     * @return the element values of every link, after a host evaluation
+     */
+    std::vector<std::vector<std::complex<double>>> Run(bool hostCopy,
+                                                       uint32_t& materialisedAfterRefresh,
+                                                       std::vector<std::vector<double>>& delays);
+};
+
+ThreeGppGpuOnDemandHostMatrixTest::ThreeGppGpuOnDemandHostMatrixTest()
+    : TestCase("A resident channel is read back to the host only on demand")
+{
+}
+
+std::vector<std::vector<std::complex<double>>>
+ThreeGppGpuOnDemandHostMatrixTest::Run(bool hostCopy,
+                                       uint32_t& materialisedAfterRefresh,
+                                       std::vector<std::vector<double>>& delays)
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    // Both knobs are read per instance, at construction.
+    const char* prevRay = std::getenv("MEZ_LT_RAY");
+    const std::string savedRay = prevRay ? prevRay : "";
+    setenv("MEZ_LT_RAY", "1", 1);
+    if (hostCopy)
+    {
+        setenv("MEZ_HOST_MATRIX", "1", 1);
+    }
+    auto channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    unsetenv("MEZ_HOST_MATRIX");
+    if (prevRay)
+    {
+        setenv("MEZ_LT_RAY", savedRay.c_str(), 1);
+    }
+    else
+    {
+        unsetenv("MEZ_LT_RAY");
+    }
+
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute("UpdatePeriod", TimeValue(MilliSeconds(100)));
+    spectrumLoss->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+            "LinkO2iConditionToAntennaHeight",
+            BooleanValue(true))));
+
+    auto makeEnd = [](const Vector& pos, uint32_t rows, uint32_t cols) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(pos);
+        node->AggregateObject(mob);
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        PhasedArrayModel::ComplexVector w(ant->GetNumElems());
+        for (size_t e = 0; e < ant->GetNumElems(); ++e)
+        {
+            w[e] = 1.0 / std::sqrt(double(ant->GetNumElems()));
+        }
+        ant->SetBeamformingVector(w);
+        return std::make_pair(Ptr<MobilityModel>(mob), Ptr<PhasedArrayModel>(ant));
+    };
+    auto [siteMob, siteAnt] = makeEnd(Vector(0.0, 0.0, 25.0), 2, 2);
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (uint32_t u = 0; u < 4; ++u)
+    {
+        const double a = 2.0 * M_PI * u / 4;
+        auto [ueMob, ueAnt] = makeEnd(Vector(60.0 * std::cos(a), 60.0 * std::sin(a), 1.5), 1, 2);
+        specs.push_back({siteMob, ueMob, siteAnt, ueAnt});
+    }
+
+    Bands bands;
+    for (uint32_t rb = 0; rb < 12; ++rb)
+    {
+        BandInfo bi;
+        bi.fl = 4e9 + rb * 180e3;
+        bi.fc = bi.fl + 90e3;
+        bi.fh = bi.fl + 180e3;
+        bands.push_back(bi);
+    }
+    auto spectrumModel = Create<SpectrumModel>(bands);
+    auto evaluate = [&](const MatrixBasedChannelModel::LinkSpec& spec) {
+        auto params = Create<SpectrumSignalParameters>();
+        params->psd = Create<SpectrumValue>(spectrumModel);
+        (*params->psd) = 1.0;
+        spectrumLoss->CalcRxPowerSpectralDensity(params,
+                                                 spec.a,
+                                                 spec.b,
+                                                 spec.aAntenna,
+                                                 spec.bAntenna,
+                                                 spec.aAntenna->GetBeamformingVector(),
+                                                 spec.bAntenna->GetBeamformingVector());
+    };
+
+    std::vector<std::vector<std::complex<double>>> values;
+    materialisedAfterRefresh = 0;
+    Simulator::Schedule(MilliSeconds(10), [&]() { channel->PrepareLinks(specs); });
+    for (uint32_t ms = 10; ms <= 110; ms += 10)
+    {
+        Simulator::Schedule(MilliSeconds(ms) + MicroSeconds(1), [&, ms]() {
+            if (ms == 110)
+            {
+                // After the 100 ms refresh: are the values on the host?
+                for (const auto& spec : specs)
+                {
+                    materialisedAfterRefresh += channel->HostMatrixMaterialised(
+                        channel->GetChannel(spec.a, spec.b, spec.aAntenna, spec.bAntenna));
+                }
+                // A host evaluation, then the values it worked on.
+                for (const auto& spec : specs)
+                {
+                    evaluate(spec);
+                    const auto& m =
+                        channel->GetChannel(spec.a, spec.b, spec.aAntenna, spec.bAntenna)
+                            ->m_channel;
+                    values.emplace_back(std::begin(m.GetValues()), std::end(m.GetValues()));
+                    delays.push_back(DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+                                         channel->GetParams(spec.a, spec.b))
+                                         ->m_delay);
+                }
+                return;
+            }
+            for (const auto& spec : specs)
+            {
+                evaluate(spec);
+            }
+            channel->EnsureBatchFresh();
+        });
+    }
+    Simulator::Stop(MilliSeconds(120));
+    Simulator::Run();
+    Simulator::Destroy();
+    return values;
+}
+
+void
+ThreeGppGpuOnDemandHostMatrixTest::DoRun()
+{
+    uint32_t copiedFilled = 0;
+    uint32_t deviceFilled = 0;
+    std::vector<std::vector<double>> referenceDelays;
+    std::vector<std::vector<double>> onDemandDelays;
+    const auto reference = Run(true, copiedFilled, referenceDelays);
+    const auto onDemand = Run(false, deviceFilled, onDemandDelays);
+
+    NS_TEST_ASSERT_MSG_EQ(reference.size(), onDemand.size(), "the two runs saw different links");
+    NS_TEST_EXPECT_MSG_EQ(copiedFilled, reference.size(), "the host copy did not fill every link");
+    NS_TEST_EXPECT_MSG_EQ(deviceFilled, 0, "a resident refresh copied matrices to the host");
+    // The two runs are separate models: compare the links that drew the same
+    // realization in both.
+    uint32_t compared = 0;
+    uint32_t differ = 0;
+    uint32_t zero = 0;
+    for (size_t l = 0; l < reference.size(); ++l)
+    {
+        double norm = 0;
+        for (const auto& v : onDemand[l])
+        {
+            norm += std::norm(v);
+        }
+        zero += norm == 0;
+        if (referenceDelays[l] != onDemandDelays[l])
+        {
+            continue;
+        }
+        ++compared;
+        differ += reference[l] != onDemand[l];
+    }
+    NS_TEST_EXPECT_MSG_EQ(zero, 0, "a link was evaluated on an empty host matrix");
+    NS_TEST_ASSERT_MSG_GT_OR_EQ(compared,
+                                reference.size() / 2,
+                                "too few links drew the same realization in both runs");
+    NS_TEST_EXPECT_MSG_EQ(differ, 0, "the values read on demand differ from the host copy");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * The beam-pair sweep fed from the device matches the sweep of the same
+ * matrices read back to the host, and reads nothing back itself: the element
+ * matrices of a resident channel are regenerated and swept on the device.
+ */
+class ThreeGppGpuDeviceBeamSweepTest : public TestCase
+{
+  public:
+    ThreeGppGpuDeviceBeamSweepTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuDeviceBeamSweepTest::ThreeGppGpuDeviceBeamSweepTest()
+    : TestCase("A beam sweep fed from the device matches the host sweep of the same matrices")
+{
+}
+
+void
+ThreeGppGpuDeviceBeamSweepTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    // The device route of the default configuration: the ray long term serves
+    // the host, so a refresh leaves the matrices on the device.
+    const char* prevRay = std::getenv("MEZ_LT_RAY");
+    const std::string savedRay = prevRay ? prevRay : "";
+    setenv("MEZ_LT_RAY", "1", 1);
+    auto channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    if (prevRay)
+    {
+        setenv("MEZ_LT_RAY", savedRay.c_str(), 1);
+    }
+    else
+    {
+        unsetenv("MEZ_LT_RAY");
+    }
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute("UpdatePeriod", TimeValue(MilliSeconds(100)));
+    spectrumLoss->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+            "LinkO2iConditionToAntennaHeight",
+            BooleanValue(true))));
+
+    auto makeEnd = [](const Vector& pos, uint32_t rows, uint32_t cols) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(pos);
+        node->AggregateObject(mob);
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        PhasedArrayModel::ComplexVector w(ant->GetNumElems());
+        for (size_t e = 0; e < ant->GetNumElems(); ++e)
+        {
+            w[e] = 1.0 / std::sqrt(double(ant->GetNumElems()));
+        }
+        ant->SetBeamformingVector(w);
+        return std::make_pair(Ptr<MobilityModel>(mob), Ptr<PhasedArrayModel>(ant));
+    };
+    auto [siteMob, siteAnt] = makeEnd(Vector(0.0, 0.0, 25.0), 2, 2);
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (uint32_t u = 0; u < 5; ++u)
+    {
+        const double a = 2.0 * M_PI * u / 5;
+        auto [ueMob, ueAnt] = makeEnd(Vector(60.0 * std::cos(a), 60.0 * std::sin(a), 1.5), 1, 2);
+        specs.push_back({siteMob, ueMob, siteAnt, ueAnt});
+    }
+
+    Bands bands;
+    for (uint32_t rb = 0; rb < 12; ++rb)
+    {
+        BandInfo bi;
+        bi.fl = 4e9 + rb * 180e3;
+        bi.fc = bi.fl + 90e3;
+        bi.fh = bi.fl + 180e3;
+        bands.push_back(bi);
+    }
+    auto spectrumModel = Create<SpectrumModel>(bands);
+    auto txPsd = Create<SpectrumValue>(spectrumModel);
+    (*txPsd) = 1.0;
+    auto evaluateAll = [&]() {
+        for (const auto& spec : specs)
+        {
+            auto params = Create<SpectrumSignalParameters>();
+            params->psd = txPsd->Copy();
+            spectrumLoss->CalcRxPowerSpectralDensity(params,
+                                                     spec.a,
+                                                     spec.b,
+                                                     spec.aAntenna,
+                                                     spec.bAntenna,
+                                                     spec.aAntenna->GetBeamformingVector(),
+                                                     spec.bAntenna->GetBeamformingVector());
+        }
+    };
+
+    // Candidate weights: a few phase ramps on each side.
+    auto ramp = [](size_t n, double step) {
+        PhasedArrayModel::ComplexVector w(n);
+        for (size_t e = 0; e < n; ++e)
+        {
+            w[e] = std::polar(1.0 / std::sqrt(double(n)), step * double(e));
+        }
+        return w;
+    };
+    std::vector<PhasedArrayModel::ComplexVector> txW;
+    std::vector<PhasedArrayModel::ComplexVector> rxW;
+    for (double step : {0.0, 0.7, -1.3})
+    {
+        txW.push_back(ramp(siteAnt->GetNumElems(), step));
+        rxW.push_back(ramp(specs[0].bAntenna->GetNumElems(), -step));
+    }
+
+    std::vector<float> onDevice;
+    std::vector<float> onHost;
+    uint32_t readBack = 0;
+    Simulator::Schedule(MilliSeconds(10), [&]() { channel->PrepareLinks(specs); });
+    for (uint32_t ms = 10; ms <= 110; ms += 10)
+    {
+        Simulator::Schedule(MilliSeconds(ms) + MicroSeconds(1), [&, ms]() {
+            if (ms != 110)
+            {
+                evaluateAll();
+                channel->EnsureBatchFresh();
+                return;
+            }
+            std::vector<uint64_t> keys;
+            std::vector<std::vector<double>> delays;
+            std::vector<PhasedArrayModel::ComplexVector> doppler;
+            for (const auto& spec : specs)
+            {
+                keys.push_back(MatrixBasedChannelModel::GetKey(spec.aAntenna->GetId(),
+                                                               spec.bAntenna->GetId()));
+                auto par = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+                    channel->GetParams(spec.a, spec.b));
+                delays.push_back(par->m_delay);
+                PhasedArrayModel::ComplexVector unit(par->m_delay.size());
+                for (size_t c = 0; c < par->m_delay.size(); ++c)
+                {
+                    unit[c] = 1.0;
+                }
+                doppler.push_back(unit);
+            }
+            onDevice =
+                channel->ComputeBeamPairSweepOnDevice(keys, delays, txW, rxW, txPsd, 1, doppler);
+            std::vector<MatrixBasedChannelModel::Complex3DVector> chans;
+            for (const auto& spec : specs)
+            {
+                readBack += channel->HostMatrixMaterialised(
+                    channel->GetChannel(spec.a, spec.b, spec.aAntenna, spec.bAntenna));
+            }
+            channel->MaterializeHostMatrices(keys);
+            for (const auto& spec : specs)
+            {
+                chans.push_back(
+                    channel->GetChannel(spec.a, spec.b, spec.aAntenna, spec.bAntenna)->m_channel);
+            }
+            onHost = channel->ComputeBeamPairSweep(chans, delays, txW, rxW, txPsd, 1, doppler);
+        });
+    }
+    Simulator::Stop(MilliSeconds(120));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_EQ(onDevice.size(),
+                          specs.size() * txW.size() * rxW.size(),
+                          "the device did not sweep every link");
+    NS_TEST_ASSERT_MSG_EQ(onHost.size(), onDevice.size(), "the host sweep has another shape");
+    NS_TEST_EXPECT_MSG_EQ(readBack, 0, "the device sweep read matrices back to the host");
+    double peak = 0;
+    for (float v : onHost)
+    {
+        peak = std::max<double>(peak, v);
+    }
+    NS_TEST_ASSERT_MSG_GT(peak, 0.0, "the host sweep found no power");
+    for (size_t i = 0; i < onHost.size(); ++i)
+    {
+        NS_TEST_EXPECT_MSG_EQ_TOL(onDevice[i],
+                                  onHost[i],
+                                  1e-5 * peak,
+                                  "device and host sweeps differ at " << i);
+    }
 }
 
 /**
@@ -6449,6 +6849,14 @@ ThreeGppGpuMultiCellTest::CheckLayout(Ptr<MatrixBasedChannelModel> channelModel,
                         // matrix is the same. A parameter set labelled with the
                         // wrong endpoint first keeps every marginal and rebuilds a
                         // different, uncorrelated channel.
+                        // A resident channel keeps its element values on the
+                        // device; read them back for the comparison.
+                        if (auto mez = DynamicCast<ThreeGppChannelModelWgpuMezzanine>(channelModel))
+                        {
+                            mez->MaterializeHostMatrices(
+                                {MatrixBasedChannelModel::GetKey(siteAnt[i]->GetId(),
+                                                                 termAnt[j]->GetId())});
+                        }
                         auto device = channelModel->GetChannel(siteMob[i],
                                                                termMob[j],
                                                                siteAnt[i],
@@ -7855,6 +8263,8 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuDeviceErrorTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuStaticTerminalTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMatrixRegistrationTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuOnDemandHostMatrixTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuDeviceBeamSweepTest(), TestCase::Duration::QUICK);
 #endif
 #ifdef NS3_CU3GPPCHAN
     AddTestCase(new ThreeGppCudaHostEvaluationTest(), TestCase::Duration::QUICK);
