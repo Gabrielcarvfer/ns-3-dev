@@ -5957,6 +5957,10 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
     auto& longTermFlat = g_mezScratch.longTermFlat;
     auto& bucketDelaysFlat = g_mezScratch.bucketDelaysFlat;
     auto& bucketSpatialProj = g_mezScratch.bucketSpatialProj;
+    // Parameter sets this fill rewrites in place, and the matrices it writes:
+    // a CPU matrix still built from a rewritten set is dropped at the end.
+    std::unordered_set<const ThreeGppChannelParams*> rewrittenParams;
+    std::unordered_set<uint64_t> writtenMatrices;
 
     // -- Populate: write GPU results into ns-3 channel caches --------
     // Path B (skipLspCluster=true): cluster/link params are unchanged;
@@ -6102,6 +6106,10 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
             if (!paramsRef)
             {
                 paramsRef = Create<ThreeGppChannelParams>();
+            }
+            else
+            {
+                rewrittenParams.insert(PeekPointer(paramsRef));
             }
 
             Ptr<ThreeGppChannelParams> params = paramsRef;
@@ -6529,6 +6537,8 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
                     ? static_cast<uint8_t>(params->m_reducedClusterNumber + 4)
                     : static_cast<uint8_t>(params->m_reducedClusterNumber + 2);
 
+            writtenMatrices.insert(ctx.matrixKey);
+            m_matrixSourceParams[ctx.matrixKey] = params;
             Ptr<ChannelMatrix>& matrixRef = m_channelMatrixMap[ctx.matrixKey];
             if (!matrixRef)
             {
@@ -6675,6 +6685,31 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
                 entryRef.ltUPorts = ltUPorts;
                 entryRef.ltSPorts = ltSPorts;
             }
+        }
+    }
+
+    // Every matrix is registered with the parameters it came from (the base
+    // model's CPU builds and this fill alike). A set rewritten in place keeps
+    // its identity and, within one instant, its stamp, so a matrix built from
+    // its previous contents and not rebuilt by this pass no longer belongs to
+    // it. Drop it, and void its stamp so that evaluation caches holding it
+    // miss as well.
+    if (!rewrittenParams.empty())
+    {
+        for (auto it = m_matrixSourceParams.begin(); it != m_matrixSourceParams.end();)
+        {
+            if (!rewrittenParams.contains(PeekPointer(it->second)) ||
+                writtenMatrices.contains(it->first))
+            {
+                ++it;
+                continue;
+            }
+            if (auto matIt = m_channelMatrixMap.find(it->first); matIt != m_channelMatrixMap.end())
+            {
+                matIt->second->m_generatedTime = Time::Min();
+                m_channelMatrixMap.erase(matIt);
+            }
+            it = m_matrixSourceParams.erase(it);
         }
     }
 

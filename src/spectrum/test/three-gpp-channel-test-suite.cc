@@ -5464,6 +5464,144 @@ ThreeGppGpuWraparoundTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * Every host matrix a device refresh writes is registered with the parameters
+ * it was built from, as the CPU model registers its own. A refresh that later
+ * rewrites those parameters in place, within the same instant, finds the
+ * matrices built from their previous contents through this registration and
+ * drops them; unregistered, they used to survive with more clusters than the
+ * parameters carry (numCluster <= m_alpha.size() in CalcBeamformingGain).
+ */
+class ThreeGppGpuMatrixRegistrationTest : public TestCase
+{
+  public:
+    ThreeGppGpuMatrixRegistrationTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuMatrixRegistrationTest::ThreeGppGpuMatrixRegistrationTest()
+    : TestCase("A device refresh registers its matrices with their parameters")
+{
+}
+
+void
+ThreeGppGpuMatrixRegistrationTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute("UpdatePeriod", TimeValue(MilliSeconds(100)));
+    spectrumLoss->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+            "LinkO2iConditionToAntennaHeight",
+            BooleanValue(true))));
+
+    auto makeEnd = [](const Vector& pos, uint32_t rows, uint32_t cols) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(pos);
+        node->AggregateObject(mob);
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        PhasedArrayModel::ComplexVector w(ant->GetNumElems());
+        for (size_t e = 0; e < ant->GetNumElems(); ++e)
+        {
+            w[e] = 1.0 / std::sqrt(double(ant->GetNumElems()));
+        }
+        ant->SetBeamformingVector(w);
+        return std::make_pair(Ptr<MobilityModel>(mob), Ptr<PhasedArrayModel>(ant));
+    };
+    auto [siteMob, siteAnt] = makeEnd(Vector(0.0, 0.0, 25.0), 2, 2);
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (uint32_t u = 0; u < 6; ++u)
+    {
+        const double a = 2.0 * M_PI * u / 6;
+        auto [ueMob, ueAnt] = makeEnd(Vector(60.0 * std::cos(a), 60.0 * std::sin(a), 1.5), 1, 2);
+        specs.push_back({siteMob, ueMob, siteAnt, ueAnt});
+    }
+
+    Bands bands;
+    for (uint32_t rb = 0; rb < 12; ++rb)
+    {
+        BandInfo bi;
+        bi.fl = 4e9 + rb * 180e3;
+        bi.fc = bi.fl + 90e3;
+        bi.fh = bi.fl + 180e3;
+        bands.push_back(bi);
+    }
+    auto spectrumModel = Create<SpectrumModel>(bands);
+    auto evaluateAll = [&]() {
+        for (const auto& spec : specs)
+        {
+            auto params = Create<SpectrumSignalParameters>();
+            params->psd = Create<SpectrumValue>(spectrumModel);
+            (*params->psd) = 1.0;
+            spectrumLoss->CalcRxPowerSpectralDensity(params,
+                                                     spec.a,
+                                                     spec.b,
+                                                     spec.aAntenna,
+                                                     spec.bAntenna,
+                                                     spec.aAntenna->GetBeamformingVector(),
+                                                     spec.bAntenna->GetBeamformingVector());
+        }
+    };
+
+    // Evaluate every 10 ms, as a simulation's slots would, so that the device
+    // arms its periodic refresh and fills the links at 100 ms.
+    uint32_t checked = 0;
+    uint32_t unregistered = 0;
+    Simulator::Schedule(MilliSeconds(10), [&]() { channel->PrepareLinks(specs); });
+    for (uint32_t ms = 10; ms <= 120; ms += 10)
+    {
+        Simulator::Schedule(MilliSeconds(ms) + MicroSeconds(1), [&, ms]() {
+            evaluateAll();
+            channel->EnsureBatchFresh();
+            evaluateAll();
+            if (ms != 120)
+            {
+                return;
+            }
+            for (const auto& spec : specs)
+            {
+                const uint64_t matrixKey =
+                    MatrixBasedChannelModel::GetKey(spec.aAntenna->GetId(), spec.bAntenna->GetId());
+                const uint64_t paramsKey =
+                    MatrixBasedChannelModel::GetKey(spec.a->GetObject<Node>()->GetId(),
+                                                    spec.b->GetObject<Node>()->GetId());
+                auto mat = channel->m_channelMatrixMap.find(matrixKey);
+                auto par = channel->m_channelParamsMap.find(paramsKey);
+                if (mat == channel->m_channelMatrixMap.end() ||
+                    par == channel->m_channelParamsMap.end() ||
+                    mat->second->m_generatedTime < MilliSeconds(100))
+                {
+                    continue; // not a host matrix of the device refresh
+                }
+                ++checked;
+                auto src = channel->m_matrixSourceParams.find(matrixKey);
+                unregistered +=
+                    src == channel->m_matrixSourceParams.end() || src->second != par->second;
+            }
+        });
+    }
+    Simulator::Stop(MilliSeconds(130));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_GT(checked, 0, "no host matrix came from a device refresh");
+    NS_TEST_EXPECT_MSG_EQ(unregistered, 0, "a device refresh left a host matrix unregistered");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * A terminal that stands still but reports a velocity, as the TR 38.901
  * calibration terminals do to model fast fading. Its position never changes.
  */
@@ -7716,6 +7854,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuCachedLongTermBeamTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuDeviceErrorTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuStaticTerminalTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuMatrixRegistrationTest(), TestCase::Duration::QUICK);
 #endif
 #ifdef NS3_CU3GPPCHAN
     AddTestCase(new ThreeGppCudaHostEvaluationTest(), TestCase::Duration::QUICK);

@@ -20,6 +20,7 @@
 
 class SlsChanWgpu;              // forward declaration because we use an opaque pointer here
 class ThreeGppGpuMultiCellTest; // plants a lost resident target
+class ThreeGppGpuMatrixRegistrationTest; // reads the matrix registrations
 
 namespace ns3
 {
@@ -1591,6 +1592,7 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
 
     /// The test plants a resident target whose wave the pool evicted unsaved.
     friend class ::ThreeGppGpuMultiCellTest;
+    friend class ::ThreeGppGpuMatrixRegistrationTest;
 
     /// Recycled deferred-H target matrices. Every request used to
     /// Create<Complex3DVector> (54 KB zero-init valarray) -- measured as the
