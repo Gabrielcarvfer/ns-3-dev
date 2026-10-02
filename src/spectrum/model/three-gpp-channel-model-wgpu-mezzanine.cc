@@ -11810,6 +11810,41 @@ ThreeGppChannelModelWgpuMezzanine::HashComplexVector(const PhasedArrayModel::Com
     return h;
 }
 
+ThreeGppChannelModelWgpuMezzanine::RefreshWorkspace*
+ThreeGppChannelModelWgpuMezzanine::ReplayWorkspace() const
+{
+    if (m_replayWs && m_replayWsGen == m_rayGridGen)
+    {
+        return m_replayWs.get();
+    }
+    static const bool s_log = std::getenv("MEZ_REPLAY_LOG") != nullptr;
+    static uint64_t s_builds = 0;
+    auto ws = std::make_shared<RefreshWorkspace>();
+    ws->gpu = m_wgpuChannel.get();
+    if (!const_cast<ThreeGppChannelModelWgpuMezzanine*>(this)->CollectRefreshTopology(*ws))
+    {
+        m_replayWs.reset();
+        return nullptr;
+    }
+    SelectParamTables(*ws);
+    ws->skipLspCluster = true;
+    const uint64_t maxBuf = ws->gpu->getMaxStorageBufferBindingSize();
+    ws->effectiveBufCap = maxBuf == 0 ? (1ull << 31) : maxBuf;
+    ws->sbNumRb = static_cast<uint32_t>(m_batchRbFreqs.size());
+    ws->rbFreqsHash = HashFloatVector(m_batchRbFreqs);
+    m_replayWs = std::move(ws);
+    m_replayWsGen = m_rayGridGen;
+    if (s_log)
+    {
+        std::fprintf(stderr,
+                     "[MEZ_REPLAY] topology #%llu at t=%.4f (%zu links)\n",
+                     (unsigned long long)++s_builds,
+                     Simulator::Now().GetSeconds(),
+                     m_replayWs->runtimeLinks.size());
+    }
+    return m_replayWs.get();
+}
+
 void
 ThreeGppChannelModelWgpuMezzanine::MaterializeHostMatrices(
     const std::vector<uint64_t>& matrixKeys) const
@@ -11836,20 +11871,19 @@ ThreeGppChannelModelWgpuMezzanine::MaterializeHostMatrices(
     // The refresh's topology, with every link on its grid slot, restricted to
     // the wanted links; the cluster and ray kernels are not run, the matrix
     // kernel reads their resident output.
-    RefreshWorkspace ws;
-    ws.gpu = m_wgpuChannel.get();
-    if (!self->CollectRefreshTopology(ws))
+    RefreshWorkspace* replay = ReplayWorkspace();
+    if (!replay)
     {
         return;
     }
+    RefreshWorkspace& ws = *replay;
     // The resident cluster and ray state is the refresh's; the inputs the
     // matrix kernel reads beside it (panels, per-cell and per-terminal
     // small-scale parameters) are re-uploaded, as other dispatches reuse their
     // buffers between refreshes.
-    SelectParamTables(ws);
     UploadSmallScaleInputs(ws);
-    ws.skipLspCluster = true;
     ws.forceMatReadback = true;
+    ws.suppressMatReadback = false;
     const uint64_t maxBuf = ws.gpu->getMaxStorageBufferBindingSize();
     ws.effectiveBufCap = maxBuf == 0 ? (1ull << 31) : maxBuf;
     ws.sbNumRb = static_cast<uint32_t>(m_batchRbFreqs.size());
@@ -11949,15 +11983,14 @@ ThreeGppChannelModelWgpuMezzanine::ComputeBeamPairSweepOnDevice(
     SLS_PHASE_SCOPE("Mez::BeamPairSweepOnDevice");
     auto* self = const_cast<ThreeGppChannelModelWgpuMezzanine*>(this);
 
-    RefreshWorkspace ws;
-    ws.gpu = m_wgpuChannel.get();
-    if (!self->CollectRefreshTopology(ws))
+    RefreshWorkspace* replay = ReplayWorkspace();
+    if (!replay)
     {
         return {};
     }
-    SelectParamTables(ws);
+    RefreshWorkspace& ws = *replay;
     UploadSmallScaleInputs(ws);
-    ws.skipLspCluster = true;
+    ws.forceMatReadback = false;
     ws.suppressMatReadback = true;
     const uint64_t maxBuf = ws.gpu->getMaxStorageBufferBindingSize();
     ws.effectiveBufCap = maxBuf == 0 ? (1ull << 31) : maxBuf;

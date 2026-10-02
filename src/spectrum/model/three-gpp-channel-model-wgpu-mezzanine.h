@@ -768,6 +768,14 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     void UploadSmallScaleInputs(RefreshWorkspace& ws) const;
 
     /**
+     * The workspace to replay the matrix stage of the refresh the grid holds.
+     *
+     * @return the cached workspace, rebuilt when the grid holds a newer refresh,
+     *         or nullptr when its topology cannot be built
+     */
+    RefreshWorkspace* ReplayWorkspace() const;
+
+    /**
      * Stage 5: GPU->CPU readback of link and cluster params.
      *
      * Compact read of LinkParams + ClusterParamsGpu for the full grid;
@@ -1341,7 +1349,12 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
 
     /// paramsKey -> grid slot, rebuilt by every refresh
     std::unordered_map<uint64_t, RayLinkSlot> m_rayLinkSlot;
-    Time m_rayGridGen{Seconds(-1)};                    ///< stamp of the refresh the grid holds
+    Time m_rayGridGen{Seconds(-1)}; ///< stamp of the refresh the grid holds
+    /// Topology of the refresh the grid holds, for replays of its matrix stage
+    /// (MaterializeHostMatrices, ComputeBeamPairSweepOnDevice); built once per
+    /// refresh, as rebuilding it walks every link.
+    mutable std::shared_ptr<RefreshWorkspace> m_replayWs;
+    mutable Time m_replayWsGen{Seconds(-1)};           ///< m_rayGridGen m_replayWs was built for
     uint32_t m_rayNRays{0};                            ///< rays per cluster on the grid
     mutable std::vector<uint32_t> m_ltRayMeta;         ///< staged lt-ray meta (16 u32/req)
     mutable std::vector<uint32_t> m_ltRayMaps;         ///< staged port-element maps
