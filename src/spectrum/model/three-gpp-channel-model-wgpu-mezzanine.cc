@@ -889,6 +889,11 @@ ThreeGppChannelModelWgpuMezzanine::AllocLtSlot(uint64_t key,
     {
         return UINT32_MAX;
     }
+    if (const auto& use = m_ltRegionUse[wide ? 2 : (classB ? 1 : 0)];
+        use.first == m_ltWaveEpoch && use.second >= regionN)
+    {
+        return UINT32_MAX; // every slot of the ring is spoken for this wave
+    }
     if (*cursor < regionLo || *cursor >= regionLo + regionN)
     {
         *cursor = regionLo;
@@ -915,8 +920,41 @@ ThreeGppChannelModelWgpuMezzanine::AllocLtSlot(uint64_t key,
         wide ? g.nNarrow * g.narrowElems + (slot - g.nNarrow) * g.wideElems : slot * g.narrowElems;
     rec.gen = gen;
     m_gpuLtDir.insert_or_assign(key, rec);
-    m_ltSlotWaveStamp[slot] = m_ltWaveEpoch;
+    StampLtSlot(slot);
     return rec.offElems;
+}
+
+void
+ThreeGppChannelModelWgpuMezzanine::StampLtSlot(uint32_t slot) const
+{
+    if (m_ltSlotWaveStamp[slot] == m_ltWaveEpoch)
+    {
+        return;
+    }
+    m_ltSlotWaveStamp[slot] = m_ltWaveEpoch;
+    const LtRingGeometry& g = LtRing();
+    const size_t region = slot >= g.nNarrow ? 2 : (slot >= (g.nNarrow / 4) * 3 ? 1 : 0);
+    auto& use = m_ltRegionUse[region];
+    if (use.first != m_ltWaveEpoch)
+    {
+        use = {m_ltWaveEpoch, 0};
+    }
+    ++use.second;
+}
+
+void
+ThreeGppChannelModelWgpuMezzanine::StampChanSlot(uint32_t slot) const
+{
+    if (m_chanSlotWaveStamp[slot] == m_ltWaveEpoch)
+    {
+        return;
+    }
+    m_chanSlotWaveStamp[slot] = m_ltWaveEpoch;
+    if (m_chanSlotUse.first != m_ltWaveEpoch)
+    {
+        m_chanSlotUse = {m_ltWaveEpoch, 0};
+    }
+    ++m_chanSlotUse.second;
 }
 
 Ptr<MatrixBasedChannelModel::Complex3DVector>
@@ -1008,6 +1046,10 @@ ThreeGppChannelModelWgpuMezzanine::TryDeferSpectrumChannelMatrixLtGen(
     auto cit = m_gpuChanDir.find(ltPairKey);
     if (cit == m_gpuChanDir.end() || cit->second.gen != ltGeneratedTime)
     {
+        if (m_chanSlotUse.first == m_ltWaveEpoch && m_chanSlotUse.second >= nChanSlots)
+        {
+            return nullptr; // every slot of the ring is spoken for this wave
+        }
         uint32_t slot = m_gpuChanCursor;
         uint32_t scanned = 0;
         while (m_chanSlotWaveStamp[slot] == m_ltWaveEpoch && scanned < nChanSlots)
@@ -1055,6 +1097,18 @@ ThreeGppChannelModelWgpuMezzanine::TryDeferSpectrumChannelMatrixLtGen(
         }
         else
         {
+            // A resident channel keeps its element values on the device.
+            if (!HostMatrixMaterialised(chanMatrix))
+            {
+                MaterializeHostMatrices(
+                    {GetKey(chanMatrix->m_antennaPair.first, chanMatrix->m_antennaPair.second)});
+            }
+            if (!HostMatrixMaterialised(chanMatrix))
+            {
+                m_gpuChanDir.erase(ltPairKey);
+                m_gpuChanSlotKey[rec.offElems / kChanSlotElems] = 0;
+                return nullptr;
+            }
             m_chUpOffsets.push_back(uint64_t(rec.offElems) * sizeof(std::complex<float>));
             m_chUpLens.push_back(uE * sE * nClus);
             const size_t base = m_chUpArena.size();
@@ -1070,7 +1124,7 @@ ThreeGppChannelModelWgpuMezzanine::TryDeferSpectrumChannelMatrixLtGen(
             }
         }
     }
-    m_chanSlotWaveStamp[cit->second.offElems / kChanSlotElems] = m_ltWaveEpoch;
+    StampChanSlot(cit->second.offElems / kChanSlotElems);
 
     // --- LT slot: allocate in the deferred LT ring + directory insert ---
     const uint64_t ltKey = (ltPairKey * 1099511628211ull) ^ ltBeamsKey;
@@ -1568,7 +1622,7 @@ ThreeGppChannelModelWgpuMezzanine::TryDeferSpectrumChannelMatrix(
         req.ltLen = static_cast<uint32_t>(ltElems);
         if (!m_ltSlotWaveStamp.empty())
         {
-            m_ltSlotWaveStamp[LtSlotIndexOf(it->second.offElems)] = m_ltWaveEpoch;
+            StampLtSlot(LtSlotIndexOf(it->second.offElems));
         }
         static const bool s_ltAudit = []() {
             const char* e = std::getenv("MEZ_PSD_AUDIT");

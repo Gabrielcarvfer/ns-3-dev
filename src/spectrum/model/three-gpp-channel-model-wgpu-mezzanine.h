@@ -1311,6 +1311,24 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
      */
     static uint32_t LtSlotIndexOf(uint32_t offElems);
     mutable std::vector<uint64_t> m_ltSlotWaveStamp; ///< slot -> last wave epoch referencing it
+    /// Slots of each long-term ring region (narrow class A, narrow class B,
+    /// wide) referenced by the current wave: {wave epoch, count}. A full
+    /// region refuses an allocation without scanning it.
+    mutable std::array<std::pair<uint64_t, uint32_t>, 3> m_ltRegionUse{};
+    /// Channel-ring slots referenced by the current wave: {wave epoch, count}.
+    mutable std::pair<uint64_t, uint32_t> m_chanSlotUse{0, 0};
+
+    /**
+     * Mark a long-term slot referenced by the current wave.
+     * @param slot the slot index
+     */
+    void StampLtSlot(uint32_t slot) const;
+
+    /**
+     * Mark a channel-ring slot referenced by the current wave.
+     * @param slot the slot index
+     */
+    void StampChanSlot(uint32_t slot) const;
 
     /// Element-channel resident ring (GPU-LT-on-miss): pairKey -> slot.
     struct GpuChanSlot
