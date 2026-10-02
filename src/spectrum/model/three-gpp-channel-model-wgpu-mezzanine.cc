@@ -145,6 +145,9 @@ ThreeGppChannelModelWgpuMezzanine* ThreeGppChannelModelWgpuMezzanine::s_activeGp
 // expand each PRX copy by numRx*numTx*numRb*16B, causing GB-scale memory growth
 // in calibration scenarios with many interference evaluations (e.g. DenseA 32x1 arrays).
 static constexpr size_t kMaxMimoFakeEntries = 0;
+/// Endpoint displacement below which a link did not move [m], as in the
+/// base model's ChannelUpdateNeeded.
+static constexpr double kNoDisplacementEpsMeters = 1e-6;
 
 // Lifecycle counters (MEZ_LIFECYCLE=1): diagnose whether the mezzanine (and thus
 // its dawn context) is actually destroyed between Simulator runs. If ctor >> dtor,
@@ -4768,6 +4771,7 @@ ThreeGppChannelModelWgpuMezzanine::RunClusterPipeline(RefreshWorkspace& ws)
     size_t scCondChanged = 0;
     size_t scMoved = 0;
     size_t scKept = 0;
+    size_t scStatic = 0;
     if (scEnabled)
     {
         std::unordered_set<uint64_t> seenParams;
@@ -4823,6 +4827,16 @@ ThreeGppChannelModelWgpuMezzanine::RunClusterPipeline(RefreshWorkspace& ws)
                 continue;
             }
             ++scKept;
+            // Endpoints that did not move keep their realization unchanged, as
+            // in ThreeGppChannelModel::ChannelUpdateNeeded; a terminal that only
+            // reports a velocity (fast fading of a static terminal) fades
+            // through the Doppler term, not through the procedure A drift.
+            if (std::max(da, db) < kNoDisplacementEpsMeters)
+            {
+                ++scStatic;
+                scSkipMask[ctx.lspReadIdx] = 2u;
+                continue;
+            }
             scSkipMask[ctx.lspReadIdx] = 1u;
             if (seenParams.insert(ctx.paramsKey).second)
             {
@@ -4832,13 +4846,14 @@ ThreeGppChannelModelWgpuMezzanine::RunClusterPipeline(RefreshWorkspace& ws)
         if (s_scLog)
         {
             std::fprintf(stderr,
-                         "[MEZ_SC] t=%.4f links=%zu grid=%ux%u kept=%zu regen: noParams=%zu "
-                         "slotMismatch=%zu condChanged=%zu moved>1m=%zu\n",
+                         "[MEZ_SC] t=%.4f links=%zu grid=%ux%u kept=%zu (static=%zu) regen: "
+                         "noParams=%zu slotMismatch=%zu condChanged=%zu moved>1m=%zu\n",
                          Simulator::Now().GetSeconds(),
                          runtimeLinks.size(),
                          unsigned(nSite),
                          unsigned(nUt),
                          scKept,
+                         scStatic,
                          scNoParams,
                          scIdxMismatch,
                          scCondChanged,

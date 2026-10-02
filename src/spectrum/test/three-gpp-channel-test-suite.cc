@@ -5460,6 +5460,201 @@ ThreeGppGpuWraparoundTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * A terminal that stands still but reports a velocity, as the TR 38.901
+ * calibration terminals do to model fast fading. Its position never changes.
+ */
+class StaticFadingTerminalMobility : public ConstantPositionMobilityModel
+{
+  public:
+    /**
+     * Set the velocity the terminal reports.
+     *
+     * @param velocity the velocity [m/s]
+     */
+    void SetFadingVelocity(const Vector& velocity)
+    {
+        m_velocity = velocity;
+    }
+
+  private:
+    Vector DoGetVelocity() const override
+    {
+        return m_velocity;
+    }
+
+    Vector m_velocity; ///< reported velocity [m/s]
+};
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * A periodic device refresh leaves the realization of a link whose endpoints
+ * did not move unchanged, as the CPU model does (no displacement, no channel
+ * update), and still updates a link whose terminal walked. The device used to
+ * apply the procedure A drift to every link within 1 m, also to terminals that
+ * only report a velocity, so their clusters changed at every refresh.
+ */
+class ThreeGppGpuStaticTerminalTest : public TestCase
+{
+  public:
+    ThreeGppGpuStaticTerminalTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuStaticTerminalTest::ThreeGppGpuStaticTerminalTest()
+    : TestCase("A device refresh keeps the realization of links whose endpoints did not move")
+{
+}
+
+void
+ThreeGppGpuStaticTerminalTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute("UpdatePeriod", TimeValue(MilliSeconds(100)));
+    spectrumLoss->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+            "LinkO2iConditionToAntennaHeight",
+            BooleanValue(true))));
+
+    auto makeAntenna = [](uint32_t rows, uint32_t cols) {
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        PhasedArrayModel::ComplexVector w(ant->GetNumElems());
+        for (size_t e = 0; e < ant->GetNumElems(); ++e)
+        {
+            w[e] = 1.0 / std::sqrt(double(ant->GetNumElems()));
+        }
+        ant->SetBeamformingVector(w);
+        return ant;
+    };
+    auto attach = [](Ptr<MobilityModel> mob) {
+        auto node = CreateObject<Node>();
+        node->AggregateObject(mob);
+        return mob;
+    };
+
+    auto siteMob = attach(CreateObject<ConstantPositionMobilityModel>());
+    siteMob->SetPosition(Vector(0.0, 0.0, 25.0));
+    auto siteAnt = makeAntenna(2, 2);
+
+    // Four terminals that stand still at 3 km/h of fading velocity, and one
+    // that walks at the same speed (a fifth of a metre in the test window).
+    const uint32_t numStatic = 4;
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (uint32_t u = 0; u <= numStatic; ++u)
+    {
+        const double a = 2.0 * M_PI * u / (numStatic + 1);
+        const Vector pos(60.0 * std::cos(a), 60.0 * std::sin(a), 1.5);
+        Ptr<MobilityModel> mob;
+        if (u < numStatic)
+        {
+            auto still = CreateObject<StaticFadingTerminalMobility>();
+            still->SetPosition(pos);
+            still->SetFadingVelocity(Vector(0.8333, 0.0, 0.0));
+            mob = still;
+        }
+        else
+        {
+            // SetPosition resets the velocity, so it goes first.
+            auto walking = CreateObject<ConstantVelocityMobilityModel>();
+            walking->SetPosition(pos);
+            walking->SetVelocity(Vector(0.8333, 0.0, 0.0));
+            mob = walking;
+        }
+        specs.push_back({siteMob, attach(mob), siteAnt, makeAntenna(1, 2)});
+    }
+
+    Bands bands;
+    for (uint32_t rb = 0; rb < 12; ++rb)
+    {
+        BandInfo bi;
+        bi.fl = 4e9 + rb * 180e3;
+        bi.fc = bi.fl + 90e3;
+        bi.fh = bi.fl + 180e3;
+        bands.push_back(bi);
+    }
+    auto spectrumModel = Create<SpectrumModel>(bands);
+    auto evaluateAll = [&]() {
+        for (const auto& spec : specs)
+        {
+            auto params = Create<SpectrumSignalParameters>();
+            params->psd = Create<SpectrumValue>(spectrumModel);
+            (*params->psd) = 1.0;
+            spectrumLoss->CalcRxPowerSpectralDensity(params,
+                                                     spec.a,
+                                                     spec.b,
+                                                     spec.aAntenna,
+                                                     spec.bAntenna,
+                                                     spec.aAntenna->GetBeamformingVector(),
+                                                     spec.bAntenna->GetBeamformingVector());
+        }
+    };
+    using Snapshot = std::pair<std::vector<double>, std::vector<double>>;
+    auto snapshot = [&]() {
+        std::vector<Snapshot> out;
+        for (const auto& spec : specs)
+        {
+            auto params = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+                channel->GetParams(spec.a, spec.b));
+            out.emplace_back(params ? params->m_delay : std::vector<double>{},
+                             params ? params->m_clusterPower : std::vector<double>{});
+        }
+        return out;
+    };
+
+    // Evaluate every 10 ms, as a simulation's slots would; the device arms its
+    // periodic refresh from these calls and redraws or drifts on its own clock.
+    std::vector<Snapshot> before;
+    std::vector<Snapshot> after;
+    Simulator::Schedule(MilliSeconds(10), [&]() { channel->PrepareLinks(specs); });
+    for (uint32_t ms = 10; ms <= 250; ms += 10)
+    {
+        Simulator::Schedule(MilliSeconds(ms) + MicroSeconds(1), [&, ms]() {
+            evaluateAll();
+            channel->EnsureBatchFresh();
+            evaluateAll();
+            if (ms == 20)
+            {
+                before = snapshot();
+            }
+            else if (ms == 250)
+            {
+                after = snapshot();
+            }
+        });
+    }
+    Simulator::Stop(MilliSeconds(300));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_EQ(before.size(), specs.size(), "the first evaluation did not run");
+    NS_TEST_ASSERT_MSG_EQ(after.size(), specs.size(), "the second evaluation did not run");
+    for (uint32_t u = 0; u < numStatic; ++u)
+    {
+        NS_TEST_ASSERT_MSG_EQ(before[u].first.empty(), false, "no parameters for a static link");
+        NS_TEST_EXPECT_MSG_EQ((before[u] == after[u]),
+                              true,
+                              "the realization of static terminal " << u << " changed");
+    }
+    NS_TEST_EXPECT_MSG_EQ((before[numStatic] == after[numStatic]),
+                          false,
+                          "the walking terminal's link was not updated, so no refresh ran");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * Check that an error on the WebGPU device reaches the device error handler,
  * whose default aborts, instead of letting the simulation continue with
  * dropped dispatches and stale readbacks.
@@ -7347,6 +7542,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuWraparoundTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuCachedLongTermBeamTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuDeviceErrorTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuStaticTerminalTest(), TestCase::Duration::QUICK);
 #endif
 #ifdef NS3_CU3GPPCHAN
     AddTestCase(new ThreeGppCudaHostEvaluationTest(), TestCase::Duration::QUICK);

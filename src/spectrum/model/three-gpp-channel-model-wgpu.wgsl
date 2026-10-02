@@ -1141,7 +1141,8 @@ const PACKED_OFF_ZOD     : u32 = 3200u;
 // cray_skip[link] = 1 preserves that link's cluster/ray realization in
 // place (no redraw, no RNG advance); the host drifts its cluster-level
 // values and then shifts the preserved per-ray angles by per-cluster
-// deltas via drift_packed_angles_kernel below.
+// deltas via drift_packed_angles_kernel below. cray_skip[link] = 2 preserves
+// the realization of a link whose endpoints did not move, without a drift.
 @group(1) @binding(7) var<storage, read> cray_skip : array<u32>;
 
 struct DriftEntry {
@@ -1813,7 +1814,7 @@ fn cal_cluster_ray_kernel(
 // ---------------------------------------------------------------------------
 // drift_cluster_kernel -- TR 38.901 7.6.3.2 procedure A on the GPU.
 //
-// One thread per preserved (cray_skip = 1) link. Mirrors
+// One thread per drifted (cray_skip = 1) link. Mirrors
 // ThreeGppChannelModel::UpdateChannelParameters: delay update (7.6-9/10) on
 // the absolute consistency delays, angle update (7.6-11..14) with the
 // velocity rotation and the shared +-1 sign for NLOS, power recompute
@@ -1838,7 +1839,7 @@ fn rotate_velocity(alpha: f32, beta: f32, gamma: f32, eta: f32, v: vec2f, xn: f3
 fn drift_cluster_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let link = gid.x;
     if (link >= cray_drift_uni.nLinks) { return; }
-    if (link >= arrayLength(&cray_skip) || cray_skip[link] == 0u) { return; }
+    if (link >= arrayLength(&cray_skip) || cray_skip[link] != 1u) { return; }
     if (cray_state[link].valid == 0u) { return; }
     let nowSec = cray_drift_uni.nowSec;
     let dt = nowSec - cray_state[link].genTime;
@@ -1969,7 +1970,7 @@ fn drift_packed_angles_all_kernel(@builtin(global_invocation_id) gid: vec3<u32>)
     let total = cray_drift_uni.nLinks * 20u;
     if (gid.x >= total) { return; }
     let link = gid.x / 20u;
-    if (link >= arrayLength(&cray_skip) || cray_skip[link] == 0u) { return; }
+    if (link >= arrayLength(&cray_skip) || cray_skip[link] != 1u) { return; }
     if (cray_state[link].valid == 0u) { return; }
     let c  = gid.x % 20u;
     if (c >= cray_buf_cluster[link].nCluster) { return; }
