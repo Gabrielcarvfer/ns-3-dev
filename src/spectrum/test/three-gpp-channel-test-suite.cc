@@ -6924,6 +6924,94 @@ ThreeGppCudaKFactorTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * A channel matrix is rebuilt when its parameters are rewritten in place with
+ * fewer clusters within the instant the matrix was built, as a back-end does
+ * when it fills a link the CPU drew. The parameters keep their stamp and their
+ * identity, so the model used to keep the matrix, with more clusters than the
+ * parameters carry (numCluster <= m_alpha.size() in CalcBeamformingGain).
+ */
+class ThreeGppChannelParamsRewrittenInPlaceTest : public TestCase
+{
+  public:
+    ThreeGppChannelParamsRewrittenInPlaceTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppChannelParamsRewrittenInPlaceTest::ThreeGppChannelParamsRewrittenInPlaceTest()
+    : TestCase("Check that a matrix follows parameters rewritten in place with fewer clusters")
+{
+}
+
+void
+ThreeGppChannelParamsRewrittenInPlaceTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto channel = CreateObjectWithAttributes<ThreeGppChannelModel>(
+        "Frequency",
+        DoubleValue(3.5e9),
+        "Scenario",
+        StringValue("UMa"),
+        "ChannelConditionModel",
+        PointerValue(CreateObject<AlwaysLosChannelConditionModel>()));
+    auto makeEnd = [](const Vector& pos) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(pos);
+        node->AggregateObject(mob);
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(2),
+                                                                  "NumColumns",
+                                                                  UintegerValue(2));
+        return std::make_pair(Ptr<MobilityModel>(mob), ant);
+    };
+    auto [bsMob, bsAnt] = makeEnd(Vector(0.0, 0.0, 25.0));
+
+    struct Link
+    {
+        Ptr<MobilityModel> mob;
+        Ptr<UniformPlanarArray> ant;
+        size_t pages;
+    };
+
+    std::vector<Link> links;
+    for (uint32_t u = 0; u < 20; ++u)
+    {
+        auto [ueMob, ueAnt] = makeEnd(Vector(50.0 + 10.0 * u, 20.0, 1.5));
+        auto matrix = channel->GetChannel(bsMob, ueMob, bsAnt, ueAnt);
+        links.push_back({ueMob, ueAnt, matrix->m_channel.GetNumPages()});
+    }
+    // A link with more clusters takes, in place, the parameters of one with fewer.
+    auto longer = std::max_element(links.begin(), links.end(), [](auto& x, auto& y) {
+        return x.pages < y.pages;
+    });
+    auto shorter = std::min_element(links.begin(), links.end(), [](auto& x, auto& y) {
+        return x.pages < y.pages;
+    });
+    NS_TEST_ASSERT_MSG_GT(longer->pages,
+                          shorter->pages,
+                          "the links all have the same number of clusters");
+    auto target = ConstCast<ThreeGppChannelModel::ThreeGppChannelParams>(
+        DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+            channel->GetParams(bsMob, longer->mob)));
+    auto source = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+        channel->GetParams(bsMob, shorter->mob));
+    const auto ids = target->m_nodeIds;
+    *target = *source;
+    target->m_nodeIds = ids;
+
+    auto matrix = channel->GetChannel(bsMob, longer->mob, bsAnt, longer->ant);
+    NS_TEST_EXPECT_MSG_LT_OR_EQ(matrix->m_channel.GetNumPages(),
+                                target->m_alpha.size(),
+                                "a matrix has more clusters than the parameters it is used with");
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * A channel matrix is rebuilt when the parameters it was generated from are
  * replaced, also when the replacement happens at the instant the matrix was
  * built. The model used to compare generation times only, so parameters
@@ -7719,6 +7807,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppLosBlockageAttenuationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppXprDistributionTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppChannelMatrixRegenerationTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppChannelParamsRewrittenInPlaceTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppWraparoundLinkGeometryTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppWaveSubclassTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppSpectrumPropagationLossModelTest(4, 4, 1, 1),

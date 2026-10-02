@@ -2573,9 +2573,14 @@ ThreeGppChannelModel::NewChannelMatrixNeeded(const uint64_t channelMatrixKey,
         const bool paramsReplaced =
             source != m_matrixSourceParams.end() && source->second != channelParams;
         const bool antennaChanged = AntennaSetupChanged(aAntenna, bAntenna, itMatrix->second);
+        // Params rewritten in place within the matrix's own instant (a back-end
+        // filling a link the CPU drew) keep its stamp and its pointer; a matrix
+        // with more clusters than they carry cannot be evaluated against them.
+        const bool clustersChanged =
+            itMatrix->second->m_channel.GetNumPages() > channelParams->m_alpha.size();
 
         // channel parameters changed
-        if (paramsNewer || paramsReplaced || antennaChanged)
+        if (paramsNewer || paramsReplaced || antennaChanged || clustersChanged)
         {
             NS_LOG_DEBUG("Generate a new channel matrix: paramsNewer="
                          << paramsNewer << " antennaChanged=" << antennaChanged << " paramsT="
