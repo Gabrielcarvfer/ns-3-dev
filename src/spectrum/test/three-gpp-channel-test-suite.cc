@@ -5930,6 +5930,7 @@ ThreeGppGpuDeviceBeamSweepTest::DoRun()
 
     std::vector<float> onDevice;
     std::vector<float> onHost;
+    std::vector<bool> served;
     uint32_t readBack = 0;
     Simulator::Schedule(MilliSeconds(10), [&]() { channel->PrepareLinks(specs); });
     for (uint32_t ms = 10; ms <= 110; ms += 10)
@@ -5958,8 +5959,22 @@ ThreeGppGpuDeviceBeamSweepTest::DoRun()
                 }
                 doppler.push_back(unit);
             }
-            onDevice =
-                channel->ComputeBeamPairSweepOnDevice(keys, delays, txW, rxW, txPsd, 1, doppler);
+            // A link the device does not carry is left to the caller; the
+            // others are still swept on the device.
+            keys.push_back(MatrixBasedChannelModel::GetKey(siteAnt->GetId(), siteAnt->GetId()));
+            delays.push_back(delays.front());
+            doppler.push_back(doppler.front());
+            onDevice = channel->ComputeBeamPairSweepOnDevice(keys,
+                                                             delays,
+                                                             txW,
+                                                             rxW,
+                                                             txPsd,
+                                                             1,
+                                                             doppler,
+                                                             served);
+            keys.pop_back();
+            delays.pop_back();
+            doppler.pop_back();
             std::vector<MatrixBasedChannelModel::Complex3DVector> chans;
             for (const auto& spec : specs)
             {
@@ -5980,9 +5995,17 @@ ThreeGppGpuDeviceBeamSweepTest::DoRun()
     Simulator::Destroy();
 
     NS_TEST_ASSERT_MSG_EQ(onDevice.size(),
+                          (specs.size() + 1) * txW.size() * rxW.size(),
+                          "the device sweep has another shape");
+    NS_TEST_ASSERT_MSG_EQ(served.size(), specs.size() + 1, "no served mask for every link");
+    for (size_t l = 0; l < specs.size(); ++l)
+    {
+        NS_TEST_EXPECT_MSG_EQ(served[l], true, "the device did not sweep link " << l);
+    }
+    NS_TEST_EXPECT_MSG_EQ(served.back(), false, "the device swept a link it does not carry");
+    NS_TEST_ASSERT_MSG_EQ(onHost.size(),
                           specs.size() * txW.size() * rxW.size(),
-                          "the device did not sweep every link");
-    NS_TEST_ASSERT_MSG_EQ(onHost.size(), onDevice.size(), "the host sweep has another shape");
+                          "the host sweep has another shape");
     NS_TEST_EXPECT_MSG_EQ(readBack, 0, "the device sweep read matrices back to the host");
     double peak = 0;
     for (float v : onHost)

@@ -11915,24 +11915,30 @@ ThreeGppChannelModelWgpuMezzanine::ComputeBeamPairSweepOnDevice(
     const std::vector<PhasedArrayModel::ComplexVector>& rxW,
     Ptr<const SpectrumValue> txPsd,
     uint32_t uPorts,
-    const std::vector<PhasedArrayModel::ComplexVector>& doppler) const
+    const std::vector<PhasedArrayModel::ComplexVector>& doppler,
+    std::vector<bool>& served) const
 {
+    served.assign(linkKeys.size(), false);
     SlsChanDataPlane* plane = DataPlane();
     if (!plane || m_useAerialBackend || !m_wgpuChannel || linkKeys.empty() || txW.empty() ||
         rxW.empty() || !txPsd || delays.size() != linkKeys.size())
     {
         return {};
     }
-    // Every link must carry the realization the device grid holds.
+    // The device serves the links whose realization its grid holds.
     std::unordered_map<uint64_t, size_t> pOfKey;
     for (size_t p = 0; p < linkKeys.size(); ++p)
     {
         const auto it = m_channelMatrixMap.find(linkKeys[p]);
-        if (it == m_channelMatrixMap.end() || !m_deviceLinkKeys.contains(linkKeys[p]) ||
-            it->second->m_generatedTime != m_rayGridGen || !pOfKey.emplace(linkKeys[p], p).second)
+        if (it != m_channelMatrixMap.end() && m_deviceLinkKeys.contains(linkKeys[p]) &&
+            it->second->m_generatedTime == m_rayGridGen)
         {
-            return {};
+            pOfKey.emplace(linkKeys[p], p);
         }
+    }
+    if (pOfKey.empty())
+    {
+        return {};
     }
     const uint32_t sE = txW[0].GetSize();
     const uint32_t uE = rxW[0].GetSize();
@@ -11958,27 +11964,24 @@ ThreeGppChannelModelWgpuMezzanine::ComputeBeamPairSweepOnDevice(
     ws.sbNumRb = static_cast<uint32_t>(m_batchRbFreqs.size());
     ws.rbFreqsHash = HashFloatVector(m_batchRbFreqs);
 
-    // The sweep needs one bucket, in the orientation of its weights (site on
-    // the columns).
-    const std::vector<size_t>* bucket = nullptr;
+    // The sweep's weights fix the bucket and orientation (site on the
+    // columns); links of another bucket are left to the caller.
     std::vector<size_t> idxs;
     for (const auto& [antKey, bucketLinkIdxs] : ws.bucketMap)
     {
+        if (antKey.first != sE || antKey.second != uE)
+        {
+            continue;
+        }
         for (const size_t rl : bucketLinkIdxs)
         {
             if (pOfKey.contains(ws.runtimeLinks[rl].matrixKey))
             {
-                if (antKey.first != sE || antKey.second != uE ||
-                    (bucket && bucket != &bucketLinkIdxs))
-                {
-                    return {};
-                }
-                bucket = &bucketLinkIdxs;
                 idxs.push_back(rl);
             }
         }
     }
-    if (idxs.size() != linkKeys.size())
+    if (idxs.empty())
     {
         return {};
     }
@@ -12072,12 +12075,14 @@ ThreeGppChannelModelWgpuMezzanine::ComputeBeamPairSweepOnDevice(
             std::copy_n(out.begin() + size_t(i) * nTx * nRx,
                         size_t(nTx) * nRx,
                         powers.begin() + pOfPair[i] * nTx * nRx);
+            served[pOfPair[i]] = true;
         }
     };
     self->PrepareBucket(ws, bw);
     self->GenerateMatricesAndLongTerm(ws, bw);
     if (!ok)
     {
+        served.assign(linkKeys.size(), false);
         return {};
     }
     return powers;

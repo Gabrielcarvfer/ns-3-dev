@@ -576,8 +576,11 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
      * @param txPsd PSD giving the RB centre frequencies
      * @param uPorts rx ports
      * @param doppler per link per-cluster Doppler phasors
-     * @return powers as ComputeBeamPairSweep, or empty when the device cannot
-     *         serve every link (the caller then sweeps the host matrices)
+     * @param served out: per link, whether the device swept it; a link it did
+     *        not (one the device grid does not hold in the sweep's orientation)
+     *        is left at zero for the caller to sweep from the host
+     * @return powers as ComputeBeamPairSweep, or empty when the device served
+     *         no link
      */
     std::vector<float> ComputeBeamPairSweepOnDevice(
         const std::vector<uint64_t>& linkKeys,
@@ -586,7 +589,8 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
         const std::vector<PhasedArrayModel::ComplexVector>& rxW,
         Ptr<const SpectrumValue> txPsd,
         uint32_t uPorts,
-        const std::vector<PhasedArrayModel::ComplexVector>& doppler) const;
+        const std::vector<PhasedArrayModel::ComplexVector>& doppler,
+        std::vector<bool>& served) const;
 
     std::vector<float> ComputeBeamSweepMultiTxPort0PerRb(
         const std::vector<UncachedBatchLink>& links,
