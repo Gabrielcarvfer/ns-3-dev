@@ -6209,6 +6209,211 @@ ThreeGppGpuWaveSplitTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * The out-of-cell covariance formed on the device from the interferers' raw
+ * channels and precoders matches the host's sum of (H P)(H P)^H, for channels
+ * still resident on the device and channels held on the host, with and without
+ * precoders, and leaves the resident channels on the device. The receivers
+ * used to read every interferer channel back to form it.
+ */
+class ThreeGppGpuPrecodedCovarianceTest : public TestCase
+{
+  public:
+    ThreeGppGpuPrecodedCovarianceTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuPrecodedCovarianceTest::ThreeGppGpuPrecodedCovarianceTest()
+    : TestCase("The device covariance of precoded interferers matches the host")
+{
+}
+
+void
+ThreeGppGpuPrecodedCovarianceTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto mez = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    auto splm = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    splm->SetChannelModel(mez);
+    splm->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    splm->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    splm->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+            "LinkO2iConditionToAntennaHeight",
+            BooleanValue(true))));
+
+    SpectrumValue5MhzFactory sf;
+    auto txPsd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+    auto channel = CreateObject<MultiModelSpectrumChannel>();
+    channel->SetPropagationDelayModel(CreateObject<ConstantSpeedPropagationDelayModel>());
+    channel->AddPhasedArraySpectrumPropagationLossModel(splm);
+
+    auto makePhy = [&](const Vector& pos, uint32_t rows, uint32_t cols) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(pos);
+        node->AggregateObject(mob);
+        auto phy = CreateObject<DeliveredSignalPhy>();
+        phy->m_mobility = mob;
+        phy->m_antenna = CreateObjectWithAttributes<UniformPlanarArray>(
+            "NumRows",
+            UintegerValue(rows),
+            "NumColumns",
+            UintegerValue(cols),
+            "IsDualPolarized",
+            BooleanValue(true),
+            "NumVerticalPorts",
+            UintegerValue(1),
+            "NumHorizontalPorts",
+            UintegerValue(cols),
+            "AntennaElement",
+            PointerValue(CreateObject<IsotropicAntennaModel>()));
+        phy->m_model = txPsd->GetSpectrumModel();
+        channel->AddRx(phy);
+        return phy;
+    };
+    auto site = makePhy(Vector(0.0, 0.0, 25.0), 2, 2);
+    auto siteAnt = DynamicCast<PhasedArrayModel>(site->m_antenna);
+    std::vector<Ptr<DeliveredSignalPhy>> terms;
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (uint32_t u = 0; u < 6; ++u)
+    {
+        const double a = 2.0 * M_PI * u / 6;
+        terms.push_back(makePhy(Vector(60.0 * std::cos(a), 60.0 * std::sin(a), 1.5), 1, 2));
+        auto termAnt = DynamicCast<PhasedArrayModel>(terms.back()->m_antenna);
+        termAnt->SetBeamformingVector(termAnt->GetBeamformingVector(
+            Angles(site->m_mobility->GetPosition(), terms.back()->m_mobility->GetPosition())));
+        specs.push_back({site->m_mobility, terms.back()->m_mobility, siteAnt, termAnt});
+    }
+    siteAnt->SetBeamformingVector(siteAnt->GetBeamformingVector(
+        Angles(terms[0]->m_mobility->GetPosition(), site->m_mobility->GetPosition())));
+    mez->PrepareLinks(specs);
+
+    // Deterministic precoders: a rank-1 and a rank-2 one shared by several
+    // interferers, as one transmission reaches several receivers.
+    auto precoder = [](uint32_t nTx, uint32_t rank, uint32_t nRb, double seed) {
+        auto p = Create<ComplexMatrixArray>(nTx, rank, nRb);
+        for (uint32_t rb = 0; rb < nRb; ++rb)
+        {
+            for (uint32_t k = 0; k < rank; ++k)
+            {
+                for (uint32_t t = 0; t < nTx; ++t)
+                {
+                    (*p)(t, k, rb) = std::polar(0.5, seed * (1.0 + t) + 0.3 * k + 0.05 * rb);
+                }
+            }
+        }
+        return p;
+    };
+
+    std::vector<Ptr<ComplexMatrixArray>> onDevice;
+    bool stayedResident = true;
+    std::vector<std::vector<Ptr<const ComplexMatrixArray>>> chans(2);
+    std::vector<std::vector<Ptr<const ComplexMatrixArray>>> precs(2);
+    std::vector<std::vector<double>> noise(2);
+    Simulator::Schedule(MilliSeconds(10), [&]() {
+        auto p = Create<SpectrumSignalParameters>();
+        p->psd = txPsd->Copy();
+        p->duration = MilliSeconds(1);
+        p->txPhy = site;
+        channel->StartTx(p);
+    });
+    Simulator::Schedule(MilliSeconds(11), [&]() {
+        mez->FlushDeferredSpec();
+        std::vector<Ptr<const ComplexMatrixArray>> h;
+        for (const auto& t : terms)
+        {
+            NS_TEST_ASSERT_MSG_NE(t->m_rx, nullptr, "a terminal received nothing");
+            h.push_back(t->m_rx->spectrumChannelMatrix);
+        }
+        // One channel held on the host, the others resident on the device.
+        mez->MaterializeResidentHBatch({h[0]});
+        NS_TEST_ASSERT_MSG_EQ(mez->m_residentH.Find(PeekPointer(h[0])),
+                              nullptr,
+                              "the host channel is still resident");
+        for (size_t i = 1; i < h.size(); ++i)
+        {
+            NS_TEST_ASSERT_MSG_NE(mez->m_residentH.Find(PeekPointer(h[i])),
+                                  nullptr,
+                                  "channel " << i << " was not left on the device");
+        }
+        const uint32_t nTx = h[0]->GetNumCols();
+        const uint32_t nRb = h[0]->GetNumPages();
+        auto pa = precoder(nTx, 1, nRb, 0.4);
+        auto pb = precoder(nTx, 2, nRb, -1.1);
+        chans[0] = {h[1], h[0], h[2]};
+        precs[0] = {pa, nullptr, pb};
+        chans[1] = {h[3], h[4], h[5]};
+        precs[1] = {pb, pa, nullptr};
+        for (uint32_t c = 0; c < 2; ++c)
+        {
+            for (uint32_t rb = 0; rb < nRb; ++rb)
+            {
+                noise[c].push_back(1e-14 * (1.0 + c + 0.1 * rb));
+            }
+        }
+        onDevice = mez->ComputeInterfCovPrecodedBatchGpu(chans,
+                                                         precs,
+                                                         noise,
+                                                         uint32_t(h[0]->GetNumRows()),
+                                                         nTx);
+        for (size_t i = 1; i < h.size(); ++i)
+        {
+            stayedResident &= mez->m_residentH.Find(PeekPointer(h[i])) != nullptr;
+        }
+        mez->MaterializeResidentHBatch(h);
+    });
+    Simulator::Stop(MilliSeconds(20));
+    Simulator::Run();
+
+    NS_TEST_ASSERT_MSG_EQ(onDevice.size(), 2, "the device formed no covariance");
+    NS_TEST_EXPECT_MSG_EQ(stayedResident, true, "the covariance read channels back to the host");
+    for (uint32_t c = 0; c < 2; ++c)
+    {
+        const auto& h0 = *chans[c][0];
+        ComplexMatrixArray ref(h0.GetNumRows(), h0.GetNumRows(), h0.GetNumPages());
+        for (size_t rb = 0; rb < h0.GetNumPages(); ++rb)
+        {
+            for (size_t r = 0; r < h0.GetNumRows(); ++r)
+            {
+                ref(r, r, rb) = noise[c][rb];
+            }
+        }
+        for (size_t i = 0; i < chans[c].size(); ++i)
+        {
+            const ComplexMatrixArray eff =
+                precs[c][i] ? (*chans[c][i]) * (*precs[c][i]) : *chans[c][i];
+            ref += eff * eff.HermitianTranspose();
+        }
+        double peak = 0;
+        for (const auto& v : ref.GetValues())
+        {
+            peak = std::max(peak, std::abs(v));
+        }
+        NS_TEST_ASSERT_MSG_GT(peak, 1e-13, "the interferers carry no power");
+        for (size_t rb = 0; rb < ref.GetNumPages(); ++rb)
+        {
+            for (size_t r = 0; r < ref.GetNumRows(); ++r)
+            {
+                for (size_t rp = 0; rp < ref.GetNumCols(); ++rp)
+                {
+                    NS_TEST_EXPECT_MSG_LT(std::abs((*onDevice[c])(r, rp, rb) - ref(r, rp, rb)),
+                                          1e-4 * peak,
+                                          "chunk " << c << " rb " << rb << " (" << r << "," << rp
+                                                   << ") differs");
+                }
+            }
+        }
+    }
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * A periodic device refresh leaves the realization of a link whose endpoints
  * did not move unchanged, as the CPU model does (no displacement, no channel
  * update), and still updates a link whose terminal walked. The device used to
@@ -8445,6 +8650,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuOnDemandHostMatrixTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuDeviceBeamSweepTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuWaveSplitTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuPrecodedCovarianceTest(), TestCase::Duration::QUICK);
 #endif
 #ifdef NS3_CU3GPPCHAN
     AddTestCase(new ThreeGppCudaHostEvaluationTest(), TestCase::Duration::QUICK);

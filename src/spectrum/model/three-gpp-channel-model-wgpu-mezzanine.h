@@ -22,6 +22,7 @@ class SlsChanWgpu;              // forward declaration because we use an opaque 
 class ThreeGppGpuMultiCellTest; // plants a lost resident target
 class ThreeGppGpuMatrixRegistrationTest; // reads the matrix registrations
 class ThreeGppGpuWaveSplitTest;          // caps the long-term ring
+class ThreeGppGpuPrecodedCovarianceTest; // reads the resident channels
 
 namespace ns3
 {
@@ -99,6 +100,27 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
         const std::vector<std::vector<double>>& perChunkNoise,
         uint32_t nRxPorts,
         uint32_t nTxPorts);
+
+    /**
+     * Out-of-cell covariances of many receivers from the interferers' raw
+     * channels and precoders, so a channel still resident on the device is
+     * read there and never copied to the host. Per chunk and RB: noise +
+     * sum_i (H_i P_i)(H_i P_i)^H, or H_i H_i^H for an interferer without a
+     * precoder.
+     * @param perChunkChannels per-chunk interferer channels [nRxPorts x nTxPorts x nRb]
+     * @param perChunkPrecoders per-chunk interferer precoders [nTxPorts x rank x nRb],
+     *        nullptr for an interferer without one
+     * @param perChunkNoise per-chunk noise per RB
+     * @param nRxPorts receive ports (uniform)
+     * @param nTxPorts transmit ports (uniform)
+     * @return one covariance per chunk, or empty if the device cannot serve the batch
+     */
+    std::vector<Ptr<ComplexMatrixArray>> ComputeInterfCovPrecodedBatchGpu(
+        const std::vector<std::vector<Ptr<const ComplexMatrixArray>>>& perChunkChannels,
+        const std::vector<std::vector<Ptr<const ComplexMatrixArray>>>& perChunkPrecoders,
+        const std::vector<std::vector<double>>& perChunkNoise,
+        uint32_t nRxPorts,
+        uint32_t nTxPorts) const;
 
     /**
      * The most-recently-constructed GPU-enabled mezzanine, or nullptr. Lets
@@ -1693,6 +1715,7 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     friend class ::ThreeGppGpuMultiCellTest;
     friend class ::ThreeGppGpuMatrixRegistrationTest;
     friend class ::ThreeGppGpuWaveSplitTest;
+    friend class ::ThreeGppGpuPrecodedCovarianceTest;
 
     /// Recycled deferred-H target matrices. Every request used to
     /// Create<Complex3DVector> (54 KB zero-init valarray) -- measured as the

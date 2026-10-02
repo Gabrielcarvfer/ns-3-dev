@@ -5236,61 +5236,37 @@ SlsChanWgpu::readWaveSlabs(const std::vector<SlabReadSpec>& slabs,
     return out.size() * sizeof(std::complex<float>) == total;
 }
 
-std::vector<float>
-SlsChanWgpu::computeInterfCovBatchResident(const std::vector<CovCopySpec>& copies,
-                                           uint64_t chanBytes,
-                                           const std::vector<uint32_t>& desc,
-                                           const std::vector<float>& noiseFlat,
-                                           uint32_t nChunks,
-                                           uint32_t nRxPorts,
-                                           uint32_t nTxPorts,
-                                           uint32_t nRb)
+bool
+SlsChanWgpu::EncodeCovGather(wgpu::ComputePassEncoder& pass,
+                             const std::vector<CovCopySpec>& copies,
+                             wgpu::Buffer chanBuf,
+                             uint64_t chanBytes)
 {
-    SLS_PHASE_SCOPE("WGPU::InterfCovResident");
-    if (copies.empty() || chanBytes == 0)
+    if (copies.empty())
     {
-        return {};
-    }
-    if (!interfCovBatchPipeline_)
-    {
-        interfCovBatchPipeline_ = makePipeline("gen_interf_cov_batch_kernel");
-        if (!interfCovBatchPipeline_)
-        {
-            return {};
-        }
+        return true;
     }
     if (!dhGatherPipeline_)
     {
         dhGatherPipeline_ = makePipeline("dh_gather_kernel");
         if (!dhGatherPipeline_)
         {
-            return {};
+            return false;
         }
     }
-    // Group the copies by source wave: ONE gather dispatch per wave replaces
-    // the per-matrix copy-command stream. All matrices share elems (uniform
-    // dims are a precondition of the covariance batch).
-    const uint64_t perMatBytes = uint64_t(nRxPorts) * nTxPorts * nRb * sizeof(std::complex<float>);
+    // One gather dispatch per source wave replaces a copy command per matrix.
+    const uint64_t perMatBytes = copies.front().bytes;
     const uint32_t elems = uint32_t(perMatBytes / sizeof(std::complex<float>));
     std::map<uint64_t, std::vector<std::array<uint32_t, 2>>> byWave;
     for (const auto& cp : copies)
     {
         if (dhWaves_.count(cp.waveId) == 0 || cp.bytes != perMatBytes)
         {
-            return {}; // evicted wave or non-uniform copy -> caller falls back
+            return false;
         }
         byWave[cp.waveId].push_back({uint32_t(cp.srcOffset / sizeof(std::complex<float>)),
                                      uint32_t(cp.dstOffset / sizeof(std::complex<float>))});
     }
-
-    struct Cfg
-    {
-        uint32_t nChunks;
-        uint32_t nRxPorts;
-        uint32_t nTxPorts;
-        uint32_t nRb;
-    } cfg{nChunks, nRxPorts, nTxPorts, nRb};
-
     auto ensureB = [this](wgpu::Buffer& buf, uint64_t bytes, WGPUBufferUsage usage) {
         if (!buf || buf.getSize() < bytes)
         {
@@ -5298,37 +5274,6 @@ SlsChanWgpu::computeInterfCovBatchResident(const std::vector<CovCopySpec>& copie
             buf = makeBuffer(bytes, usage);
         }
     };
-    const uint64_t outElems = static_cast<uint64_t>(nChunks) * nRxPorts * nRxPorts * nRb;
-    const uint64_t outBytes = outElems * 2 * sizeof(float);
-    if (!covCfgBuf_)
-    {
-        dropBuffer(covCfgBuf_);
-        covCfgBuf_ = makeBuffer(sizeof(cfg), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
-    }
-    ensureB(covChanBuf_, chanBytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
-    ensureB(covDescBuf_,
-            desc.size() * sizeof(uint32_t),
-            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
-    ensureB(covNoiseBuf_,
-            noiseFlat.size() * sizeof(float),
-            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
-    ensureB(covOutBuf_, outBytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
-    ensureB(covStagingBuf_, outBytes, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
-    queue_.writeBuffer(covCfgBuf_, 0, &cfg, sizeof(cfg));
-    queue_.writeBuffer(covDescBuf_, 0, desc.data(), desc.size() * sizeof(uint32_t));
-    queue_.writeBuffer(covNoiseBuf_, 0, noiseFlat.data(), noiseFlat.size() * sizeof(float));
-    wgpu::Buffer cfgBuf = covCfgBuf_;
-    wgpu::Buffer chanBuf = covChanBuf_;
-    wgpu::Buffer descBuf = covDescBuf_;
-    wgpu::Buffer noiseBuf = covNoiseBuf_;
-    wgpu::Buffer outBuf = covOutBuf_;
-    wgpu::Buffer stagingBuf = covStagingBuf_;
-
-    auto enc = device_.createCommandEncoder(wgpu::Default);
-    auto pass = enc.beginComputePass(wgpu::Default);
-
-    // Gather dispatches (write chanBuf); dispatch-order visibility makes the
-    // covariance dispatch below see the assembled input.
     auto gatherLayout = dhGatherPipeline_.getBindGroupLayout(0);
     pass.setPipeline(dhGatherPipeline_);
     size_t groupIdx = 0;
@@ -5386,6 +5331,84 @@ SlsChanWgpu::computeInterfCovBatchResident(const std::vector<CovCopySpec>& copie
         pass.dispatchWorkgroups(static_cast<uint32_t>((threads + 63u) / 64u), 1u, 1u);
     }
 
+    return true;
+}
+
+std::vector<float>
+SlsChanWgpu::computeInterfCovBatchResident(const std::vector<CovCopySpec>& copies,
+                                           uint64_t chanBytes,
+                                           const std::vector<uint32_t>& desc,
+                                           const std::vector<float>& noiseFlat,
+                                           uint32_t nChunks,
+                                           uint32_t nRxPorts,
+                                           uint32_t nTxPorts,
+                                           uint32_t nRb)
+{
+    SLS_PHASE_SCOPE("WGPU::InterfCovResident");
+    if (copies.empty() || chanBytes == 0)
+    {
+        return {};
+    }
+    if (!interfCovBatchPipeline_)
+    {
+        interfCovBatchPipeline_ = makePipeline("gen_interf_cov_batch_kernel");
+        if (!interfCovBatchPipeline_)
+        {
+            return {};
+        }
+    }
+
+    struct Cfg
+    {
+        uint32_t nChunks;
+        uint32_t nRxPorts;
+        uint32_t nTxPorts;
+        uint32_t nRb;
+    } cfg{nChunks, nRxPorts, nTxPorts, nRb};
+
+    auto ensureB = [this](wgpu::Buffer& buf, uint64_t bytes, WGPUBufferUsage usage) {
+        if (!buf || buf.getSize() < bytes)
+        {
+            dropBuffer(buf);
+            buf = makeBuffer(bytes, usage);
+        }
+    };
+    const uint64_t outElems = static_cast<uint64_t>(nChunks) * nRxPorts * nRxPorts * nRb;
+    const uint64_t outBytes = outElems * 2 * sizeof(float);
+    if (!covCfgBuf_)
+    {
+        dropBuffer(covCfgBuf_);
+        covCfgBuf_ = makeBuffer(sizeof(cfg), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+    }
+    ensureB(covChanBuf_, chanBytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+    ensureB(covDescBuf_,
+            desc.size() * sizeof(uint32_t),
+            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+    ensureB(covNoiseBuf_,
+            noiseFlat.size() * sizeof(float),
+            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+    ensureB(covOutBuf_, outBytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
+    ensureB(covStagingBuf_, outBytes, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
+    queue_.writeBuffer(covCfgBuf_, 0, &cfg, sizeof(cfg));
+    queue_.writeBuffer(covDescBuf_, 0, desc.data(), desc.size() * sizeof(uint32_t));
+    queue_.writeBuffer(covNoiseBuf_, 0, noiseFlat.data(), noiseFlat.size() * sizeof(float));
+    wgpu::Buffer cfgBuf = covCfgBuf_;
+    wgpu::Buffer chanBuf = covChanBuf_;
+    wgpu::Buffer descBuf = covDescBuf_;
+    wgpu::Buffer noiseBuf = covNoiseBuf_;
+    wgpu::Buffer outBuf = covOutBuf_;
+    wgpu::Buffer stagingBuf = covStagingBuf_;
+
+    auto enc = device_.createCommandEncoder(wgpu::Default);
+    auto pass = enc.beginComputePass(wgpu::Default);
+
+    // Gathers write chanBuf; dispatch-order visibility makes the covariance
+    // dispatch below see the assembled input.
+    if (!EncodeCovGather(pass, copies, chanBuf, chanBytes))
+    {
+        return {};
+    }
+
     // Covariance dispatch over the assembled input.
     auto layout = interfCovBatchPipeline_.getBindGroupLayout(0);
     std::vector<wgpu::BindGroupEntry> entries(5, wgpu::Default);
@@ -5414,6 +5437,129 @@ SlsChanWgpu::computeInterfCovBatchResident(const std::vector<CovCopySpec>& copie
     queue_.submit(enc.finish(wgpu::Default));
     waitIdle();
     return mapReadBuffer<float>(stagingBuf, outBytes);
+}
+
+std::vector<float>
+SlsChanWgpu::computeInterfCovPrecoded(const std::vector<CovCopySpec>& copies,
+                                      const std::vector<float>& hostChan,
+                                      uint64_t hostChanOffset,
+                                      uint64_t chanBytes,
+                                      const std::vector<uint32_t>& chunkDesc,
+                                      const std::vector<uint32_t>& intfDesc,
+                                      const std::vector<float>& gramFlat,
+                                      const std::vector<float>& noiseFlat,
+                                      uint32_t nChunks,
+                                      uint32_t nRxPorts,
+                                      uint32_t nTxPorts,
+                                      uint32_t nRb)
+{
+    SLS_PHASE_SCOPE("WGPU::InterfCovPrecoded");
+    if (nChunks == 0 || chunkDesc.size() != size_t(nChunks) * 2 ||
+        noiseFlat.size() != size_t(nChunks) * nRb)
+    {
+        return {};
+    }
+    if (!interfCovPrecPipeline_)
+    {
+        interfCovPrecPipeline_ = makePipeline("gen_interf_cov_prec_kernel");
+        if (!interfCovPrecPipeline_)
+        {
+            return {};
+        }
+    }
+    auto ensureB = [this](wgpu::Buffer& buf, uint64_t bytes, WGPUBufferUsage usage) {
+        if (!buf || buf.getSize() < bytes)
+        {
+            dropBuffer(buf);
+            buf = makeBuffer(bytes, usage);
+        }
+        return bool(buf);
+    };
+
+    struct Cfg
+    {
+        uint32_t nChunks;
+        uint32_t nRxPorts;
+        uint32_t nTxPorts;
+        uint32_t nRb;
+    } cfg{nChunks, nRxPorts, nTxPorts, nRb};
+
+    // Storage bindings must not be empty, so absent inputs bind a stub.
+    const uint64_t chanB = std::max<uint64_t>(chanBytes, 8);
+    const uint64_t intfB = std::max<uint64_t>(intfDesc.size() * sizeof(uint32_t), 8);
+    const uint64_t gramB = std::max<uint64_t>(gramFlat.size() * sizeof(float), 8);
+    const uint64_t chunkB = chunkDesc.size() * sizeof(uint32_t);
+    const uint64_t noiseB = noiseFlat.size() * sizeof(float);
+    const uint64_t outElems = uint64_t(nChunks) * nRxPorts * nRxPorts * nRb;
+    const uint64_t outBytes = outElems * 2 * sizeof(float);
+    const auto storageIn = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+    if (!covCfgBuf_)
+    {
+        covCfgBuf_ = makeBuffer(sizeof(cfg), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+    }
+    if (!covCfgBuf_ || !ensureB(covChanBuf_, chanB, storageIn) ||
+        !ensureB(covChunkDescBuf_, chunkB, storageIn) || !ensureB(covDescBuf_, intfB, storageIn) ||
+        !ensureB(covGramBuf_, gramB, storageIn) || !ensureB(covNoiseBuf_, noiseB, storageIn) ||
+        !ensureB(covOutBuf_, outBytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc) ||
+        !ensureB(covStagingBuf_, outBytes, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst))
+    {
+        return {};
+    }
+    queue_.writeBuffer(covCfgBuf_, 0, &cfg, sizeof(cfg));
+    if (!hostChan.empty())
+    {
+        queue_.writeBuffer(covChanBuf_,
+                           hostChanOffset,
+                           hostChan.data(),
+                           hostChan.size() * sizeof(float));
+    }
+    queue_.writeBuffer(covChunkDescBuf_, 0, chunkDesc.data(), chunkB);
+    if (!intfDesc.empty())
+    {
+        queue_.writeBuffer(covDescBuf_, 0, intfDesc.data(), intfDesc.size() * sizeof(uint32_t));
+    }
+    if (!gramFlat.empty())
+    {
+        queue_.writeBuffer(covGramBuf_, 0, gramFlat.data(), gramFlat.size() * sizeof(float));
+    }
+    queue_.writeBuffer(covNoiseBuf_, 0, noiseFlat.data(), noiseB);
+
+    auto enc = device_.createCommandEncoder(wgpu::Default);
+    auto pass = enc.beginComputePass(wgpu::Default);
+    if (!EncodeCovGather(pass, copies, covChanBuf_, chanB))
+    {
+        pass.end();
+        return {};
+    }
+    std::vector<wgpu::BindGroupEntry> entries(7, wgpu::Default);
+    auto E = [&](int i, uint32_t b, wgpu::Buffer buf, uint64_t sz) {
+        entries[i].binding = b;
+        entries[i].buffer = buf;
+        entries[i].offset = 0;
+        entries[i].size = sz;
+    };
+    E(0, 140, covCfgBuf_, sizeof(cfg));
+    E(1, 141, covChanBuf_, chanB);
+    E(2, 142, covChunkDescBuf_, chunkB);
+    E(3, 143, covDescBuf_, intfB);
+    E(4, 144, covGramBuf_, gramB);
+    E(5, 145, covNoiseBuf_, noiseB);
+    E(6, 146, covOutBuf_, outBytes);
+    wgpu::BindGroupDescriptor bgd = wgpu::Default;
+    bgd.layout = interfCovPrecPipeline_.getBindGroupLayout(0);
+    bgd.entryCount = static_cast<uint32_t>(entries.size());
+    bgd.entries = entries.data();
+    wgpu::BindGroup bg = device_.createBindGroup(bgd);
+    pass.setPipeline(interfCovPrecPipeline_);
+    pass.setBindGroup(0u, bg, (size_t)0, nullptr);
+    const uint64_t groups = (outElems + 63) / 64;
+    const uint32_t gx = uint32_t(std::min<uint64_t>(groups, 65535u));
+    pass.dispatchWorkgroups(gx, uint32_t((groups + gx - 1) / gx), 1);
+    pass.end();
+    enc.copyBufferToBuffer(covOutBuf_, 0, covStagingBuf_, 0, outBytes);
+    queue_.submit(enc.finish(wgpu::Default));
+    waitIdle();
+    return mapReadBuffer<float>(covStagingBuf_, outBytes);
 }
 
 std::vector<float>

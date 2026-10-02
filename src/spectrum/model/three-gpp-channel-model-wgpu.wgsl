@@ -3766,6 +3766,91 @@ fn deferred_spec_kernel(@builtin(global_invocation_id) gid: vec3<u32>)
     }
 }
 
+// -- gen_interf_cov_prec_kernel ---------------------------------------------
+// Out-of-cell covariances of many receivers from raw interferer channels and
+// the Gram matrix of each interferer's precoder: per (chunk, rb, rxP, rxP'),
+// noise + sum_i sum_{t,t'} H_i[rxP,t] G_i[t,t'] conj(H_i[rxP',t']), which is
+// (H_i P_i)(H_i P_i)^H with G_i = P_i P_i^H. An interferer without a precoder
+// has G = I. Channel pages are [tx][rx] (rx fastest), Gram pages [t'][t].
+struct InterfCovPrecCfg
+{
+    n_chunks: u32,
+    n_rx_ports: u32,
+    n_tx_ports: u32,
+    n_rb: u32,
+};
+
+const ICP_NO_GRAM: u32 = 0xFFFFFFFFu;
+
+@group(0) @binding(140) var<uniform> icp_cfg: InterfCovPrecCfg;
+@group(0) @binding(141) var<storage, read> icp_chan: array<vec2f>;
+@group(0) @binding(142) var<storage, read> icp_chunk: array<u32>; // [first interferer, count]
+@group(0) @binding(143) var<storage, read> icp_intf: array<u32>;  // [chan offset, gram offset]
+@group(0) @binding(144) var<storage, read> icp_gram: array<vec2f>;
+@group(0) @binding(145) var<storage, read> icp_noise: array<f32>; // n_chunks * n_rb
+@group(0) @binding(146) var<storage, read_write> icp_out: array<vec2f>;
+
+fn icp_mul_conj(a: vec2f, b: vec2f) -> vec2f
+{
+    return vec2f(a.x * b.x + a.y * b.y, a.y * b.x - a.x * b.y);
+}
+
+@compute @workgroup_size(64)
+fn gen_interf_cov_prec_kernel(@builtin(global_invocation_id) gid: vec3<u32>,
+                              @builtin(num_workgroups) nwg: vec3<u32>)
+{
+    let nrx = icp_cfg.n_rx_ports;
+    let ntx = icp_cfg.n_tx_ports;
+    let nrb = icp_cfg.n_rb;
+    let nrx2 = nrx * nrx;
+    let per_cov = nrx2 * nrb;
+    let tid = gid.x + gid.y * nwg.x * 64u;
+    if (tid >= icp_cfg.n_chunks * per_cov)
+    {
+        return;
+    }
+    let chunk = tid / per_cov;
+    let local = tid % per_cov;
+    let rb = local / nrx2;
+    let pp = local % nrx2;
+    let rxp_prime = pp / nrx;
+    let rxp = pp % nrx;
+
+    var cov = vec2f(0.0, 0.0);
+    if (rxp == rxp_prime)
+    {
+        cov = vec2f(icp_noise[chunk * nrb + rb], 0.0);
+    }
+    let first = icp_chunk[chunk * 2u];
+    let count = icp_chunk[chunk * 2u + 1u];
+    for (var i = first; i < first + count; i++)
+    {
+        let h = icp_intf[i * 2u] + rb * nrx * ntx;
+        let g = icp_intf[i * 2u + 1u];
+        if (g == ICP_NO_GRAM)
+        {
+            for (var t = 0u; t < ntx; t++)
+            {
+                cov += icp_mul_conj(icp_chan[h + t * nrx + rxp], icp_chan[h + t * nrx + rxp_prime]);
+            }
+            continue;
+        }
+        let gb = g + rb * ntx * ntx;
+        for (var t = 0u; t < ntx; t++)
+        {
+            // a = sum_t' G[t,t'] conj(H[rxP',t'])
+            var a = vec2f(0.0, 0.0);
+            for (var tp = 0u; tp < ntx; tp++)
+            {
+                a += icp_mul_conj(icp_gram[gb + tp * ntx + t], icp_chan[h + tp * nrx + rxp_prime]);
+            }
+            let hv = icp_chan[h + t * nrx + rxp];
+            cov += vec2f(hv.x * a.x - hv.y * a.y, hv.x * a.y + hv.y * a.x);
+        }
+    }
+    icp_out[tid] = cov;
+}
+
 // -- dh_gather_kernel ----------------------------------------------------
 // Assemble the covariance input from a resident deferred-H wave buffer:
 // one dispatch per source wave replaces the per-matrix copyBufferToBuffer

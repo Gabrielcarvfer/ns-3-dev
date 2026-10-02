@@ -740,6 +740,157 @@ ThreeGppChannelModelWgpuMezzanine::ComputeInterfCovBatchGpu(
     return result;
 }
 
+std::vector<Ptr<ComplexMatrixArray>>
+ThreeGppChannelModelWgpuMezzanine::ComputeInterfCovPrecodedBatchGpu(
+    const std::vector<std::vector<Ptr<const ComplexMatrixArray>>>& perChunkChannels,
+    const std::vector<std::vector<Ptr<const ComplexMatrixArray>>>& perChunkPrecoders,
+    const std::vector<std::vector<double>>& perChunkNoise,
+    uint32_t nRxPorts,
+    uint32_t nTxPorts) const
+{
+    SlsChanDataPlane* gpu = DataPlane();
+    const size_t nChunks = perChunkChannels.size();
+    if (!gpu || nChunks == 0 || perChunkPrecoders.size() != nChunks ||
+        perChunkNoise.size() != nChunks || perChunkNoise[0].empty() || nRxPorts == 0)
+    {
+        return {};
+    }
+    const uint32_t nRb = uint32_t(perChunkNoise[0].size());
+    const uint64_t perMat = uint64_t(nRxPorts) * nTxPorts * nRb; // complex elements
+    std::vector<SlsChanDataPlane::CovCopySpec> copies;
+    std::vector<float> hostChan;
+    std::vector<uint32_t> chunkDesc;
+    std::vector<uint32_t> intfDesc;
+    std::vector<bool> onHost; // per interferer: its channel offset is relative to the host part
+    std::vector<float> gram;
+    std::unordered_map<const ComplexMatrixArray*, uint32_t> gramOf;
+    std::vector<float> noise;
+    chunkDesc.reserve(nChunks * 2);
+    noise.reserve(nChunks * nRb);
+    uint64_t residentElems = 0;
+    for (size_t c = 0; c < nChunks; ++c)
+    {
+        const auto& chans = perChunkChannels[c];
+        const auto& precs = perChunkPrecoders[c];
+        if (precs.size() != chans.size() || perChunkNoise[c].size() != nRb)
+        {
+            return {};
+        }
+        chunkDesc.push_back(uint32_t(intfDesc.size() / 2));
+        chunkDesc.push_back(uint32_t(chans.size()));
+        for (double n : perChunkNoise[c])
+        {
+            noise.push_back(float(n));
+        }
+        for (size_t i = 0; i < chans.size(); ++i)
+        {
+            const auto& h = chans[i];
+            if (!h || h->GetNumRows() != nRxPorts || h->GetNumCols() != nTxPorts ||
+                h->GetNumPages() != nRb)
+            {
+                return {};
+            }
+            uint32_t gramOff = UINT32_MAX;
+            if (const auto& p = precs[i])
+            {
+                if (p->GetNumRows() != nTxPorts || p->GetNumPages() != nRb)
+                {
+                    return {};
+                }
+                auto [it, fresh] = gramOf.try_emplace(PeekPointer(p), uint32_t(gram.size() / 2));
+                if (fresh)
+                {
+                    const size_t rank = p->GetNumCols();
+                    for (uint32_t rb = 0; rb < nRb; ++rb)
+                    {
+                        for (uint32_t tp = 0; tp < nTxPorts; ++tp)
+                        {
+                            for (uint32_t t = 0; t < nTxPorts; ++t)
+                            {
+                                std::complex<double> g(0.0, 0.0);
+                                for (size_t k = 0; k < rank; ++k)
+                                {
+                                    g += (*p)(t, k, rb) * std::conj((*p)(tp, k, rb));
+                                }
+                                gram.push_back(float(g.real()));
+                                gram.push_back(float(g.imag()));
+                            }
+                        }
+                    }
+                }
+                gramOff = it->second;
+            }
+            if (const ResidentH* r = m_residentH.Find(PeekPointer(h)))
+            {
+                if (r->numRb != nRb || r->rxtx != nRxPorts * nTxPorts ||
+                    !gpu->isWaveAlive(r->waveId))
+                {
+                    return {}; // the caller reads it back, or reports it lost
+                }
+                copies.push_back({r->waveId,
+                                  r->byteOffset,
+                                  residentElems * sizeof(std::complex<float>),
+                                  perMat * sizeof(std::complex<float>)});
+                intfDesc.push_back(uint32_t(residentElems));
+                residentElems += perMat;
+                onHost.push_back(false);
+            }
+            else
+            {
+                intfDesc.push_back(uint32_t(hostChan.size() / 2));
+                const auto* v = reinterpret_cast<const double*>(h->GetPagePtr(0));
+                for (uint64_t k = 0; k < perMat * 2; ++k)
+                {
+                    hostChan.push_back(float(v[k]));
+                }
+                onHost.push_back(true);
+            }
+            intfDesc.push_back(gramOff);
+        }
+    }
+    // The host channels follow the resident ones in the input buffer.
+    for (size_t i = 0; i < onHost.size(); ++i)
+    {
+        if (onHost[i])
+        {
+            intfDesc[i * 2] += uint32_t(residentElems);
+        }
+    }
+    const uint64_t chanBytes = (residentElems + hostChan.size() / 2) * sizeof(std::complex<float>);
+    const std::vector<float> covFlat =
+        gpu->computeInterfCovPrecoded(copies,
+                                      hostChan,
+                                      residentElems * sizeof(std::complex<float>),
+                                      chanBytes,
+                                      chunkDesc,
+                                      intfDesc,
+                                      gram,
+                                      noise,
+                                      uint32_t(nChunks),
+                                      nRxPorts,
+                                      nTxPorts,
+                                      nRb);
+    const size_t perCov = size_t(nRxPorts) * nRxPorts * nRb;
+    if (covFlat.size() != nChunks * perCov * 2)
+    {
+        return {};
+    }
+    std::vector<Ptr<ComplexMatrixArray>> res;
+    res.reserve(nChunks);
+    for (size_t c = 0; c < nChunks; ++c)
+    {
+        auto cov = Create<ComplexMatrixArray>(nRxPorts, nRxPorts, nRb);
+        auto* dst = reinterpret_cast<double*>(cov->GetPagePtr(0));
+        const float* src = covFlat.data() + c * perCov * 2;
+        for (size_t k = 0; k < perCov * 2; ++k)
+        {
+            dst[k] = double(src[k]);
+        }
+        res.push_back(cov);
+    }
+    return res;
+}
+
 TypeId
 ThreeGppChannelModelWgpuMezzanine::GetTypeId()
 {

@@ -254,6 +254,42 @@ class SlsChanDataPlane
                                                              uint32_t nRb) = 0;
 
     /**
+     * Out-of-cell covariances from raw interferer channels and precoder Gram
+     * matrices: per chunk and RB, noise + sum_i H_i G_i H_i^H. The channel
+     * input is assembled from resident waves (copies) and a host part
+     * written at hostChanOffset.
+     * @param copies region copies of resident channels into the input
+     * @param hostChan channels held on the host, interleaved f32
+     * @param hostChanOffset byte offset of hostChan inside the input
+     * @param chanBytes total bytes of the channel input
+     * @param chunkDesc per chunk [first interferer, interferer count]
+     * @param intfDesc per interferer [channel complex offset, Gram complex
+     *        offset or UINT32_MAX for an interferer without a precoder]
+     * @param gramFlat Gram matrices [nTxPorts x nTxPorts x nRb], interleaved f32
+     * @param noiseFlat per-chunk per-RB noise
+     * @param nChunks receivers in the batch
+     * @param nRxPorts rows of each H
+     * @param nTxPorts cols of each H
+     * @param nRb resource blocks
+     * @return per-chunk covariances as interleaved f32 (empty if unsupported or on failure)
+     */
+    virtual std::vector<float> computeInterfCovPrecoded(const std::vector<CovCopySpec>& copies,
+                                                        const std::vector<float>& hostChan,
+                                                        uint64_t hostChanOffset,
+                                                        uint64_t chanBytes,
+                                                        const std::vector<uint32_t>& chunkDesc,
+                                                        const std::vector<uint32_t>& intfDesc,
+                                                        const std::vector<float>& gramFlat,
+                                                        const std::vector<float>& noiseFlat,
+                                                        uint32_t nChunks,
+                                                        uint32_t nRxPorts,
+                                                        uint32_t nTxPorts,
+                                                        uint32_t nRb)
+    {
+        return {};
+    }
+
+    /**
      * Single-receiver covariance from host-packed interferer channels.
      * @param chanFlat interferer channels, interleaved f32
      * @param noisePerRb per-RB noise

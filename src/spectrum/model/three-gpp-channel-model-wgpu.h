@@ -888,6 +888,18 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
                                                      uint32_t nRxPorts,
                                                      uint32_t nTxPorts,
                                                      uint32_t nRb) override;
+    std::vector<float> computeInterfCovPrecoded(const std::vector<CovCopySpec>& copies,
+                                                const std::vector<float>& hostChan,
+                                                uint64_t hostChanOffset,
+                                                uint64_t chanBytes,
+                                                const std::vector<uint32_t>& chunkDesc,
+                                                const std::vector<uint32_t>& intfDesc,
+                                                const std::vector<float>& gramFlat,
+                                                const std::vector<float>& noiseFlat,
+                                                uint32_t nChunks,
+                                                uint32_t nRxPorts,
+                                                uint32_t nTxPorts,
+                                                uint32_t nRb) override;
 
     /**
      * Pair-sweep: power(pair, txBeam, rxBeam) from element-level cluster
@@ -1459,32 +1471,48 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
 
     // gen_spec_chan_kernel scratch. Bindings @group(0) at 60..64.
     wgpu::ComputePipeline specChanPipeline_;
-    wgpu::ComputePipeline deferredSpecPipeline_; ///< deferred_spec_kernel
-    wgpu::ComputePipeline dhGatherPipeline_;     ///< dh_gather_kernel
-    wgpu::ComputePipeline psPipeline_;           ///< pair_sweep_kernel
-    wgpu::ComputePipeline lgPipeline_;           ///< lt_gen_kernel
-    wgpu::Buffer lgParBuf_;                      ///< lt-gen uniforms
-    wgpu::Buffer lgMetaBuf_;                     ///< lt-gen request meta
-    wgpu::Buffer lgMapsBuf_;                     ///< lt-gen port-element maps
-    wgpu::Buffer lgWBuf_;                        ///< lt-gen beam templates
-    wgpu::Buffer dhChanBuf_;                     ///< resident element-channel ring
-    wgpu::ComputePipeline lrPipeline_;           ///< lt_ray_kernel
-    wgpu::Buffer lrParBuf_;                      ///< lt-ray uniforms
-    wgpu::Buffer lrMmBuf_;                       ///< lt-ray request meta + maps
-    wgpu::Buffer lrWBuf_;                        ///< lt-ray beam templates
-    wgpu::ComputePipeline lrFieldPipeline_;      ///< lt_ray_field_kernel
-    wgpu::Buffer lrLinksBuf_;                    ///< lt-ray distinct links
-    wgpu::Buffer lrFieldBuf_;                    ///< lt-ray per-link field table
-    wgpu::Buffer psParBuf_;                      ///< pair-sweep uniforms
-    wgpu::Buffer psMetaBuf_;                     ///< pair-sweep per-pair meta
-    wgpu::Buffer psHBuf_;                        ///< pair-sweep element channels
-    wgpu::Buffer psDelayBuf_;                    ///< pair-sweep delays
-    wgpu::Buffer psRbfBuf_;                      ///< pair-sweep rb freq offsets
-    wgpu::Buffer psTxwBuf_;                      ///< pair-sweep tx weights
-    wgpu::Buffer psRxwBuf_;                      ///< pair-sweep rx weights
-    wgpu::Buffer psOutBuf_;                      ///< pair-sweep output
-    wgpu::Buffer psStagingBuf_;                  ///< pair-sweep readback staging
-    wgpu::Buffer psDopBuf_;                      ///< pair-sweep per-cluster Doppler phasors
+    wgpu::ComputePipeline deferredSpecPipeline_;  ///< deferred_spec_kernel
+    wgpu::ComputePipeline dhGatherPipeline_;      ///< dh_gather_kernel
+    wgpu::ComputePipeline interfCovPrecPipeline_; ///< gen_interf_cov_prec_kernel
+    wgpu::Buffer covChunkDescBuf_;                ///< precoded covariance: per-chunk ranges
+    wgpu::Buffer covGramBuf_;                     ///< precoded covariance: Gram matrices
+
+    /**
+     * Record the gathers that copy resident channels into a covariance input.
+     * @param pass the compute pass to record into
+     * @param copies region copies, all of one length
+     * @param chanBuf the covariance input buffer
+     * @param chanBytes its size in bytes
+     * @return false if a source wave is gone or the copies differ in length
+     */
+    bool EncodeCovGather(wgpu::ComputePassEncoder& pass,
+                         const std::vector<CovCopySpec>& copies,
+                         wgpu::Buffer chanBuf,
+                         uint64_t chanBytes);
+    wgpu::ComputePipeline psPipeline_;      ///< pair_sweep_kernel
+    wgpu::ComputePipeline lgPipeline_;      ///< lt_gen_kernel
+    wgpu::Buffer lgParBuf_;                 ///< lt-gen uniforms
+    wgpu::Buffer lgMetaBuf_;                ///< lt-gen request meta
+    wgpu::Buffer lgMapsBuf_;                ///< lt-gen port-element maps
+    wgpu::Buffer lgWBuf_;                   ///< lt-gen beam templates
+    wgpu::Buffer dhChanBuf_;                ///< resident element-channel ring
+    wgpu::ComputePipeline lrPipeline_;      ///< lt_ray_kernel
+    wgpu::Buffer lrParBuf_;                 ///< lt-ray uniforms
+    wgpu::Buffer lrMmBuf_;                  ///< lt-ray request meta + maps
+    wgpu::Buffer lrWBuf_;                   ///< lt-ray beam templates
+    wgpu::ComputePipeline lrFieldPipeline_; ///< lt_ray_field_kernel
+    wgpu::Buffer lrLinksBuf_;               ///< lt-ray distinct links
+    wgpu::Buffer lrFieldBuf_;               ///< lt-ray per-link field table
+    wgpu::Buffer psParBuf_;                 ///< pair-sweep uniforms
+    wgpu::Buffer psMetaBuf_;                ///< pair-sweep per-pair meta
+    wgpu::Buffer psHBuf_;                   ///< pair-sweep element channels
+    wgpu::Buffer psDelayBuf_;               ///< pair-sweep delays
+    wgpu::Buffer psRbfBuf_;                 ///< pair-sweep rb freq offsets
+    wgpu::Buffer psTxwBuf_;                 ///< pair-sweep tx weights
+    wgpu::Buffer psRxwBuf_;                 ///< pair-sweep rx weights
+    wgpu::Buffer psOutBuf_;                 ///< pair-sweep output
+    wgpu::Buffer psStagingBuf_;             ///< pair-sweep readback staging
+    wgpu::Buffer psDopBuf_;                 ///< pair-sweep per-cluster Doppler phasors
     // Persistent scratch for the covariance batches (packed + resident):
     // fresh makeBuffer per batch measured as the dominant per-batch cost.
     wgpu::Buffer covCfgBuf_;
