@@ -476,7 +476,18 @@ ThreeGppSpectrumPropagationLossModel::CalcBeamformingGain(
         // each cluster in to consideration.
         const double slotTime = Simulator::Now().GetSeconds();
         const double factor = 2 * M_PI * slotTime * GetFrequency() / 3e8;
-        PhasedArrayModel::ComplexVector doppler(numCluster);
+        // Reused across deliveries, one per cluster count; the loop below
+        // writes every element.
+        static thread_local std::vector<PhasedArrayModel::ComplexVector> dopplerBySize;
+        if (dopplerBySize.size() <= numCluster)
+        {
+            dopplerBySize.resize(numCluster + 1);
+        }
+        auto& doppler = dopplerBySize[numCluster];
+        if (doppler.GetSize() != numCluster)
+        {
+            doppler = PhasedArrayModel::ComplexVector(numCluster);
+        }
 
         // Make sure that all the structures that are passed to this function
         // are of the correct dimensions before using the operator [].
@@ -545,7 +556,7 @@ ThreeGppSpectrumPropagationLossModel::CalcBeamformingGain(
                           << aod.size() << " < numCluster=" << numCluster
                           << " (isSameDir=" << isSameDir << ")");
 
-        std::vector<double> dopplerPhase;
+        static thread_local std::vector<double> dopplerPhase;
         {
             SLS_PHASE_SCOPE("PRX::CBG::DopplerLoop");
             dopplerPhase.resize(numCluster);
