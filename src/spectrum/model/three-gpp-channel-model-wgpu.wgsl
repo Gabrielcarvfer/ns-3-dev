@@ -4285,7 +4285,35 @@ fn lt_ray_field_kernel(@builtin(global_invocation_id) gid: vec3<u32>,
 }
 
 // Port-side steering sums per polarisation for one ray direction.
-fn lr_side_sums(cfg: AntPanelConfig, r: vec3f, mapOff: u32, wOff: u32, n: u32) -> array<vec2f, 2>
+// The panel's bearing and downtilt rotation (cos a, sin a, cos b, sin b),
+// evaluated once per thread rather than once per element and ray.
+fn lr_panel_rot(cfg: AntPanelConfig) -> vec4f
+{
+    let a = cfg.bearing_deg * DEG2RAD;
+    let b = cfg.downtilt_deg * DEG2RAD;
+    return vec4f(cos(a), sin(a), cos(b), sin(b));
+}
+
+// mat_elem_pos with the panel rotation given.
+fn lr_elem_pos(cfg: AntPanelConfig, rot: vec4f, elem_idx: u32) -> vec3f
+{
+    let M = cfg.antSize[2];
+    let N = cfg.antSize[3];
+    let MN = M * N;
+    let local = select(elem_idx, elem_idx - MN, elem_idx >= MN);
+    let row = local / N;
+    let col = local % N;
+    let yp = f32(col) * cfg.antSpacing[2];
+    let zp = f32(row) * cfg.antSpacing[3];
+    return vec3f(-rot.y * yp + rot.x * rot.w * zp, rot.x * yp + rot.y * rot.w * zp, rot.z * zp);
+}
+
+fn lr_side_sums(cfg: AntPanelConfig,
+                rot: vec4f,
+                r: vec3f,
+                mapOff: u32,
+                wOff: u32,
+                n: u32) -> array<vec2f, 2>
 {
     var acc: array<vec2f, 2>;
     acc[0] = vec2f(0.0, 0.0);
@@ -4293,7 +4321,7 @@ fn lr_side_sums(cfg: AntPanelConfig, r: vec3f, mapOff: u32, wOff: u32, n: u32) -
     for (var k = 0u; k < n; k++)
     {
         let e = lr_mm[mapOff + k];
-        let d = mat_elem_pos(cfg, e);
+        let d = lr_elem_pos(cfg, rot, e);
         let ph = cexp_j(TWO_PI * dot(r, d));
         let w = lr_w[wOff + k];
         let v = vec2f(w.x * ph.x - w.y * ph.y, w.x * ph.y + w.y * ph.x);
@@ -4354,6 +4382,8 @@ fn lt_ray_kernel(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
     let ut = mat_buf_ut[uid];
     let bsCfg = mat_buf_antCfg[cell.antPanelIdx];
     let utCfg = mat_buf_antCfg[ut.antPanelIdx];
+    let bsRot = lr_panel_rot(bsCfg);
+    let utRot = lr_panel_rot(utCfg);
 
     // Same page -> (source cluster, ray filter) rule as the matrix kernel.
     let c1 = cp.strongest2[0];
@@ -4406,7 +4436,7 @@ fn lt_ray_kernel(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
         let t210 = lr_field[fp + 9u];
         let t211 = lr_field[fp + 10u];
 
-        let B = lr_side_sums(bsCfg, rTx, sMapOff, sWOff, sPE);
+        let B = lr_side_sums(bsCfg, bsRot, rTx, sMapOff, sWOff, sPE);
         let Tt = B[0] * Ftx0.x + B[1] * Ftx1.x;
         let Tp = B[0] * Ftx0.y + B[1] * Ftx1.y;
         // Transmit side folded into the polarisation terms once per ray.
@@ -4414,7 +4444,7 @@ fn lt_ray_kernel(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
         let cp2 = cadd(cmul(t210, Tt), cmul(t211, Tp)); // multiplies R_phi
         for (var up = 0u; up < uPorts; up++)
         {
-            let A = lr_side_sums(utCfg, rRx, mapsBase + up * uPE, wOff, uPE);
+            let A = lr_side_sums(utCfg, utRot, rRx, mapsBase + up * uPE, wOff, uPE);
             let Rt = A[0] * Frx0.x + A[1] * Frx1.x;
             let Rp = A[0] * Frx0.y + A[1] * Frx1.y;
             acc[up] += cadd(cmul(Rt, ct), cmul(Rp, cp2));
@@ -4445,13 +4475,13 @@ fn lt_ray_kernel(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
             let g2 = lr_field[fp + 6u];
             let rRx = vec3f(g0.x, g0.y, g1.x);
             let rTx = vec3f(g1.y, g2.x, g2.y);
-            let B = lr_side_sums(bsCfg, rTx, sMapOff, sWOff, sPE);
+            let B = lr_side_sums(bsCfg, bsRot, rTx, sMapOff, sWOff, sPE);
             Tt_los = B[0] * Ftx0.x + B[1] * Ftx1.x;
             Tp_los = B[0] * Ftx0.y + B[1] * Ftx1.y;
             term7 = cexp_cyc(-lk.d3d / lr_par.lambda0);
             for (var up = 0u; up < uPorts; up++)
             {
-                let A = lr_side_sums(utCfg, rRx, mapsBase + up * uPE, wOff, uPE);
+                let A = lr_side_sums(utCfg, utRot, rRx, mapsBase + up * uPE, wOff, uPE);
                 Rt_los[up] = A[0] * Frx0.x + A[1] * Frx1.x;
                 Rp_los[up] = A[0] * Frx0.y + A[1] * Frx1.y;
             }
