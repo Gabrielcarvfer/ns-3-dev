@@ -3687,9 +3687,10 @@ struct DhMeta
 const DH_MAX_RXTX: u32 = 64u;
 
 @compute @workgroup_size(64)
-fn deferred_spec_kernel(@builtin(global_invocation_id) gid: vec3<u32>)
+fn deferred_spec_kernel(@builtin(global_invocation_id) gid: vec3<u32>,
+                        @builtin(num_workgroups) nwg: vec3<u32>)
 {
-    let idx = gid.x;
+    let idx = gid.x + gid.y * nwg.x * 64u;
     if (idx >= dh_p.n_req * dh_p.num_rb)
     {
         return;
@@ -3760,6 +3761,89 @@ fn deferred_spec_kernel(@builtin(global_invocation_id) gid: vec3<u32>)
         for (var q = 0u; q < min(n_rx, 32u); q++)
         {
             pow += sum_rx[q].x * sum_rx[q].x + sum_rx[q].y * sum_rx[q].y;
+        }
+        let inv_n_tx = f32(n_rx) / f32(rxtx);
+        dh_psd[r * dh_p.num_rb + rb] = pow * inv_n_tx * sc * sc;
+    }
+}
+
+// -- deferred_spec_wg_kernel ---------------------------------------------
+// Same contraction as deferred_spec_kernel with one workgroup per (request,
+// rb): the per-cluster phasors are built once into workgroup memory, each
+// thread owns port products i = lid + 64k so the stores are contiguous, and
+// the PSD row sums are reduced in workgroup memory. Every output sums the
+// clusters, and every row sum the transmit ports, in the same order as the
+// per-thread kernel. Requests need rxtx <= DHW_MAX_RXTX and at most 64
+// clusters; the host keeps deferred_spec_kernel for anything larger.
+const DHW_MAX_RXTX: u32 = 1024u;
+
+var<workgroup> dhw_phase: array<vec2f, 64>;
+var<workgroup> dhw_acc: array<vec2f, DHW_MAX_RXTX>;
+var<workgroup> dhw_pow: array<f32, 32>;
+
+@compute @workgroup_size(64)
+fn deferred_spec_wg_kernel(@builtin(workgroup_id) wid: vec3<u32>,
+                           @builtin(num_workgroups) nwg: vec3<u32>,
+                           @builtin(local_invocation_index) lid: u32)
+{
+    let idx = wid.x + wid.y * nwg.x;
+    if (idx >= dh_p.n_req * dh_p.num_rb)
+    {
+        return;
+    }
+    let r = idx / dh_p.num_rb;
+    let rb = idx % dh_p.num_rb;
+    let m = dh_meta[r];
+    let n_cluster = m.n_cluster & 0xFFu;
+    let n_rx = max((m.n_cluster >> 8u) & 0xFFu, 1u);
+    let n_tx = (m.n_cluster >> 16u) & 0xFFu;
+    let rxtx = select(dh_p.rxtx, n_rx * n_tx, n_tx != 0u);
+    if (lid < n_cluster)
+    {
+        let dl = dh_delay[m.dt_off + lid];
+        let cyc = dl.x + dh_rbf[rb] * dl.y;
+        let ph = -6.283185307179586 * (cyc - round(cyc));
+        let ds = vec2f(cos(ph), sin(ph));
+        let dp = dh_dop[m.dt_off + lid];
+        dhw_phase[lid] = vec2f(ds.x * dp.x - ds.y * dp.y, ds.x * dp.y + ds.y * dp.x);
+    }
+    workgroupBarrier();
+    let sc = dh_svit[r * dh_p.num_rb + rb];
+    let h_base = m.h_off + rb * rxtx;
+    for (var i = lid; i < rxtx; i += 64u)
+    {
+        var acc = vec2f(0.0, 0.0);
+        for (var c = 0u; c < n_cluster; c++)
+        {
+            let d = dhw_phase[c];
+            let a = dh_lt[m.lt_off + c * rxtx + i];
+            acc += vec2f(a.x * d.x - a.y * d.y, a.x * d.y + a.y * d.x);
+        }
+        dh_out[h_base + i] = acc * sc;
+        dhw_acc[i] = acc;
+    }
+    if (dh_p.psd_mode == 0u)
+    {
+        return;
+    }
+    workgroupBarrier();
+    // Layout i = rx + nRx*tx: row sums over the transmit ports, unscaled.
+    if (lid < min(n_rx, 32u))
+    {
+        var row = vec2f(0.0, 0.0);
+        for (var i = lid; i < rxtx; i += n_rx)
+        {
+            row += dhw_acc[i];
+        }
+        dhw_pow[lid] = row.x * row.x + row.y * row.y;
+    }
+    workgroupBarrier();
+    if (lid == 0u)
+    {
+        var pow = 0.0;
+        for (var q = 0u; q < min(n_rx, 32u); q++)
+        {
+            pow += dhw_pow[q];
         }
         let inv_n_tx = f32(n_rx) / f32(rxtx);
         dh_psd[r * dh_p.num_rb + rb] = pow * inv_n_tx * sc * sc;

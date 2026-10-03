@@ -4546,6 +4546,27 @@ SlsChanWgpu::deferredContract(uint32_t nReq,
             return false;
         }
     }
+    if (!deferredSpecWgPipeline_)
+    {
+        deferredSpecWgPipeline_ = makePipeline("deferred_spec_wg_kernel");
+        std::fprintf(stderr,
+                     "[three-gpp-channel-model-wgpu] deferred_spec_wg_kernel pipeline: %s\n",
+                     deferredSpecWgPipeline_ ? "OK" : "FAILED");
+    }
+    // The workgroup kernel holds a request's port products and phasors in
+    // workgroup memory; anything wider takes the per-thread kernel.
+    bool fitsWorkgroup = bool(deferredSpecWgPipeline_);
+    for (size_t k = 0; k < meta.size() && fitsWorkgroup; ++k)
+    {
+        const uint32_t packed = meta[k][2];
+        const uint32_t nCluster = packed & 0xFFu;
+        const uint32_t nRx = std::max<uint32_t>((packed >> 8) & 0xFFu, 1u);
+        const uint32_t nTx = (packed >> 16) & 0xFFu;
+        const uint32_t reqRxtx = nTx != 0 ? nRx * nTx : rxtx;
+        fitsWorkgroup = nCluster <= 64 && reqRxtx <= 1024;
+    }
+    wgpu::ComputePipeline& specPipeline =
+        fitsWorkgroup ? deferredSpecWgPipeline_ : deferredSpecPipeline_;
 
     struct DhParams
     {
@@ -4689,7 +4710,7 @@ SlsChanWgpu::deferredContract(uint32_t nReq,
     }
     queue_.writeBuffer(dhSvitBuf_, 0, svitFlat.data(), svBytes);
 
-    auto layout0 = deferredSpecPipeline_.getBindGroupLayout(0);
+    auto layout0 = specPipeline.getBindGroupLayout(0);
     std::vector<wgpu::BindGroupEntry> entries(9, wgpu::Default);
     auto E = [&](int i, uint32_t b, wgpu::Buffer buf, uint64_t sz) {
         entries[i].binding = b;
@@ -4721,10 +4742,12 @@ SlsChanWgpu::deferredContract(uint32_t nReq,
 
     auto enc = device_.createCommandEncoder(wgpu::Default);
     auto pass = enc.beginComputePass(wgpu::Default);
-    pass.setPipeline(deferredSpecPipeline_);
+    pass.setPipeline(specPipeline);
     pass.setBindGroup(0u, bg0, (size_t)0, nullptr);
     const uint64_t total = uint64_t(nReq) * numRb;
-    pass.dispatchWorkgroups(static_cast<uint32_t>((total + 63u) / 64u), 1u, 1u);
+    const uint64_t groups = fitsWorkgroup ? total : (total + 63u) / 64u;
+    const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(groups, 65535u));
+    pass.dispatchWorkgroups(gx, static_cast<uint32_t>((groups + gx - 1) / gx), 1u);
     pass.end();
     if (skipReadback)
     {

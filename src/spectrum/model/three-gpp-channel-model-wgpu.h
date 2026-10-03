@@ -1484,11 +1484,12 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
 
     // gen_spec_chan_kernel scratch. Bindings @group(0) at 60..64.
     wgpu::ComputePipeline specChanPipeline_;
-    wgpu::ComputePipeline deferredSpecPipeline_;  ///< deferred_spec_kernel
-    wgpu::ComputePipeline dhGatherPipeline_;      ///< dh_gather_kernel
-    wgpu::ComputePipeline interfCovPrecPipeline_; ///< gen_interf_cov_prec_kernel
-    wgpu::Buffer covChunkDescBuf_;                ///< precoded covariance: per-chunk ranges
-    wgpu::Buffer covGramBuf_;                     ///< precoded covariance: Gram matrices
+    wgpu::ComputePipeline deferredSpecPipeline_;   ///< deferred_spec_kernel
+    wgpu::ComputePipeline deferredSpecWgPipeline_; ///< deferred_spec_wg_kernel
+    wgpu::ComputePipeline dhGatherPipeline_;       ///< dh_gather_kernel
+    wgpu::ComputePipeline interfCovPrecPipeline_;  ///< gen_interf_cov_prec_kernel
+    wgpu::Buffer covChunkDescBuf_;                 ///< precoded covariance: per-chunk ranges
+    wgpu::Buffer covGramBuf_;                      ///< precoded covariance: Gram matrices
 
     /**
      * Record the gathers that copy resident channels into a covariance input.
