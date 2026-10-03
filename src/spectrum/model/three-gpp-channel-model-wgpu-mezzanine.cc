@@ -2034,8 +2034,33 @@ ThreeGppChannelModelWgpuMezzanine::MaterializeResidentHBatch(
     {
         return true;
     }
-    std::vector<std::complex<float>> flat;
-    if (!gpu->readWaveSlabs(slabs, flat))
+    bool sizeOk = true;
+    auto convert = [&](const std::complex<float>* flat, uint64_t count) {
+        uint64_t off = 0;
+        for (size_t k = 0; k < targets.size(); ++k)
+        {
+            const uint32_t numRb = dims[k].first;
+            const uint32_t rxtx = dims[k].second;
+            if (off + uint64_t(numRb) * rxtx > count)
+            {
+                sizeOk = false;
+                return;
+            }
+            auto* mat = const_cast<Complex3DVector*>(PeekPointer(targets[k]));
+            for (uint32_t rb = 0; rb < numRb; ++rb)
+            {
+                auto* outRow = reinterpret_cast<double*>(mat->GetPagePtr(rb));
+                const std::complex<float>* row = flat + off + size_t(rb) * rxtx;
+                for (uint32_t i = 0; i < rxtx; ++i)
+                {
+                    outRow[i * 2] = row[i].real();
+                    outRow[i * 2 + 1] = row[i].imag();
+                }
+            }
+            off += uint64_t(numRb) * rxtx;
+        }
+    };
+    if (!gpu->readWaveSlabs(slabs, convert) || !sizeOk)
     {
         static uint64_t s_lost = 0;
         if (((++s_lost) % 100) == 1)
@@ -2047,24 +2072,9 @@ ThreeGppChannelModelWgpuMezzanine::MaterializeResidentHBatch(
         }
         return false;
     }
-    size_t off = 0;
-    for (size_t k = 0; k < targets.size(); ++k)
+    for (const void* k : keys)
     {
-        const uint32_t numRb = dims[k].first;
-        const uint32_t rxtx = dims[k].second;
-        auto* mat = const_cast<Complex3DVector*>(PeekPointer(targets[k]));
-        for (uint32_t rb = 0; rb < numRb; ++rb)
-        {
-            auto* outRow = reinterpret_cast<double*>(mat->GetPagePtr(rb));
-            const std::complex<float>* row = flat.data() + off + size_t(rb) * rxtx;
-            for (uint32_t i = 0; i < rxtx; ++i)
-            {
-                outRow[i * 2] = row[i].real();
-                outRow[i * 2 + 1] = row[i].imag();
-            }
-        }
-        off += size_t(numRb) * rxtx;
-        m_residentH.Erase(keys[k]);
+        m_residentH.Erase(k);
     }
     return true;
 }

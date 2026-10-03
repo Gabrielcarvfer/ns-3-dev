@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <string>
@@ -688,6 +689,16 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
     template <typename T>
     std::vector<T> mapReadBuffer(wgpu::Buffer& staging, uint64_t byteSize);
     bool mapReadBufferInto(wgpu::Buffer& staging, uint64_t byteSize, void* dst);
+    /**
+     * Map a staging buffer for reading and hand the mapped bytes to a consumer.
+     * @param staging the buffer to map
+     * @param byteSize bytes to map
+     * @param use called with the mapped bytes while the buffer is mapped
+     * @return false if the buffer could not be mapped
+     */
+    bool mapReadBufferWith(wgpu::Buffer& staging,
+                           uint64_t byteSize,
+                           const std::function<void(const void*)>& use);
     bool isDead();
     std::vector<ClusterParamsGpu> readClusterParams(uint32_t nSite, uint32_t nUT);
     std::vector<uint32_t> readCirNtaps();
@@ -1035,6 +1046,8 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
      */
     bool readWaveSlabs(const std::vector<SlabReadSpec>& slabs,
                        std::vector<std::complex<float>>& out) override;
+    bool readWaveSlabs(const std::vector<SlabReadSpec>& slabs,
+                       const SlabConsumer& consume) override;
 
     /**
      * Upload new long-term entries into the persistent GPU LT cache (M4).

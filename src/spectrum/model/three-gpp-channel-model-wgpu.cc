@@ -937,6 +937,17 @@ bool
 SlsChanWgpu::mapReadBufferInto(wgpu::Buffer& staging, uint64_t byteSize, void* dst)
 {
     SLS_PHASE_SCOPE("WGPU::MapReadBufferInto");
+    return mapReadBufferWith(staging, byteSize, [&](const void* mapped) {
+        SLS_PHASE_SCOPE("WGPU::MapReadBufferInto::Memcpy");
+        std::memcpy(dst, mapped, byteSize);
+    });
+}
+
+bool
+SlsChanWgpu::mapReadBufferWith(wgpu::Buffer& staging,
+                               uint64_t byteSize,
+                               const std::function<void(const void*)>& use)
+{
     MapCtx ctx;
 
 #ifdef WEBGPU_BACKEND_DAWN
@@ -993,8 +1004,7 @@ SlsChanWgpu::mapReadBufferInto(wgpu::Buffer& staging, uint64_t byteSize, void* d
     bool ok = false;
     if (mapped)
     {
-        SLS_PHASE_SCOPE("WGPU::MapReadBufferInto::Memcpy");
-        std::memcpy(dst, mapped, byteSize);
+        use(mapped);
         ok = true;
     }
     else
@@ -5234,6 +5244,43 @@ SlsChanWgpu::readWaveSlabs(const std::vector<SlabReadSpec>& slabs,
     waitIdle();
     out = mapReadBuffer<std::complex<float>>(dhSlabStagingBuf_, total);
     return out.size() * sizeof(std::complex<float>) == total;
+}
+
+bool
+SlsChanWgpu::readWaveSlabs(const std::vector<SlabReadSpec>& slabs, const SlabConsumer& consume)
+{
+    SLS_PHASE_SCOPE("WGPU::ReadWaveSlabsMapped");
+    uint64_t total = 0;
+    for (const auto& sl : slabs)
+    {
+        if (dhWaves_.count(sl.waveId) == 0)
+        {
+            return false;
+        }
+        total += sl.bytes;
+    }
+    if (total == 0)
+    {
+        return false;
+    }
+    if (!dhSlabStagingBuf_ || dhSlabStagingBuf_.getSize() < total)
+    {
+        dropBuffer(dhSlabStagingBuf_);
+        dhSlabStagingBuf_ = makeBuffer(total, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
+    }
+    auto enc = device_.createCommandEncoder(wgpu::Default);
+    uint64_t dst = 0;
+    for (const auto& sl : slabs)
+    {
+        enc.copyBufferToBuffer(dhWaves_[sl.waveId], sl.srcOffset, dhSlabStagingBuf_, dst, sl.bytes);
+        dst += sl.bytes;
+    }
+    queue_.submit(enc.finish(wgpu::Default));
+    waitIdle();
+    return mapReadBufferWith(dhSlabStagingBuf_, total, [&](const void* mapped) {
+        consume(static_cast<const std::complex<float>*>(mapped),
+                total / sizeof(std::complex<float>));
+    });
 }
 
 bool

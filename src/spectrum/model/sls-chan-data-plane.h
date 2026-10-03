@@ -10,6 +10,7 @@
 #include <array>
 #include <complex>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace ns3
@@ -231,6 +232,27 @@ class SlsChanDataPlane
      */
     virtual bool readWaveSlabs(const std::vector<SlabReadSpec>& slabs,
                                std::vector<std::complex<float>>& out) = 0;
+
+    /// Receives the concatenated slab payloads of a readback: data, element count.
+    using SlabConsumer = std::function<void(const std::complex<float>*, uint64_t)>;
+
+    /**
+     * Batched on-demand readback of resident H slabs, handed to a consumer
+     * without a host copy where the back-end can map them.
+     * @param slabs slabs to fetch (any evicted wave fails the whole call)
+     * @param consume receives the concatenated slab payloads in request order
+     * @return true on success
+     */
+    virtual bool readWaveSlabs(const std::vector<SlabReadSpec>& slabs, const SlabConsumer& consume)
+    {
+        std::vector<std::complex<float>> flat;
+        if (!readWaveSlabs(slabs, flat))
+        {
+            return false;
+        }
+        consume(flat.data(), flat.size());
+        return true;
+    }
 
     /**
      * Covariance batch fed from resident H waves (device-side assembly).
