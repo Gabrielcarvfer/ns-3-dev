@@ -1723,6 +1723,8 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     /// once only the pool holds it (GetReferenceCount()==1); the ring cursor
     /// amortizes the scan.
     mutable std::vector<Ptr<Complex3DVector>> m_matrixPool;
+    /// Most targets the cohort pool tracks, issued or free per shape.
+    static constexpr size_t kHIssuedCap = 262144;
     /// Cohort-sweep pool (MEZ_DH_POOL=2): issued targets awaiting release.
     mutable std::deque<Ptr<Complex3DVector>> m_hIssued;
     /// Per-dims freelists, keyed rows | cols<<16 | pages<<32.

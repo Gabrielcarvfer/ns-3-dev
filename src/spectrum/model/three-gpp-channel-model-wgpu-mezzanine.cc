@@ -1727,7 +1727,7 @@ ThreeGppChannelModelWgpuMezzanine::TryDeferSpectrumChannelMatrix(
     if (s_poolOn)
     {
         ++m_hIssuedSinceSweep;
-        if (m_hIssued.size() < 262144)
+        if (m_hIssued.size() < kHIssuedCap)
         {
             m_hIssued.push_back(h);
             hPooled = true;
@@ -2094,9 +2094,10 @@ ThreeGppChannelModelWgpuMezzanine::FlushDeferredSpec() const
         if (s_poolMode2 >= 2)
         {
             // =3: adaptive -- sweep about the number issued since the last
-            // sweep (bounded), i.e. the release rate; =2: the historical 4096.
+            // sweep, i.e. the release rate, so a large topology's queue does
+            // not fill and leave targets untracked; =2: the historical 4096.
             const size_t want =
-                (s_poolMode2 >= 3) ? std::clamp<size_t>(m_hIssuedSinceSweep, 64, 4096) : 4096;
+                (s_poolMode2 >= 3) ? std::max<size_t>(m_hIssuedSinceSweep, 64) : 4096;
             m_hIssuedSinceSweep = 0;
             const size_t sweep = std::min<size_t>(m_hIssued.size(), want);
             for (size_t i = 0; i < sweep; ++i)
@@ -2109,7 +2110,7 @@ ThreeGppChannelModelWgpuMezzanine::FlushDeferredSpec() const
                                              (uint64_t(cand->GetNumCols()) << 16) |
                                              (uint64_t(cand->GetNumPages()) << 32);
                     auto& fl = m_hFree[dimsKey];
-                    if (fl.size() < 8192)
+                    if (fl.size() < kHIssuedCap)
                     {
                         fl.push_back(cand);
                     }
