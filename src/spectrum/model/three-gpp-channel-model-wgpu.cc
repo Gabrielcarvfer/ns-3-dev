@@ -241,6 +241,7 @@ struct DeviceBundle
     wgpu::Instance instance;
     wgpu::Device device;
     uint64_t maxStorageBufferBindingSize;
+    uint64_t deviceLocalBytes; ///< largest device-local heap, 0 if unknown
 };
 
 static DeviceBundle
@@ -443,13 +444,37 @@ createDeviceImpl()
         wgpuInstanceRelease(instance);
         exit(1);
     }
+    uint64_t deviceLocalBytes = 0;
+#ifdef WEBGPU_BACKEND_DAWN
+    if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_AdapterPropertiesMemoryHeaps))
+    {
+        WGPUAdapterPropertiesMemoryHeaps heaps = WGPU_ADAPTER_PROPERTIES_MEMORY_HEAPS_INIT;
+        WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+        info.nextInChain = &heaps.chain;
+        if (wgpuAdapterGetInfo(adapter, &info) == WGPUStatus_Success)
+        {
+            for (size_t h = 0; h < heaps.heapCount; ++h)
+            {
+                if (heaps.heapInfo[h].properties & WGPUHeapProperty_DeviceLocal)
+                {
+                    deviceLocalBytes = std::max<uint64_t>(deviceLocalBytes, heaps.heapInfo[h].size);
+                }
+            }
+        }
+        wgpuAdapterInfoFreeMembers(info);
+        wgpuAdapterPropertiesMemoryHeapsFreeMembers(heaps);
+    }
+#endif
+    std::fprintf(stderr,
+                 "[three-gpp-channel-model-wgpu] device-local memory: %llu MB\n",
+                 (unsigned long long)(deviceLocalBytes >> 20));
     wgpu::Device dev(device);
     wgpu::Instance inst(instance);
     wgpuAdapterRelease(adapter);
     // Don't release the instance here -- its lifetime is tied to the
     // device callbacks. The wrapper takes ownership; it'll release on
     // its destructor.
-    return DeviceBundle{inst, dev, supported.maxStorageBufferBindingSize};
+    return DeviceBundle{inst, dev, supported.maxStorageBufferBindingSize, deviceLocalBytes};
 }
 
 // Share ONE dawn instance+device+queue across all SlsChanWgpu instances for the
@@ -4416,7 +4441,16 @@ SlsChanWgpu::WavePoolBudget()
     static const uint64_t budget = []() -> uint64_t {
         const char* e = std::getenv("MEZ_DH_POOL_MB");
         const long v = e ? std::atol(e) : 0;
-        return (v > 0 ? uint64_t(v) : 768ull) << 20;
+        if (v > 0)
+        {
+            return uint64_t(v) << 20;
+        }
+        // Receivers read back whatever an evicted wave still holds, so a pool
+        // the GPU can afford pays for itself; the gain levels off near 4 GB
+        // at 554 terminals.
+        constexpr uint64_t kMin = 768ull << 20;
+        constexpr uint64_t kMax = 4096ull << 20;
+        return std::clamp<uint64_t>(createDevice().deviceLocalBytes / 12, kMin, kMax);
     }();
     return budget;
 }
