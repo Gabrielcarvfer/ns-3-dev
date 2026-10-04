@@ -6703,6 +6703,8 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
     {
         SLS_PHASE_SCOPE("Mez::Populate");
         constexpr uint32_t numClusters_pop = SlsChanWgpu::kMatMaxPages;
+        Ptr<ParamsTable> dummyTable = Create<ParamsTable>();
+        dummyTable->m_cDS = 0.0;
         bucketDelaysFlat.assign(size_t(nBucketLinks) * numClusters_pop, 0.0f);
         bucketSpatialProj.assign(size_t(nBucketLinks) * numClusters_pop, 0.0);
         for (uint32_t bi = 0; bi < nBucketLinks; ++bi)
@@ -6744,8 +6746,7 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
             Ptr<MobilityModel> aMobOrdered = ctx.sMob;
             Ptr<MobilityModel> bMobOrdered = ctx.uMob;
 
-            params->m_nodeIds = std::make_pair(aMobOrdered->GetObject<Node>()->GetId(),
-                                               bMobOrdered->GetObject<Node>()->GetId());
+            params->m_nodeIds = std::make_pair(ctx.sNodeId, ctx.uNodeId);
             params->m_losCondition = lk.losInd ? ChannelCondition::LOS : ChannelCondition::NLOS;
             params->m_o2iCondition = ctx.condition->GetO2iCondition();
 
@@ -6878,6 +6879,18 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
                     }
                 }
             }
+            else if (prev == params)
+            {
+                // The set is rewritten in place and keeps its phases when their
+                // shape fits; a phase table is built row by row with one shape.
+                const auto& ph = params->m_clusterPhase;
+                if (ph.size() != cp.nCluster || ph.front().size() != cp.nRayPerCluster ||
+                    ph.back().size() != cp.nRayPerCluster || ph.front().front().size() != 4u ||
+                    ph.back().back().size() != 4u)
+                {
+                    zeroFill3D(params->m_clusterPhase, cp.nCluster, cp.nRayPerCluster, 4u);
+                }
+            }
             else if (prev && SameDims(prev->m_clusterPhase, cp.nCluster, cp.nRayPerCluster))
             {
                 params->m_clusterPhase = prev->m_clusterPhase;
@@ -6898,7 +6911,12 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
             // (r-1)/(r DS)}) up to one common constant, which the
             // normalization in GenerateClusterPowers cancels exactly.
             {
-                auto tbl = GetThreeGppTable(aMobOrdered, bMobOrdered, ctx.condition);
+                // r_tau and the cluster count depend on the scenario and the
+                // condition only, so the refresh's three tables serve every link.
+                const Ptr<const ParamsTable>& tbl =
+                    params->m_o2iCondition == ChannelCondition::O2I
+                        ? ws.tO2i
+                        : (params->m_losCondition == ChannelCondition::LOS ? ws.tLos : ws.tNlos);
                 // The host procedure A walks one shadowing term per cluster of
                 // the table, pruned clusters included, as the CPU model draws
                 // them; the pruned ones stay at zero.
@@ -6953,8 +6971,6 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
                 d += params->m_dis3D / 3e8;
             }
 
-            Ptr<ParamsTable> dummyTable = Create<ParamsTable>();
-            dummyTable->m_cDS = 0.0;
             FindStrongestClusters(params,
                                   dummyTable,
                                   &params->m_cluster1st,
