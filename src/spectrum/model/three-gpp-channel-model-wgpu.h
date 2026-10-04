@@ -223,9 +223,10 @@ struct LinkParamUniforms
     uint32_t updatePL, updateAllLSPs, updateLosState, updateOptionalPL;
     int32_t nX, nY;
     uint32_t nearestLsp; ///< 1 = nearest-pixel CRN sampling (independent LSP draws)
+    uint32_t sparse;     ///< 1 = the slots come from the link table (SlotDescGpu)
 };
 
-static_assert(sizeof(LinkParamUniforms) == 56, "LinkParamUniforms size mismatch with WGSL");
+static_assert(sizeof(LinkParamUniforms) == 60, "LinkParamUniforms size mismatch with WGSL");
 
 // Binding 9  -- sys_config (large-scale kernel)
 struct SystemLevelConfigGPU
@@ -418,6 +419,29 @@ struct DriftEntryGpu
 
 static_assert(sizeof(DriftEntryGpu) == 336, "DriftEntryGpu must match the WGSL stride");
 
+/// Marks a slot of the link table that holds no link (WGSL SLOT_DEAD).
+constexpr uint32_t kSlotDead = 0xFFFFFFFFu;
+/// Marks a site without a correlated random field (WGSL CRN_NONE).
+constexpr uint32_t kCrnNone = 0xFFFFFFFFu;
+
+/**
+ * One entry of the link table (WGSL SlotDesc). The large-scale, cluster and
+ * drift kernels index their per-link buffers by slot; the table says which
+ * site and terminal a slot holds, which correlated random field its
+ * large-scale parameters come from, and how its transmitter moves.
+ */
+struct SlotDescGpu
+{
+    uint32_t site{kSlotDead}; //!< cell index of the transmitter, kSlotDead for an empty slot
+    uint32_t ut{0};           //!< terminal index of the receiver
+    uint32_t crn{kCrnNone};   //!< random-field index of the site, kCrnNone to hash per link
+    uint32_t seed{0};         //!< per-link seed of the hashed large-scale draws
+    float txLoc[4]{};         //!< transmitter position; used when txLoc[3] > 0.5 (wraparound)
+    float vTx[4]{};           //!< transmitter velocity (m/s); zero for a base station
+};
+
+static_assert(sizeof(SlotDescGpu) == 48, "SlotDescGpu must match the WGSL stride");
+
 } // namespace slswgpu
 } // namespace ns3
 
@@ -431,6 +455,8 @@ using ns3::slswgpu::CellParamSS;
 using ns3::slswgpu::ClusterParamsGpu;
 using ns3::slswgpu::CmnLinkParamsGPU;
 using ns3::slswgpu::DriftEntryGpu;
+using ns3::slswgpu::kCrnNone;
+using ns3::slswgpu::kSlotDead;
 using ns3::slswgpu::LinkParams;
 using ns3::slswgpu::LinkParamsHdf5;
 using ns3::slswgpu::LinkParamUniforms;
@@ -438,6 +464,7 @@ using ns3::slswgpu::MAX_CLUSTERS;
 using ns3::slswgpu::MAX_RAYS;
 using ns3::slswgpu::RngState;
 using ns3::slswgpu::SimConfigGPU;
+using ns3::slswgpu::SlotDescGpu;
 using ns3::slswgpu::SmallScaleSimConfig;
 using ns3::slswgpu::SmallScaleSysConfig;
 using ns3::slswgpu::SsCmnParams;
@@ -472,21 +499,39 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
     void uploadCellParams(const std::vector<CellParam>& cells, uint32_t nSectorPerSite = 3);
     void uploadUtParams(const std::vector<UtParam>& uts);
 
+    /**
+     * Set the link table of the next refresh. With sparse = false the slots
+     * are the dense site x terminal grid (slot = site * nUT + ut) and the
+     * table is optional: it only carries per-link transmitter positions, which
+     * wraparound needs because a wrapped link's geometry is not a property of
+     * its cell; an empty table keeps every cell's own position. With sparse =
+     * true the table lists every slot, the kernels run over table.size()
+     * slots, and the per-link buffers keep their contents when they grow, so
+     * a slot keeps its realization while its link lives. Call BEFORE
+     * calLinkParam.
+     *
+     * @param table the slots
+     * @param sparse whether the table replaces the dense grid
+     */
+    void setSlotTable(const std::vector<SlotDescGpu>& table, bool sparse);
+
+    /**
+     * Set how many correlated random fields generateCRN draws. Zero (the
+     * default) draws one per site; a sparse table that sends some sites to
+     * the per-link hash sets the number of the others.
+     *
+     * @param n number of random-field sites, or 0 for one per site
+     */
+    void setCrnSiteCount(uint32_t n)
+    {
+        crnSiteCount_ = n;
+    }
+
     // Override the system-level config that calLinkParam would otherwise
     // lazily initialise to "UMa / formula LOS / no O2I". Pass force_los_*
     // as 1.0 to force LOS for that UT class, 0.0 to force NLOS, or
     // -1.0 to use the TR 38.901 LOS-probability formula. Call this
     // BEFORE calLinkParam; subsequent calls overwrite the buffer.
-    // Give the link-parameter kernel a transmitter position per link, laid out
-    // as link_params is (site * nUT + ue), four floats each: x, y, z and a flag
-    // that must be 1 for the entry to be used. Wraparound places a link's
-    // transmitter at a virtual, receiver-relative position, so the geometry of
-    // a link is not a property of its cell and cannot be carried by the cell
-    // parameters; without this the device evaluates the unwrapped layout while
-    // the host evaluates the wrapped one. Call BEFORE calLinkParam; passing an
-    // empty vector clears the override and restores the cell's own position.
-    void setLinkTxPositions(const std::vector<float>& xyzw);
-
     void setSystemLevelConfig(uint32_t scenario,
                               uint32_t enablePropagationDelay,
                               uint32_t o2iBldg,
@@ -1363,6 +1408,41 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
     /// @param buf the handle; empty on return
     void dropBuffer(wgpu::Buffer& buf);
     wgpu::Buffer makeBuffer(uint64_t size, wgpu::BufferUsage usage, const void* data = nullptr);
+
+    /**
+     * Grow a per-link buffer to at least size bytes. A sparse link table keeps
+     * a slot's realization across refreshes, so its state buffers keep their
+     * contents (the old bytes are copied to the front of the new buffer); the
+     * dense grid renumbers its slots when it grows, so there the buffer starts
+     * from init (or zeros).
+     *
+     * @param buf the buffer, replaced when it is smaller than size
+     * @param size required size in bytes
+     * @param usage usage of a new buffer (CopySrc and CopyDst are added)
+     * @param init contents of a new buffer, size bytes, or nullptr for zeros
+     * @return true when the buffer was replaced
+     */
+    bool growLinkBuffer(wgpu::Buffer& buf,
+                        uint64_t size,
+                        wgpu::BufferUsage usage,
+                        const void* init);
+
+    /**
+     * @param nSite number of sites of the dense grid
+     * @param nUT number of terminals of the dense grid
+     * @return number of slots the per-link kernels run over
+     */
+    uint32_t slotCount(uint32_t nSite, uint32_t nUT) const
+    {
+        return sparseSlots_ ? static_cast<uint32_t>(slotTableCount_) : nSite * nUT;
+    }
+
+    /// @return number of correlated random fields generateCRN draws
+    uint32_t crnSites() const
+    {
+        return crnSiteCount_ ? crnSiteCount_ : nSite_;
+    }
+
     void waitIdle();
 #ifdef WEBGPU_BACKEND_DAWN
     // Pump Dawn's event queue. Used inside busy-wait loops on
@@ -1387,8 +1467,10 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
     wgpu::ComputePipeline crnNormPipeline_;
 
     wgpu::Buffer cellParamsBuf_, utParamsBuf_;
-    wgpu::Buffer linkTxLocBuf_; //!< per-link transmitter position, see setLinkTxPositions
-    uint64_t linkTxLocCount_{0};
+    wgpu::Buffer slotTableBuf_;  //!< link table, see setSlotTable
+    uint64_t slotTableCount_{0}; //!< entries in slotTableBuf_ (0: one dummy entry)
+    bool sparseSlots_{false};    //!< the table replaces the dense grid
+    uint32_t crnSiteCount_{0};   //!< see setCrnSiteCount
     wgpu::Buffer sysConfigBuf_, simConfigBuf_, cmnLinkBuf_;
     wgpu::Buffer linkParamsBuf_, rngStatesBuf_, crnTempBuf_;
     // Combined CRN data + offsets buffer. The old 3+3 split blew past

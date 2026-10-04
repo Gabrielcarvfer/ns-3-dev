@@ -118,6 +118,38 @@ struct LinkParamUniforms {
     nearestLsp: u32,    // 1 = sample the nearest CRN pixel (independent LSP draws, no
                         // inter-UE consistency): bilinear mixing of 4 independent pixels
                         // would leave the marginal variance at ~0.44
+    sparse: u32,        // 1 = the slots come from slot_desc (dispatch (1, ceil(nUT/256)))
+}
+
+// One slot of the link table (SlotDescGpu). ids = (site, ut, crn, seed): the
+// cell and terminal of the link, the correlated random field of its site or
+// CRN_NONE to hash the large-scale draws per link from seed, and the seed.
+// txLoc.w > 0.5 marks a wrapped transmitter position; vTx is the velocity of a
+// transmitting terminal (zero for a base station).
+struct SlotDesc {
+    ids   : vec4<u32>,
+    txLoc : vec4<f32>,
+    vTx   : vec4<f32>,
+}
+const SLOT_DEAD : u32 = 0xFFFFFFFFu;
+const CRN_NONE  : u32 = 0xFFFFFFFFu;
+
+fn slot_hash(x: u32) -> u32 {
+    var h = x * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    return (h >> 22u) ^ h;
+}
+
+// Standard normal draw for column col of a link's large-scale parameters
+// (Box-Muller on two hashed uniforms): a link whose site has no correlated
+// random field draws its parameters independently, as the CPU model does
+// without inter-UE spatial consistency, and keeps them while the link lives.
+fn slot_normal(seed: u32, col: u32) -> f32 {
+    let a = slot_hash(seed ^ slot_hash(col * 2u + 1u));
+    let b = slot_hash(a ^ 0x9E3779B9u);
+    let u1 = (f32(a >> 8u) + 0.5) / 16777216.0;
+    let u2 = (f32(b >> 8u) + 0.5) / 16777216.0;
+    return sqrt(-2.0 * log(u1)) * cos(6.283185307179586 * u2);
 }
 
 // Uniforms for generateSingleCRNKernel
@@ -551,13 +583,18 @@ fn normalize_crn_kernel(@builtin(local_invocation_id) lid: vec3<u32>) {
 // Dawn enforces by default.
 @group(0) @binding(14)  var<storage, read>       crn_data:         array<f32>;
 @group(0) @binding(15)  var<storage, read>       crn_offsets:      array<u32>; // nSite*(8+7+7)
-// Per-link transmitter position, indexed like link_params (site*nUT + ue).
-// Wraparound gives a link a transmitter placed at a virtual, receiver-relative
-// position, so the geometry of a link is not a property of its cell alone and
-// cell_params cannot carry it. w > 0.5 marks an entry the host filled in; the
-// buffer is one dummy element when the host has nothing to say, and the cell's
-// own position is used, which is what every non-wraparound scenario wants.
-@group(0) @binding(16)  var<storage, read>       link_tx_loc:      array<vec4f>;
+// The link table, indexed like link_params. In the dense grid it only carries
+// per-link transmitter positions: wraparound gives a link a transmitter placed
+// at a virtual, receiver-relative position, so the geometry of a link is not a
+// property of its cell alone and cell_params cannot carry it. txLoc.w > 0.5
+// marks an entry the host filled in; the buffer is one dummy element when the
+// host has nothing to say, and the cell's own position is used. A sparse table
+// (link_uni.sparse) also names each slot's site, terminal and random field.
+@group(0) @binding(16)  var<storage, read>       slot_desc:        array<SlotDesc>;
+
+// Seed of the hashed large-scale draws of this invocation's link, 0 when the
+// link reads the correlated random fields.
+var<private> lsp_hash_seed: u32 = 0u;
 
 // Bilinear interpolation into the combined CRN buffer. `grid_idx` is
 // the index WITHIN that section's offsets table (0..nSite*8 for LOS,
@@ -565,6 +602,7 @@ fn normalize_crn_kernel(@builtin(local_invocation_id) lid: vec3<u32>) {
 // the correct slot in the concatenated `crn_offsets` array.
 fn lsp_at_loc_los(grid_idx: u32, x: f32, y: f32, n_x: i32, n_y: i32) -> f32 {
     let uni = link_uni;
+    if lsp_hash_seed != 0u { return slot_normal(lsp_hash_seed, grid_idx + 0u); }
     // LOS section starts at index 0 in crn_offsets.
     let base = crn_offsets[grid_idx];
     let nx = n_x; let ny = n_y;
@@ -591,6 +629,7 @@ fn lsp_at_loc_los(grid_idx: u32, x: f32, y: f32, n_x: i32, n_y: i32) -> f32 {
 
 fn lsp_at_loc_nlos(grid_idx: u32, x: f32, y: f32, n_x: i32, n_y: i32) -> f32 {
     let uni = link_uni;
+    if lsp_hash_seed != 0u { return slot_normal(lsp_hash_seed, grid_idx + 8u); }
     // NLOS section in crn_offsets starts at nSite*8.
     let base = crn_offsets[grid_idx + uni.nSite * 8u];
     let nx = n_x; let ny = n_y;
@@ -615,6 +654,7 @@ fn lsp_at_loc_nlos(grid_idx: u32, x: f32, y: f32, n_x: i32, n_y: i32) -> f32 {
 
 fn lsp_at_loc_o2i(grid_idx: u32, x: f32, y: f32, n_x: i32, n_y: i32) -> f32 {
     let uni = link_uni;
+    if lsp_hash_seed != 0u { return slot_normal(lsp_hash_seed, grid_idx + 15u); }
     // O2I section in crn_offsets starts at nSite*(8+7) = nSite*15.
     let base = crn_offsets[grid_idx + uni.nSite * 15u];
     let nx = n_x; let ny = n_y;
@@ -646,16 +686,29 @@ fn cal_link_param_kernel(
     @builtin(num_workgroups)     n_wg:   vec3<u32>,
 ) {
     let uni       = link_uni;
-    let site_idx  = wg_id.x;
-    let ue_idx    = wg_id.y * 256u + li_id.x;
+    var site_idx  = wg_id.x;
+    var ue_idx    = wg_id.y * 256u + li_id.x;
     if ue_idx >= uni.nUT { return; }
 
     let link_idx  = site_idx * uni.nUT + ue_idx;
+    // Random-field site of the link; a sparse table names it per slot.
+    var crn_site  = site_idx;
+    if uni.sparse != 0u {
+        let ids = slot_desc[link_idx].ids;
+        if ids.x == SLOT_DEAD { return; }
+        site_idx = ids.x;
+        ue_idx   = ids.y;
+        crn_site = ids.z;
+        if crn_site == CRN_NONE {
+            crn_site = 0u;
+            lsp_hash_seed = max(ids.w, 1u);
+        }
+    }
     let first_sec = site_idx * u32(uni.nSectorPerSite);   // sector-0 of this site
     var cell      = cell_params[first_sec];
     let ut        = ut_params[ue_idx];
-    if link_idx < arrayLength(&link_tx_loc) {
-        let tx = link_tx_loc[link_idx];
+    if link_idx < arrayLength(&slot_desc) {
+        let tx = slot_desc[link_idx].txLoc;
         if tx.w > 0.5 { cell.loc = vec3<f32>(tx.x, tx.y, tx.z); }
     }
 
@@ -730,7 +783,7 @@ fn cal_link_param_kernel(
         // read CRN-site-0, sites 3/4/5 share CRN-site-1, etc., and (b) had
         // the upper-third of sites reading uninitialised slots, producing
         // extreme cv[K_IDX] values that underflow K to 0 for ~5 % of links.
-        let true_site = site_idx;
+        let true_site = crn_site;
         let s7 = true_site * 7u;
         let s8 = true_site * 8u;
         let s6 = true_site * 6u;
@@ -1110,7 +1163,8 @@ struct DispatchUniforms {
     // sub-ranges and never reads these fields.
     cirNormDelayRegionBase : u32,
     cirNtapsRegionBase     : u32,
-    _pad0        : u32,
+    // 1 = cal_cluster_ray_kernel takes each slot's terminal from cray_slots.
+    sparseSlots  : u32,
 }
 
 // -- group 1: cal_cluster_ray_kernel --------------------------------------
@@ -1177,7 +1231,7 @@ struct DriftUniforms {
     nowSec : f32,
     nUT    : u32,
     nLinks : u32,
-    _p     : u32,
+    sparse : u32, // 1 = take each slot's terminal and transmitter velocity from cray_slots
     dcor   : vec4f, // per-cluster shadowing decorrelation distance (m): [LOS, NLOS, O2I, -]
 }
 @group(1) @binding(10) var<uniform>             cray_drift_uni : DriftUniforms;
@@ -1185,6 +1239,8 @@ struct DriftUniforms {
 // [dAOA 0..19 | dAOD 20..39 | dZOA 40..59 | dZOD 60..79], consumed on-device
 // by drift_packed_angles_all_kernel.
 @group(1) @binding(11) var<storage, read_write> cray_delta : array<f32>;
+// The link table (SlotDesc), see slot_desc.
+@group(1) @binding(12) var<storage, read> cray_slots : array<SlotDesc>;
 
 // -- group 2: generate_cir_kernel -----------------------------------------
 // Small uniform-layout struct holding ONLY the SsCmnParams fields the
@@ -1509,10 +1565,15 @@ fn cal_cluster_ray_kernel(
     @builtin(local_invocation_id) li: vec3<u32>
 ) {
     let site_idx = wg.x;
-    let ue_idx   = wg.y * 256u + li.x;
+    var ue_idx   = wg.y * 256u + li.x;
     if ue_idx >= cray_disp.nUT { return; }
 
     let link_idx = site_idx * cray_disp.nUT + ue_idx;
+    if cray_disp.sparseSlots != 0u {
+        let ids = cray_slots[link_idx].ids;
+        if ids.x == SLOT_DEAD { return; }
+        ue_idx = ids.y;
+    }
     // Spatial-consistency drift: preserve this link's realization (cluster
     // params, packed rays, RNG stream position) -- the host applies the
     // procedure-A update instead of a redraw.
@@ -1820,8 +1881,9 @@ fn cal_cluster_ray_kernel(
 // velocity rotation and the shared +-1 sign for NLOS, power recompute
 // (7.5-5/6) from the drifted delays with the ORIGINAL per-cluster shadowing,
 // strongest-2 re-selection. Writes the drifted cluster params in place, the
-// per-cluster angle deltas for the ray shift, and the new state. The BS is
-// static (tx velocity 0), as in the calibration scenarios.
+// per-cluster angle deltas for the ray shift, and the new state. A base station
+// is static (tx velocity 0); a transmitting terminal of a sparse link table
+// brings its velocity in cray_slots.
 // ---------------------------------------------------------------------------
 fn rotate_velocity(alpha: f32, beta: f32, gamma: f32, eta: f32, v: vec2f, xn: f32) -> vec2f {
     let sa = sin(alpha); let ca = cos(alpha);
@@ -1847,7 +1909,13 @@ fn drift_cluster_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nc = min(cray_buf_cluster[link].nCluster, 20u);
     if (nc == 0u) { return; }
     let lk  = cray_buf_link[link];
-    let ut  = cray_buf_ut[link % cray_drift_uni.nUT];
+    var ue  = link % cray_drift_uni.nUT;
+    var vTx = vec2f(0.0, 0.0);
+    if (cray_drift_uni.sparse != 0u) {
+        ue  = cray_slots[link].ids.y;
+        vTx = cray_slots[link].vTx.xy;
+    }
+    let ut  = cray_buf_ut[ue];
     let is_o2i  = u32(ut.outdoor_ind == 0u);
     let lsp_idx = select(select(1u, 0u, lk.losInd != 0u), 2u, is_o2i != 0u);
     // The LSP kernel re-evaluates lk.DS at every refresh (spatially correlated
@@ -1856,7 +1924,6 @@ fn drift_cluster_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let r_tau = cray_state[link].rTau;
     let DS_s  = max(cray_state[link].DS, 1e-30) * 1e-9;
     let vRx = vec2f(ut.velocity[0], ut.velocity[1]);
-    let vTx = vec2f(0.0, 0.0);
     let los = lk.losInd != 0u && is_o2i == 0u; // has a LOS ray
 
     // Per-cluster shadowing update (CPU UpdateClusterShadowingTerm): a

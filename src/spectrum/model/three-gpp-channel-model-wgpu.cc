@@ -691,6 +691,29 @@ SlsChanWgpu::makeBuffer(uint64_t size, wgpu::BufferUsage usage, const void* data
     return buf;
 }
 
+bool
+SlsChanWgpu::growLinkBuffer(wgpu::Buffer& buf,
+                            uint64_t size,
+                            wgpu::BufferUsage usage,
+                            const void* init)
+{
+    if (buf && buf.getSize() >= size)
+    {
+        return false;
+    }
+    wgpu::Buffer grown = makeBuffer(size, usage | WGPUBufferUsage_CopySrc, init);
+    if (buf && sparseSlots_)
+    {
+        wgpu::CommandEncoder enc = device_.createCommandEncoder(wgpu::Default);
+        ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
+        enc.copyBufferToBuffer(buf, 0, grown, 0, buf.getSize());
+        SubmitAndRelease(queue_, enc.finish(wgpu::Default));
+    }
+    dropBuffer(buf);
+    buf = grown;
+    return true;
+}
+
 // Shim: process queued GPU work. wgpu-native has `device.poll(wait,
 // submissionIdx)`; Dawn has `device.tick()` which is always
 // non-blocking. For Dawn we approximate "wait until idle" by calling
@@ -833,19 +856,30 @@ SlsChanWgpu::uploadUtParams(const std::vector<UtParam>& uts)
 }
 
 void
-SlsChanWgpu::setLinkTxPositions(const std::vector<float>& xyzw)
+SlsChanWgpu::setSlotTable(const std::vector<SlotDescGpu>& table, bool sparse)
 {
-    linkTxLocCount_ = xyzw.size() / 4;
-    dropBuffer(linkTxLocBuf_);
-    if (linkTxLocCount_ == 0)
+    sparseSlots_ = sparse;
+    slotTableCount_ = table.size();
+    if (table.empty())
     {
-        // A storage binding still needs a buffer, so keep one dummy element
-        // whose flag is 0: the kernel then falls back to the cell position.
-        static const float kNone[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        linkTxLocBuf_ = makeBuffer(sizeof(kNone), WGPUBufferUsage_Storage, kNone);
+        // A storage binding still needs a buffer, so keep one dead entry: the
+        // dense kernels then use the cell's own position.
+        static const SlotDescGpu kNone{};
+        if (!slotTableBuf_ || slotTableBuf_.getSize() < sizeof(kNone))
+        {
+            dropBuffer(slotTableBuf_);
+            slotTableBuf_ = makeBuffer(sizeof(kNone), WGPUBufferUsage_Storage);
+        }
+        queue_.writeBuffer(slotTableBuf_, 0, &kNone, sizeof(kNone));
         return;
     }
-    linkTxLocBuf_ = makeBuffer(xyzw.size() * sizeof(float), WGPUBufferUsage_Storage, xyzw.data());
+    const uint64_t bytes = table.size() * sizeof(SlotDescGpu);
+    if (!slotTableBuf_ || slotTableBuf_.getSize() < bytes)
+    {
+        dropBuffer(slotTableBuf_);
+        slotTableBuf_ = makeBuffer(bytes, WGPUBufferUsage_Storage);
+    }
+    queue_.writeBuffer(slotTableBuf_, 0, table.data(), bytes);
 }
 
 void
@@ -1111,8 +1145,9 @@ SlsChanWgpu::generateCRN(float maxX,
                          const float corrNlos[7],
                          const float corrO2i[7])
 {
+    const uint32_t nCrn = crnSites();
     SLS_LOG("[DEBUG] generateCRN: nSite=%u, maxX=%.1f, minX=%.1f, maxY=%.1f, minY=%.1f\n",
-            nSite_,
+            nCrn,
             maxX,
             minX,
             maxY,
@@ -1160,7 +1195,7 @@ SlsChanWgpu::generateCRN(float maxX,
     // is < 0.5 pixels.
     {
         const float crnTol = crnStep_ * 0.5f;
-        if (crnCacheValid_ && nSite_ == crnCacheNSite_ && corrKey == crnCacheCorrKey_ &&
+        if (crnCacheValid_ && nCrn == crnCacheNSite_ && corrKey == crnCacheCorrKey_ &&
             std::abs(maxX - crnCacheMaxX_) <= crnTol && std::abs(minX - crnCacheMinX_) <= crnTol &&
             std::abs(maxY - crnCacheMaxY_) <= crnTol && std::abs(minY - crnCacheMinY_) <= crnTol)
         {
@@ -1173,7 +1208,7 @@ SlsChanWgpu::generateCRN(float maxX,
     crnCacheMinX_ = minX;
     crnCacheMaxY_ = maxY;
     crnCacheMinY_ = minY;
-    crnCacheNSite_ = nSite_;
+    crnCacheNSite_ = nCrn;
     crnCacheCorrKey_ = corrKey;
     crnCacheValid_ = true;
     slsMemProbe("start-of-full-regen");
@@ -1219,7 +1254,7 @@ SlsChanWgpu::generateCRN(float maxX,
         // Total CRN payload is LOS(8) + NLOS(7) + O2I(7) = 22 floats/pixel/site.
         // The downstream "combined upload" guard rejects this whole thing if
         // it's bigger than the cap, so size for the combined total here.
-        const double bufScalar = double(nSite_) * 22.0 * 4.0;
+        const double bufScalar = double(nCrn) * 22.0 * 4.0;
         const double maxPixels = double(effectiveCapEarly) / bufScalar * 0.95;
         for (int iter = 0; iter < 10; ++iter)
         {
@@ -1260,9 +1295,9 @@ SlsChanWgpu::generateCRN(float maxX,
     nY_ = nY;
 
     const uint64_t gridSz = uint64_t(nX) * nY;
-    const uint64_t losBufSz = uint64_t(nSite_) * 8 * gridSz * sizeof(float);
-    const uint64_t nlosBufSz = uint64_t(nSite_) * 7 * gridSz * sizeof(float);
-    const uint64_t o2iBufSz = uint64_t(nSite_) * 7 * gridSz * sizeof(float);
+    const uint64_t losBufSz = uint64_t(nCrn) * 8 * gridSz * sizeof(float);
+    const uint64_t nlosBufSz = uint64_t(nCrn) * 7 * gridSz * sizeof(float);
+    const uint64_t o2iBufSz = uint64_t(nCrn) * 7 * gridSz * sizeof(float);
     SLS_LOG("[DEBUG] generateCRN: losBufSz=%llu, nlosBufSz=%llu, o2iBufSz=%llu\n",
             (unsigned long long)losBufSz,
             (unsigned long long)nlosBufSz,
@@ -1291,7 +1326,7 @@ SlsChanWgpu::generateCRN(float maxX,
                 (double)maxCrn / (1024.0 * 1024.0 * 1024.0),
                 (double)effectiveCap / (1024.0 * 1024.0 * 1024.0),
                 (double)m_maxGpuBuffer_ / (1024.0 * 1024.0 * 1024.0),
-                nSite_,
+                nCrn,
                 (unsigned long long)gridSz,
                 nX,
                 nY);
@@ -1650,8 +1685,8 @@ SlsChanWgpu::generateCRN(float maxX,
     crnLastNX_ = nX;
     crnLastNY_ = nY;
 
-    // LOS: nSite_ * 8 channels
-    for (uint32_t s = 0; s < nSite_; s++)
+    // LOS: nCrn * 8 channels
+    for (uint32_t s = 0; s < nCrn; s++)
     {
         for (uint32_t ch = 0; ch < 8; ch++)
         {
@@ -1666,8 +1701,8 @@ SlsChanWgpu::generateCRN(float maxX,
         }
     }
 
-    // NLOS: nSite_ * 7 channels
-    for (uint32_t s = 0; s < nSite_; s++)
+    // NLOS: nCrn * 7 channels
+    for (uint32_t s = 0; s < nCrn; s++)
     {
         for (uint32_t ch = 0; ch < 7; ch++)
         {
@@ -1683,8 +1718,8 @@ SlsChanWgpu::generateCRN(float maxX,
         }
     }
 
-    // O2I: nSite_ * 7 channels
-    for (uint32_t s = 0; s < nSite_; s++)
+    // O2I: nCrn * 7 channels
+    for (uint32_t s = 0; s < nCrn; s++)
     {
         for (uint32_t ch = 0; ch < 7; ch++)
         {
@@ -1709,11 +1744,11 @@ SlsChanWgpu::generateCRN(float maxX,
     if (needRebuild || gridChanged)
     {
         const uint32_t gs = uint32_t(nX) * uint32_t(nY);
-        const uint32_t losElems = nSite_ * 8u * gs;
-        const uint32_t nlosElems = nSite_ * 7u * gs;
-        const uint32_t losOffsetCount = nSite_ * 8u;
-        const uint32_t nlosOffsetCount = nSite_ * 7u;
-        const uint32_t o2iOffsetCount = nSite_ * 7u;
+        const uint32_t losElems = nCrn * 8u * gs;
+        const uint32_t nlosElems = nCrn * 7u * gs;
+        const uint32_t losOffsetCount = nCrn * 8u;
+        const uint32_t nlosOffsetCount = nCrn * 7u;
+        const uint32_t o2iOffsetCount = nCrn * 7u;
         const uint32_t totalOffsets = losOffsetCount + nlosOffsetCount + o2iOffsetCount;
         std::vector<uint32_t> combinedOffsets(totalOffsets);
         for (uint32_t i = 0; i < losOffsetCount; ++i)
@@ -1760,16 +1795,20 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
         uint32_t updatePL, updateAllLSPs, updateLos, updateOptionalPL;
         int32_t nX, nY;
         uint32_t nearestLsp;
+        uint32_t sparse;
     };
 
     nSite_ = nSite;
+    const uint32_t nSlots = slotCount(nSite, nUT);
 
+    // The kernel takes the random-field sections from nSite; a sparse table
+    // runs as one row of nSlots slots and names each slot's site itself.
     LinkParamUniforms uniData{maxX,
                               minX,
                               maxY,
                               minY,
-                              nSite,
-                              nUT,
+                              crnSites(),
+                              sparseSlots_ ? nSlots : nUT,
                               nSectorPerSite,
                               (uint32_t)updatePL,
                               (uint32_t)updateAllLSPs,
@@ -1777,7 +1816,8 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
                               (uint32_t)updateOptionalPL,
                               nX,
                               nY,
-                              independentLsp_ ? 1u : 0u};
+                              independentLsp_ ? 1u : 0u,
+                              sparseSlots_ ? 1u : 0u};
     wgpu::Buffer uniBuf = makeBuffer(sizeof(uniData), WGPUBufferUsage_Uniform, &uniData);
 
     // Cell buffer is one entry per (site, sector); WGSL kernel indexes it as
@@ -1786,8 +1826,8 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
     // the data and the kernel reads zeros for higher site indices.
     const uint64_t cellParamsSz = uint64_t(nSite) * uint64_t(nSectorPerSite) * sizeof(CellParam);
     const uint64_t utParamsSz = nUT * sizeof(UtParam);
-    const uint64_t linkParamsSz = uint64_t(nSite) * nUT * sizeof(LinkParams);
-    const uint64_t rngStatesSz = uint64_t(nSite) * nUT * sizeof(RngState);
+    const uint64_t linkParamsSz = uint64_t(nSlots) * sizeof(LinkParams);
+    const uint64_t rngStatesSz = uint64_t(nSlots) * sizeof(RngState);
 
     // Grow-on-demand (nSite*nUT-dependent): see the rngStatesBuf_ comment below.
     // linkParamsBuf_ holds no cross-call state (it is the per-dispatch LSP output),
@@ -1887,10 +1927,12 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
     // function of the linear (site,ut) index, so reseeding on growth reproduces
     // EXACTLY the state a fresh allocation at the larger grid would have had --
     // i.e. growth makes the prior small-grid use transparent to the larger grid.
+    // A sparse table keeps the streams of the slots it already holds (see
+    // growLinkBuffer); the new slots start from the same seeds.
     if (!rngStatesBuf_ || rngStatesBuf_.getSize() < rngStatesSz)
     {
-        std::vector<RngState> seeds(nSite * nUT);
-        for (uint32_t i = 0; i < nSite * nUT; ++i)
+        std::vector<RngState> seeds(nSlots);
+        for (uint32_t i = 0; i < nSlots; ++i)
         {
             // Link index mixed with the run seed (setSeed) so each RngRun
             // draws an independent realization; seed 0 reproduces the
@@ -1902,10 +1944,7 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
                         h * 2654435769u + 1,
                         h * 3266489917u + 1};
         }
-        dropBuffer(rngStatesBuf_);
-        rngStatesBuf_ = makeBuffer(rngStatesSz,
-                                   WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc,
-                                   seeds.data());
+        growLinkBuffer(rngStatesBuf_, rngStatesSz, WGPUBufferUsage_Storage, seeds.data());
     }
 
     if (!stagingBuf_ || stagingBuf_.getSize() < linkParamsSz)
@@ -1919,7 +1958,8 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
     // cal_link_param_kernel uses bindings 6-16 (11 entries: 1 uniform +
     // 10 storage). The combined crn_data + crn_offsets bindings replaced
     // the previous 3+3 split; binding 16 carries the per-link transmitter
-    // position that wraparound needs.
+    // position that wraparound needs and, for a sparse table, the slot's
+    // site and terminal.
     std::vector<wgpu::BindGroupEntry> entries(11, wgpu::Default);
     auto E = [&](int i, uint32_t binding, wgpu::Buffer buf, uint64_t size = WGPU_WHOLE_SIZE) {
         entries[i].binding = binding;
@@ -1932,13 +1972,14 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
             abort();
         }
     };
-    if (!linkTxLocBuf_)
+    if (!slotTableBuf_)
     {
-        setLinkTxPositions({});
+        setSlotTable({}, false);
     }
-    const uint64_t linkTxLocSz = (linkTxLocCount_ ? linkTxLocCount_ : 1ULL) * 4ULL * sizeof(float);
-    const uint64_t combinedCrnSz = uint64_t(nSite_) * 22ULL * uint64_t(nX_) * nY_ * sizeof(float);
-    const uint64_t combinedOffSz = uint64_t(nSite_) * 22ULL * sizeof(uint32_t);
+    const uint64_t slotTableSz = (slotTableCount_ ? slotTableCount_ : 1ULL) * sizeof(SlotDescGpu);
+    const uint64_t combinedCrnSz =
+        uint64_t(crnSites()) * 22ULL * uint64_t(nX_) * nY_ * sizeof(float);
+    const uint64_t combinedOffSz = uint64_t(crnSites()) * 22ULL * sizeof(uint32_t);
     E(0, 6, uniBuf, sizeof(uniData));
     E(1, 7, cellParamsBuf_, cellParamsSz);
     E(2, 8, utParamsBuf_, utParamsSz);
@@ -1949,7 +1990,7 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
     E(7, 13, rngStatesBuf_, rngStatesSz);
     E(8, 14, crnDataBuf_, combinedCrnSz);
     E(9, 15, crnOffsetsBuf_, combinedOffSz);
-    E(10, 16, linkTxLocBuf_, linkTxLocSz);
+    E(10, 16, slotTableBuf_, slotTableSz);
 
     wgpu::BindGroupDescriptor bgDesc = wgpu::Default;
     bgDesc.layout = bg0Layout;
@@ -1964,7 +2005,14 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
     ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
     pass.setPipeline(linkParamPipeline_);
     pass.setBindGroup(0u, bg0, (size_t)0, nullptr);
-    pass.dispatchWorkgroups(nSite, (nUT + 255u) / 256u, 1u);
+    if (sparseSlots_)
+    {
+        pass.dispatchWorkgroups(1u, (nSlots + 255u) / 256u, 1u);
+    }
+    else
+    {
+        pass.dispatchWorkgroups(nSite, (nUT + 255u) / 256u, 1u);
+    }
     pass.end();
     enc.copyBufferToBuffer(linkParamsBuf_, 0, stagingBuf_, 0, linkParamsSz);
     wgpu::CommandBufferDescriptor cbDesc = wgpu::Default;
@@ -2063,20 +2111,14 @@ SlsChanWgpu::calClusterRay(uint32_t nSite, uint32_t nUT, float nowSec)
                                       "(or backend can't compile it)");
     }
 
-    const uint64_t clusterSz = uint64_t(nSite) * nUT * sizeof(ClusterParamsGpu);
-    // Grow-on-demand (nSite*nUT-dependent): a prior smaller-grid caller (the
+    const uint32_t nSlots = slotCount(nSite, nUT);
+    const uint64_t clusterSz = uint64_t(nSlots) * sizeof(ClusterParamsGpu);
+    // Grow-on-demand (slot-count-dependent): a prior smaller-grid caller (the
     // chunked maxRSRP attachment sweep) would otherwise leave this output buffer
     // too small, and readAllClusterData's copyBufferToBuffer would then read past
-    // its end on the next, larger-grid dispatch (live traffic). No cross-call
-    // state to preserve here -- calClusterRay rewrites it every dispatch.
-    if (!clusterParamsBuf_ || clusterParamsBuf_.getSize() < clusterSz)
-    {
-        dropBuffer(clusterParamsBuf_);
-        clusterParamsBuf_ =
-            makeBuffer(clusterSz,
-                       WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc |
-                           WGPUBufferUsage_CopyDst); // CopyDst: writeClusterParams (drift)
-    }
+    // its end on the next, larger-grid dispatch (live traffic). A kept or drifted
+    // link reads its previous clusters from here, so a sparse table keeps them.
+    growLinkBuffer(clusterParamsBuf_, clusterSz, WGPUBufferUsage_Storage, nullptr);
 
     // Build dispatch uniform first -- it goes into the single bind group
     struct DispUni
@@ -2086,7 +2128,16 @@ SlsChanWgpu::calClusterRay(uint32_t nSite, uint32_t nUT, float nowSec)
         uint32_t _p0, _p1, _p2;
     };
 
-    DispUni du{nSite, nUT, 0u, nowSec, 1.0f, 0, 0, 0};
+    // The last word tells the kernel to take each slot's terminal from the
+    // link table; a sparse table runs as one row of nSlots slots.
+    DispUni du{sparseSlots_ ? 1u : nSite,
+               sparseSlots_ ? nSlots : nUT,
+               0u,
+               nowSec,
+               1.0f,
+               0,
+               0,
+               sparseSlots_ ? 1u : 0u};
     if (!ssDispatchBuf_)
     {
         dropBuffer(ssDispatchBuf_);
@@ -2097,16 +2148,8 @@ SlsChanWgpu::calClusterRay(uint32_t nSite, uint32_t nUT, float nowSec)
     // zero fill (valid = 0): a grown grid renumbers nothing here (indices are
     // stable per node), but any record beyond the old size starts invalid.
     {
-        const uint64_t stateSz = uint64_t(nSite) * nUT * 256u;
-        if (!driftStateBuf_ || driftStateBuf_.getSize() < stateSz)
-        {
-            std::vector<uint8_t> zeros(stateSz, 0);
-            dropBuffer(driftStateBuf_);
-            driftStateBuf_ = makeBuffer(stateSz,
-                                        WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst |
-                                            WGPUBufferUsage_CopySrc,
-                                        zeros.data());
-        }
+        const uint64_t stateSz = uint64_t(nSlots) * 256u;
+        growLinkBuffer(driftStateBuf_, stateSz, WGPUBufferUsage_Storage, nullptr);
     }
 
     // Pack 6 logically-separate per-link f32 arrays (xpr,
@@ -2133,22 +2176,19 @@ SlsChanWgpu::calClusterRay(uint32_t nSite, uint32_t nUT, float nowSec)
     (void)PACKED_OFF_AOD;
     (void)PACKED_OFF_ZOA;
     (void)PACKED_OFF_ZOD;
-    const uint64_t clusterOutputsSz = uint64_t(nSite) * nUT * PACKED_LINK_STRIDE * sizeof(float);
-    if (!clusterOutputsBuf_ || clusterOutputsBuf_.getSize() < clusterOutputsSz)
-    {
-        dropBuffer(clusterOutputsBuf_);
-        clusterOutputsBuf_ =
-            makeBuffer(clusterOutputsSz,
-                       WGPUBufferUsage_Uniform | WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
-    }
+    const uint64_t clusterOutputsSz = uint64_t(nSlots) * PACKED_LINK_STRIDE * sizeof(float);
+    growLinkBuffer(clusterOutputsBuf_,
+                   clusterOutputsSz,
+                   WGPUBufferUsage_Uniform | WGPUBufferUsage_Storage,
+                   nullptr);
 
     // Spatial-consistency skip mask (binding 7). When the caller didn't
     // upload a mask for this refresh, bind an all-zero buffer of the right
     // size so every link redraws (the pre-drift behavior).
-    const uint64_t skipBytes = uint64_t(nSite) * nUT * sizeof(uint32_t);
+    const uint64_t skipBytes = uint64_t(nSlots) * sizeof(uint32_t);
     if (!clusterSkipBuf_ || clusterSkipBuf_.getSize() < skipBytes)
     {
-        std::vector<uint32_t> zeros(size_t(nSite) * nUT, 0u);
+        std::vector<uint32_t> zeros(nSlots, 0u);
         dropBuffer(clusterSkipBuf_);
         clusterSkipBuf_ =
             makeBuffer(skipBytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, zeros.data());
@@ -2157,8 +2197,13 @@ SlsChanWgpu::calClusterRay(uint32_t nSite, uint32_t nUT, float nowSec)
     auto layout1 = clusterRayPipeline_.getBindGroupLayout(1);
     ScopedRelease<wgpu::BindGroupLayout> layout1Release(layout1);
     // Was 12 bindings (6 separate output arrays at bindings 6..11);
-    // packed into one at binding 6, plus the skip mask at 7 -> 8 entries.
-    std::vector<wgpu::BindGroupEntry> e0(9, wgpu::Default);
+    // packed into one at binding 6, plus the skip mask at 7, the drift state
+    // at 9 and the link table at 12.
+    if (!slotTableBuf_)
+    {
+        setSlotTable({}, false);
+    }
+    std::vector<wgpu::BindGroupEntry> e0(10, wgpu::Default);
     auto E = [](std::vector<wgpu::BindGroupEntry>& v,
                 int i,
                 uint32_t b,
@@ -2177,6 +2222,7 @@ SlsChanWgpu::calClusterRay(uint32_t nSite, uint32_t nUT, float nowSec)
     E(e0, 6, 6, clusterOutputsBuf_);                 // cray_packed_out
     E(e0, 7, 7, clusterSkipBuf_);                    // cray_skip
     E(e0, 8, 9, driftStateBuf_);                     // cray_state
+    E(e0, 9, 12, slotTableBuf_);                     // cray_slots
 
     wgpu::BindGroupDescriptor bgd1 = wgpu::Default;
     bgd1.layout = layout1;
@@ -2193,7 +2239,7 @@ SlsChanWgpu::calClusterRay(uint32_t nSite, uint32_t nUT, float nowSec)
     pass.setPipeline(clusterRayPipeline_);
     pass.setBindGroup(0u, bg0, (size_t)0, nullptr);
     pass.setBindGroup(1u, bg1, (size_t)0, nullptr);
-    pass.dispatchWorkgroups(nSite, (nUT + 255u) / 256u, 1u);
+    pass.dispatchWorkgroups(du.nSite, (du.nUT + 255u) / 256u, 1u);
     pass.end();
     assert(!isDead());
     SubmitAndRelease(queue_, enc.finish(wgpu::Default));
@@ -2333,7 +2379,7 @@ SlsChanWgpu::driftClustersGpu(float nowSec,
         driftAllPipeline_ = makePipeline("drift_packed_angles_all_kernel");
         assert(driftAllPipeline_ && "missing drift_packed_angles_all_kernel in WGSL");
     }
-    const uint32_t nLinks = nSite * nUT;
+    const uint32_t nLinks = slotCount(nSite, nUT);
     const uint64_t deltaBytes = uint64_t(nLinks) * 80u * sizeof(float);
     if (!driftDeltaBuf_ || driftDeltaBuf_.getSize() < deltaBytes)
     {
@@ -2346,7 +2392,7 @@ SlsChanWgpu::driftClustersGpu(float nowSec,
         float nowSec;
         uint32_t nUT, nLinks, _p;
         float dcor[4];
-    } du{nowSec, nUT, nLinks, 0u, {dcorLos, dcorNlos, dcorO2i, 0.0f}};
+    } du{nowSec, nUT, nLinks, sparseSlots_ ? 1u : 0u, {dcorLos, dcorNlos, dcorO2i, 0.0f}};
 
     if (!driftUniBuf_)
     {
@@ -2366,7 +2412,7 @@ SlsChanWgpu::driftClustersGpu(float nowSec,
         v.push_back(e);
     };
     // drift_cluster_kernel: link, ut, cmn (xi), cluster, rng, skip, state,
-    // uniform, delta. The entry list must match EXACTLY the bindings the
+    // uniform, delta, link table. The entry list must match EXACTLY the bindings the
     // kernel references: an extra or missing entry fails bind-group
     // validation and the pass is silently dropped (the audit then reads
     // back the undrifted realization).
@@ -2380,6 +2426,7 @@ SlsChanWgpu::driftClustersGpu(float nowSec,
     E(ea, 9, driftStateBuf_);
     E(ea, 10, driftUniBuf_);
     E(ea, 11, driftDeltaBuf_);
+    E(ea, 12, slotTableBuf_);
     wgpu::BindGroupDescriptor bda = wgpu::Default;
     wgpu::BindGroupLayout bgLayout1 = driftClusterPipeline_.getBindGroupLayout(1);
     ScopedRelease<wgpu::BindGroupLayout> bgLayout1Release(bgLayout1);

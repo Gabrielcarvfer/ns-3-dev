@@ -26,6 +26,9 @@ class ThreeGppGpuPrecodedCovarianceTest; // reads the resident channels
 class ThreeGppGpuSubWaveTest;            // lowers the sub-wave length
 class ThreeGppGpuGridResizeTest;         // reads the grid stamp
 class ThreeGppGpuHostUpdateShapeTest;    // reads the parameter tables
+class ThreeGppGpuSparseTableTest;        // switches the sparse link table on
+struct SparseTableFixture;               // switches the sparse link table on
+class ThreeGppGpuMovingTransmitterTest;  // switches the sparse link table on
 
 namespace ns3
 {
@@ -668,6 +671,18 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     struct LinkDescriptor;
 
     /**
+     * Give every link of a sparse refresh a slot of the device link table.
+     * A link keeps its slot while it is in the refresh, so its realization
+     * can be kept or drifted; a slot whose link left is reused by the next new
+     * link, which then draws afresh. Fills ws.nSlots, ws.slots and each
+     * link's lspReadIdx.
+     *
+     * @param ws The per-refresh workspace (links, cells, terminals built).
+     * @param terminalCells cell indices whose transmitter is a terminal.
+     */
+    void AssignSparseSlots(RefreshWorkspace& ws, const std::vector<bool>& terminalCells);
+
+    /**
      * Build the GPU RefreshWorkspace from an explicit list of link
      * descriptors (topology-agnostic core extracted from
      * CollectRefreshTopology).
@@ -1049,6 +1064,9 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     /// bucket the ray long-term kernel serves (tests compare against it); on
     /// by default without the channel hook, whose deliveries contract on the host
     bool m_hostMatrixAlways{false};
+    /// MEZ_GRID_ALL: links from a transmitting terminal ride the device too,
+    /// on a sparse link table (otherwise they take the host path).
+    bool m_gridAll{false};
     /// CUDA data plane (MEZ_BACKEND=aerial with MEZ_CUDA_PLANE=1, the
     /// default): the per-slot contract, covariance batch and pair sweep run
     /// on the device cu3gppchan generates into, fed from its CIR blocks.
@@ -1788,6 +1806,9 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     friend class ::ThreeGppGpuSubWaveTest;
     friend class ::ThreeGppGpuGridResizeTest;
     friend class ::ThreeGppGpuHostUpdateShapeTest;
+    friend class ::ThreeGppGpuSparseTableTest;
+    friend struct ::SparseTableFixture;
+    friend class ::ThreeGppGpuMovingTransmitterTest;
 
     /// Recycled deferred-H target matrices. Every request used to
     /// Create<Complex3DVector> (54 KB zero-init valarray) -- measured as the
@@ -2100,6 +2121,10 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     std::unordered_map<uint64_t, uint32_t> m_prevLspReadIdx;
     /// Grid dimensions (sites, terminals) the device buffers held at the last refresh.
     std::pair<uint32_t, uint32_t> m_prevGridDims{0, 0};
+    /// Sparse link table: slot of each (site node, terminal node) pair.
+    std::unordered_map<uint64_t, uint32_t> m_sparseSlotOf;
+    /// Sparse link table: pair held by each slot, kFreeSlot when none.
+    std::vector<uint64_t> m_sparseSlotKey;
     /// Matrix keys whose ns-3 ChannelMatrix VALUES have been materialised
     /// (float->double copied) at least once. Under MEZ_SKIP_MATCOPY the
     /// per-element matrix is only needed for the very first fill of each

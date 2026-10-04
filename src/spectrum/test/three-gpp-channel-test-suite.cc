@@ -7019,6 +7019,328 @@ ThreeGppGpuHostUpdateShapeTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * Shared fixture of the sparse link table tests: a UMa model whose transmitting
+ * terminals ride the device on the sparse link table, a 12-RB band and node
+ * builders. A terminal carries a NetDevice that is not a base station's, which
+ * is how the refresh tells a transmitting terminal from a device-free site.
+ */
+struct SparseTableFixture
+{
+    /**
+     * Build the model.
+     *
+     * @param conditions the channel condition model
+     */
+    explicit SparseTableFixture(Ptr<ChannelConditionModel> conditions)
+    {
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+        channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+        channel->m_gridAll = true;
+        spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+        spectrumLoss->SetChannelModel(channel);
+        spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+        spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+        spectrumLoss->SetChannelModelAttribute("UpdatePeriod", TimeValue(MilliSeconds(100)));
+        spectrumLoss->SetChannelModelAttribute("ChannelConditionModel", PointerValue(conditions));
+        Bands bands;
+        for (uint32_t rb = 0; rb < 12; ++rb)
+        {
+            BandInfo bi;
+            bi.fl = 4e9 + rb * 180e3;
+            bi.fc = bi.fl + 90e3;
+            bi.fh = bi.fl + 180e3;
+            bands.push_back(bi);
+        }
+        spectrumModel = Create<SpectrumModel>(bands);
+    }
+
+    /**
+     * @param rows antenna rows
+     * @param cols antenna columns
+     * @return a uniformly weighted planar array
+     */
+    static Ptr<PhasedArrayModel> MakeAntenna(uint32_t rows, uint32_t cols)
+    {
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        PhasedArrayModel::ComplexVector w(ant->GetNumElems());
+        for (size_t e = 0; e < ant->GetNumElems(); ++e)
+        {
+            w[e] = 1.0 / std::sqrt(double(ant->GetNumElems()));
+        }
+        ant->SetBeamformingVector(w);
+        return ant;
+    }
+
+    /**
+     * Put a mobility model on a new node.
+     *
+     * @param mob the mobility model
+     * @param terminal whether the node is a terminal (gets a NetDevice)
+     * @return mob
+     */
+    static Ptr<MobilityModel> Attach(Ptr<MobilityModel> mob, bool terminal)
+    {
+        auto node = CreateObject<Node>();
+        node->AggregateObject(mob);
+        if (terminal)
+        {
+            node->AddDevice(CreateObject<SimpleNetDevice>());
+        }
+        return mob;
+    }
+
+    /**
+     * Evaluate the received PSD of every link once.
+     *
+     * @param specs the links
+     */
+    void Evaluate(const std::vector<MatrixBasedChannelModel::LinkSpec>& specs)
+    {
+        for (const auto& spec : specs)
+        {
+            auto params = Create<SpectrumSignalParameters>();
+            params->psd = Create<SpectrumValue>(spectrumModel);
+            (*params->psd) = 1.0;
+            spectrumLoss->CalcRxPowerSpectralDensity(params,
+                                                     spec.a,
+                                                     spec.b,
+                                                     spec.aAntenna,
+                                                     spec.bAntenna,
+                                                     spec.aAntenna->GetBeamformingVector(),
+                                                     spec.bAntenna->GetBeamformingVector());
+        }
+    }
+
+    /**
+     * @param spec a link
+     * @return the link's channel parameters, or nullptr
+     */
+    Ptr<const ThreeGppChannelModel::ThreeGppChannelParams> Params(
+        const MatrixBasedChannelModel::LinkSpec& spec) const
+    {
+        return DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+            channel->GetParams(spec.a, spec.b));
+    }
+
+    Ptr<ThreeGppChannelModelWgpuMezzanine> channel;         ///< the model
+    Ptr<ThreeGppSpectrumPropagationLossModel> spectrumLoss; ///< its spectrum model
+    Ptr<SpectrumModel> spectrumModel;                       ///< the band
+};
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * A terminal that starts transmitting, or joins, adds links to the sparse link
+ * table without moving the links already on it, so links whose endpoints did
+ * not move keep their realization. On the dense site x terminal grid the new
+ * node resized the grid and every link redrew.
+ */
+class ThreeGppGpuSparseTableTest : public TestCase
+{
+  public:
+    ThreeGppGpuSparseTableTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuSparseTableTest::ThreeGppGpuSparseTableTest()
+    : TestCase("A terminal joining the sparse link table keeps the links already on it")
+{
+}
+
+void
+ThreeGppGpuSparseTableTest::DoRun()
+{
+    SparseTableFixture f(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+        "LinkO2iConditionToAntennaHeight",
+        BooleanValue(true)));
+
+    auto site = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), false);
+    site->SetPosition(Vector(0.0, 0.0, 25.0));
+    auto siteAnt = SparseTableFixture::MakeAntenna(2, 2);
+    auto makeTerminal = [](double angle) {
+        auto still = CreateObject<StaticFadingTerminalMobility>();
+        still->SetPosition(Vector(60.0 * std::cos(angle), 60.0 * std::sin(angle), 1.5));
+        still->SetFadingVelocity(Vector(0.8333, 0.0, 0.0));
+        return SparseTableFixture::Attach(still, true);
+    };
+    std::vector<Ptr<MobilityModel>> terms;
+    std::vector<Ptr<PhasedArrayModel>> termAnts;
+    for (uint32_t u = 0; u < 5; ++u)
+    {
+        terms.push_back(makeTerminal(2.0 * M_PI * u / 5));
+        termAnts.push_back(SparseTableFixture::MakeAntenna(1, 2));
+    }
+    // The site serves the first four terminals and terminal 0 transmits to
+    // terminal 1; the fifth terminal and its links join later.
+    std::vector<MatrixBasedChannelModel::LinkSpec> first;
+    for (uint32_t u = 0; u < 4; ++u)
+    {
+        first.push_back({site, terms[u], siteAnt, termAnts[u]});
+    }
+    first.push_back({terms[0], terms[1], termAnts[0], termAnts[1]});
+    auto all = first;
+    all.push_back({site, terms[4], siteAnt, termAnts[4]});
+    all.push_back({terms[0], terms[4], termAnts[0], termAnts[4]});
+
+    using Snapshot = std::pair<std::vector<double>, std::vector<double>>;
+    auto snapshot = [&]() {
+        std::vector<Snapshot> out;
+        for (const auto& spec : first)
+        {
+            auto params = f.Params(spec);
+            out.emplace_back(params ? params->m_delay : std::vector<double>{},
+                             params ? params->m_clusterPower : std::vector<double>{});
+        }
+        return out;
+    };
+
+    std::vector<Snapshot> before;
+    std::vector<Snapshot> after;
+    Time joinGen;
+    bool joinedHasClusters = false;
+    Simulator::Schedule(MilliSeconds(10), [&]() { f.channel->PrepareLinks(first); });
+    for (uint32_t ms = 10; ms <= 30; ms += 10)
+    {
+        Simulator::Schedule(MilliSeconds(ms) + MicroSeconds(1), [&]() {
+            f.Evaluate(first);
+            f.channel->EnsureBatchFresh();
+            f.Evaluate(first);
+            before = snapshot();
+        });
+    }
+    Simulator::Schedule(MilliSeconds(35), [&]() {
+        f.channel->PrepareLinks(all);
+        f.channel->EnsureBatchFresh();
+        joinGen = f.channel->m_rayGridGen;
+        after = snapshot();
+        auto joined = f.Params(all.back());
+        joinedHasClusters = joined && joined->m_reducedClusterNumber > 0;
+    });
+    Simulator::Stop(MilliSeconds(50));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_EQ(joinGen, MilliSeconds(35), "the joining terminal did not refresh");
+    NS_TEST_EXPECT_MSG_EQ(joinedHasClusters, true, "the joining terminal's link has no clusters");
+    NS_TEST_ASSERT_MSG_EQ(before.size(), first.size(), "the first links were not evaluated");
+    for (size_t l = 0; l < first.size(); ++l)
+    {
+        NS_TEST_ASSERT_MSG_EQ(before[l].first.empty(), false, "no parameters for link " << l);
+        NS_TEST_EXPECT_MSG_EQ((before[l] == after[l]),
+                              true,
+                              "link " << l << " was redrawn when a terminal joined");
+    }
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * The device drift of a terminal-to-terminal link follows the transmitter's
+ * motion, as the host procedure A does. The drift took every transmitter for a
+ * static base station, so a link whose receiver stood still did not drift at
+ * all.
+ */
+class ThreeGppGpuMovingTransmitterTest : public TestCase
+{
+  public:
+    ThreeGppGpuMovingTransmitterTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuMovingTransmitterTest::ThreeGppGpuMovingTransmitterTest()
+    : TestCase("The device drift of a terminal-to-terminal link follows the transmitter")
+{
+}
+
+void
+ThreeGppGpuMovingTransmitterTest::DoRun()
+{
+    // LOS keeps the angle update free of the per-cluster sign the device draws
+    // on its own, so the host update below is the device's exact reference.
+    SparseTableFixture f(CreateObject<AlwaysLosChannelConditionModel>());
+
+    // The transmitter is created first, so it is the first endpoint of the
+    // parameters, as the device draws them.
+    auto walking = CreateObject<ConstantVelocityMobilityModel>();
+    walking->SetPosition(Vector(0.0, 0.0, 1.5));
+    walking->SetVelocity(Vector(0.8333, 0.0, 0.0));
+    auto tx = SparseTableFixture::Attach(walking, true);
+    auto rx = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), true);
+    rx->SetPosition(Vector(40.0, 30.0, 1.5));
+    const std::vector<MatrixBasedChannelModel::LinkSpec> specs{
+        {tx, rx, SparseTableFixture::MakeAntenna(1, 2), SparseTableFixture::MakeAntenna(1, 2)}};
+
+    // At every refresh after the first, the host procedure A runs on a copy of
+    // the previous realization at the same instant, and the device's drifted
+    // delays are compared with it.
+    Time lastGen = Seconds(-1);
+    Ptr<ThreeGppChannelModel::ThreeGppChannelParams> previous;
+    std::vector<double> before;
+    std::vector<double> host;
+    std::vector<double> device;
+    uint32_t clusters = 0;
+    Simulator::Schedule(MilliSeconds(10), [&]() { f.channel->PrepareLinks(specs); });
+    for (uint32_t ms = 10; ms <= 250; ms += 10)
+    {
+        Simulator::Schedule(MilliSeconds(ms) + MicroSeconds(1), [&]() {
+            f.Evaluate(specs);
+            f.channel->EnsureBatchFresh();
+            f.Evaluate(specs);
+            auto params = f.Params(specs.front());
+            if (!params || f.channel->m_rayGridGen == lastGen)
+            {
+                return;
+            }
+            lastGen = f.channel->m_rayGridGen;
+            if (previous && device.empty())
+            {
+                before = previous->m_delay;
+                clusters = previous->m_reducedClusterNumber;
+                f.channel->UpdateChannelParameters(
+                    previous,
+                    f.channel->m_channelConditionModel->GetChannelCondition(tx, rx),
+                    tx,
+                    rx);
+                host = previous->m_delay;
+                device = params->m_delay;
+            }
+            previous = Create<ThreeGppChannelModel::ThreeGppChannelParams>(*params);
+        });
+    }
+    Simulator::Stop(MilliSeconds(260));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_EQ(device.empty(), false, "no drifting refresh ran");
+    NS_TEST_ASSERT_MSG_EQ(device.size(), host.size(), "the drift changed the number of clusters");
+    // The sub-cluster entries the strongest clusters append after the first
+    // m_reducedClusterNumber are rebuilt from the drifted clusters, not drifted.
+    NS_TEST_ASSERT_MSG_GT(clusters, 0, "the realization has no clusters");
+    double change = 0.0;
+    double error = 0.0;
+    for (size_t c = 0; c < clusters; ++c)
+    {
+        change = std::max(change, std::abs(host[c] - before[c]));
+        error = std::max(error, std::abs(host[c] - device[c]));
+    }
+    NS_TEST_ASSERT_MSG_GT(change, 0.0, "the host update did not move the delays");
+    NS_TEST_EXPECT_MSG_LT(error,
+                          0.1 * change,
+                          "the device drift differs from the host update (largest host change "
+                              << change * 1e9 << " ns)");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * Without the channel hook every delivery contracts the host matrix, so a
  * refresh reads all matrices back at once; with the hook they stay on the
  * device. The hook-less drop-in path used to read each matrix back on demand,
@@ -9207,6 +9529,8 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuStaticTerminalTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuGridResizeTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuHostUpdateShapeTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuSparseTableTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuMovingTransmitterTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuHostMatrixWithoutHookTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMatrixRegistrationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuOnDemandHostMatrixTest(), TestCase::Duration::QUICK);

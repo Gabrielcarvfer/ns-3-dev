@@ -149,6 +149,8 @@ static constexpr size_t kMaxMimoFakeEntries = 0;
 /// Endpoint displacement below which a link did not move [m], as in the
 /// base model's ChannelUpdateNeeded.
 static constexpr double kNoDisplacementEpsMeters = 1e-6;
+/// m_sparseSlotKey entry of a slot that holds no link.
+static constexpr uint64_t kFreeSlot = std::numeric_limits<uint64_t>::max();
 
 // Lifecycle counters (MEZ_LIFECYCLE=1): diagnose whether the mezzanine (and thus
 // its dawn context) is actually destroyed between Simulator runs. If ctor >> dtor,
@@ -231,6 +233,10 @@ ThreeGppChannelModelWgpuMezzanine::ThreeGppChannelModelWgpuMezzanine()
     if (const char* e = std::getenv("MEZ_HOST_MATRIX"))
     {
         m_hostMatrixAlways = (e[0] == '1');
+    }
+    if (const char* e = std::getenv("MEZ_GRID_ALL"))
+    {
+        m_gridAll = (e[0] == '1');
     }
     ++g_mezCtorCount;
     if (g_mezLifecycleLog)
@@ -3524,6 +3530,15 @@ struct ThreeGppChannelModelWgpuMezzanine::RefreshWorkspace
     std::map<std::pair<uint32_t, uint32_t>, std::vector<size_t>> bucketMap;
     uint32_t nSite{0};
     uint32_t nUt{0};
+    /// The links ride a sparse link table (slots) instead of the dense
+    /// nSite x nUt grid; set by CollectRefreshTopology for MEZ_GRID_ALL.
+    bool sparse{false};
+    /// Slots the per-link kernels run over (nSite * nUt for the dense grid).
+    uint32_t nSlots{0};
+    /// Sites that have a correlated random field (sparse table only).
+    uint32_t nCrnSites{0};
+    /// The sparse link table (AssignSparseSlots).
+    std::vector<SlotDescGpu> slots;
     uint32_t globalBsAnt{0};
     uint32_t globalUeAnt{0};
     /// CRN grid bounds (+margin), consumed by RunLspPipeline and the
@@ -3633,6 +3648,8 @@ struct ThreeGppChannelModelWgpuMezzanine::LinkDescriptor
     /// See RuntimeLinkCtx::sLocPerLink.
     Vector sLocPerLink{};
     bool sLocPerLinkValid{false};
+    /// The transmitter is a terminal (a terminal-to-terminal link).
+    bool sIsTerminal{false};
 };
 
 void
@@ -3677,6 +3694,8 @@ ThreeGppChannelModelWgpuMezzanine::BuildWorkspaceFromDescriptors(
     std::unordered_map<uint32_t, NodeInfo> nodeInfoById;
     std::unordered_map<uint32_t, PanelInfo> panelInfoByAntId;
     std::unordered_map<uint32_t, SiteRec> siteByNodeId;
+    // Cells whose transmitter is a terminal (no correlated random field).
+    std::vector<bool> terminalCells;
     std::unordered_map<uint32_t, UtRec> utByNodeId;
 
     auto& cells = ws.cells;
@@ -4140,6 +4159,14 @@ ThreeGppChannelModelWgpuMezzanine::BuildWorkspaceFromDescriptors(
         const NodeInfo& uNodeInfo = buildNodeInfo(rxNodeId, d.uMob);
 
         const SiteRec& site = getOrCreateSite(txNodeId, txAntId, d.sMob);
+        if (d.sIsTerminal)
+        {
+            if (terminalCells.size() <= site.cellIdx)
+            {
+                terminalCells.resize(site.cellIdx + 1, false);
+            }
+            terminalCells[site.cellIdx] = true;
+        }
         const UtRec& ut = getOrCreateUt(rxNodeId, rxAntId, d.condition, d.uVelocity, d.uMob);
 
         const PanelInfo& bsPanel = buildPanelInfo(txAntId, true);
@@ -4433,9 +4460,18 @@ ThreeGppChannelModelWgpuMezzanine::BuildWorkspaceFromDescriptors(
     ws.nUt = static_cast<uint32_t>(uts.size());
 
     // Assign lspReadIdx for ALL runtimeLinks (used by cluster kernel indexing).
-    for (auto& ctx : runtimeLinks)
+    if (ws.sparse)
     {
-        ctx.lspReadIdx = ctx.cid * ws.nUt + ctx.uid;
+        terminalCells.resize(ws.nSite, false);
+        AssignSparseSlots(ws, terminalCells);
+    }
+    else
+    {
+        ws.nSlots = ws.nSite * ws.nUt;
+        for (auto& ctx : runtimeLinks)
+        {
+            ctx.lspReadIdx = ctx.cid * ws.nUt + ctx.uid;
+        }
     }
 
     // CRN grid bounds with a margin around the node positions seen above.
@@ -4512,18 +4548,12 @@ ThreeGppChannelModelWgpuMezzanine::CollectRefreshTopology(RefreshWorkspace& ws)
         // statistics for the link as the host would. The Aerial plane models
         // one base-station panel and one terminal panel only, so it keeps the
         // base-station-to-terminal links alone.
-        // A transmitting terminal as a site of its own (MEZ_GRID_ALL=1) is
-        // exact too, but the dense site x terminal grid then holds every
-        // terminal pair: its packed ray table and the per-site correlated
-        // random fields outgrow one storage binding at a few hundred nodes.
-        // Until the grid enumerates links sparsely, terminal-to-terminal links
-        // take the host path.
-        static const bool s_gridAll = []() {
-            const char* e = std::getenv("MEZ_GRID_ALL");
-            return e && e[0] == '1';
-        }();
+        // A transmitting terminal rides the device as a site of its own when
+        // MEZ_GRID_ALL=1; its links go on a sparse link table (see
+        // AssignSparseSlots). Otherwise terminal-to-terminal links take the
+        // host path.
         const bool rxIsBs = nodeIsBs(rxNodeId);
-        if (!nodeIsBs(txNodeId) ? !s_gridAll || m_useAerialBackend : rxIsBs && m_useAerialBackend)
+        if (!nodeIsBs(txNodeId) ? !m_gridAll || m_useAerialBackend : rxIsBs && m_useAerialBackend)
         {
             continue;
         }
@@ -4562,6 +4592,7 @@ ThreeGppChannelModelWgpuMezzanine::CollectRefreshTopology(RefreshWorkspace& ws)
         d.uMob = uMob;
         d.sAnt = sAntIt->second;
         d.uAnt = uAntIt->second;
+        d.sIsTerminal = !nodeIsBs(txNodeId);
         d.condition = m_channelConditionModel->GetChannelCondition(sMob, uMob);
         d.uVelocity = paramsSameDirection ? params->m_rxSpeed : params->m_txSpeed;
         // Under wraparound the model hands the channel a copy of the
@@ -4615,7 +4646,114 @@ ThreeGppChannelModelWgpuMezzanine::CollectRefreshTopology(RefreshWorkspace& ws)
         descriptors.push_back(std::move(d));
     }
 
+    // Terminal pairs leave most of a dense site x terminal grid empty and grow
+    // it with every terminal that starts transmitting, so they ride a sparse
+    // link table instead.
+    ws.sparse = m_gridAll && !m_useAerialBackend;
     return BuildWorkspaceFromDescriptors(ws, descriptors);
+}
+
+void
+ThreeGppChannelModelWgpuMezzanine::AssignSparseSlots(RefreshWorkspace& ws,
+                                                     const std::vector<bool>& terminalCells)
+{
+    auto pairKey = [](const RuntimeLinkCtx& ctx) {
+        return (static_cast<uint64_t>(ctx.sNodeId) << 32) | ctx.uNodeId;
+    };
+    std::unordered_set<uint64_t> live;
+    live.reserve(ws.runtimeLinks.size());
+    for (const auto& ctx : ws.runtimeLinks)
+    {
+        live.insert(pairKey(ctx));
+    }
+    for (auto it = m_sparseSlotOf.begin(); it != m_sparseSlotOf.end();)
+    {
+        if (live.contains(it->first))
+        {
+            ++it;
+            continue;
+        }
+        m_sparseSlotKey[it->second] = kFreeSlot;
+        it = m_sparseSlotOf.erase(it);
+    }
+    std::vector<uint32_t> freeSlots;
+    for (uint32_t i = 0; i < m_sparseSlotKey.size(); ++i)
+    {
+        if (m_sparseSlotKey[i] == kFreeSlot)
+        {
+            freeSlots.push_back(i);
+        }
+    }
+    auto nextFree = freeSlots.begin();
+    // runtimeLinks is ordered by (site node, terminal node), so new links take
+    // the free slots in a reproducible order.
+    for (auto& ctx : ws.runtimeLinks)
+    {
+        const uint64_t key = pairKey(ctx);
+        auto [it, inserted] = m_sparseSlotOf.emplace(key, 0u);
+        if (inserted)
+        {
+            if (nextFree != freeSlots.end())
+            {
+                it->second = *nextFree++;
+            }
+            else
+            {
+                it->second = static_cast<uint32_t>(m_sparseSlotKey.size());
+                m_sparseSlotKey.push_back(kFreeSlot);
+            }
+            m_sparseSlotKey[it->second] = key;
+        }
+        ctx.lspReadIdx = it->second;
+    }
+
+    // Grow the table in steps, so the device buffers are not reallocated (and
+    // copied) for every terminal that starts transmitting.
+    constexpr uint32_t kSlotStep = 1024;
+    const auto used = static_cast<uint32_t>(m_sparseSlotKey.size());
+    ws.nSlots = std::max<uint32_t>(kSlotStep, (used + kSlotStep - 1) / kSlotStep * kSlotStep);
+
+    // A base station draws its large-scale parameters from the correlated
+    // random fields of its site; a transmitting terminal has none, and its
+    // links draw them per link (see slot_normal), as the CPU model does
+    // without inter-UE spatial consistency.
+    std::vector<uint32_t> crnOf(ws.nSite, kCrnNone);
+    ws.nCrnSites = 0;
+    for (uint32_t c = 0; c < ws.nSite; ++c)
+    {
+        if (!terminalCells[c])
+        {
+            crnOf[c] = ws.nCrnSites++;
+        }
+    }
+
+    const uint64_t runMix =
+        (static_cast<uint64_t>(RngSeedManager::GetSeed()) << 32) ^ RngSeedManager::GetRun();
+    ws.slots.assign(ws.nSlots, SlotDescGpu{});
+    for (const auto& ctx : ws.runtimeLinks)
+    {
+        SlotDescGpu& sd = ws.slots[ctx.lspReadIdx];
+        sd.site = ctx.cid;
+        sd.ut = ctx.uid;
+        sd.crn = crnOf[ctx.cid];
+        uint64_t h = (pairKey(ctx) ^ (runMix * 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 31;
+        sd.seed = static_cast<uint32_t>(h ^ (h >> 32)) | 1u;
+        if (ctx.sLocPerLinkValid)
+        {
+            sd.txLoc[0] = static_cast<float>(ctx.sLocPerLink.x);
+            sd.txLoc[1] = static_cast<float>(ctx.sLocPerLink.y);
+            sd.txLoc[2] = static_cast<float>(ctx.sLocPerLink.z);
+            sd.txLoc[3] = 1.0f;
+        }
+        if (terminalCells[ctx.cid] && ctx.sMob)
+        {
+            const Vector v = ctx.sMob->GetVelocity();
+            sd.vTx[0] = static_cast<float>(v.x);
+            sd.vTx[1] = static_cast<float>(v.y);
+            sd.vTx[2] = static_cast<float>(v.z);
+        }
+    }
 }
 
 bool
@@ -4889,6 +5027,7 @@ ThreeGppChannelModelWgpuMezzanine::RunLspPipeline(RefreshWorkspace& ws)
         std::fill(std::begin(corrNlos), std::end(corrNlos), 0.0f);
         std::fill(std::begin(corrO2i), std::end(corrO2i), 0.0f);
     }
+    gpu->setCrnSiteCount(ws.sparse ? std::max<uint32_t>(ws.nCrnSites, 1u) : 0u);
     mezPrintMem("pre-CRN");
     {
         SLS_PHASE_SCOPE("Mez::GenerateCRN");
@@ -4910,7 +5049,7 @@ ThreeGppChannelModelWgpuMezzanine::RunLspPipeline(RefreshWorkspace& ws)
         }();
         if (losSync)
         {
-            std::vector<uint32_t> losInd(size_t(nSite) * nUt, 0u);
+            std::vector<uint32_t> losInd(ws.nSlots, 0u);
             for (const auto& ctx : runtimeLinks)
             {
                 if (ctx.condition &&
@@ -4921,32 +5060,35 @@ ThreeGppChannelModelWgpuMezzanine::RunLspPipeline(RefreshWorkspace& ws)
             }
             gpu->uploadLosOverride(losInd);
         }
-        // Per-link transmitter positions, in the kernel's link index space.
-        // Only links whose transmitter was wrapped carry one; when no link is
-        // wrapped nothing is uploaded and the kernel keeps using the cell's own
-        // position, so a scenario without wraparound is unaffected.
+        // The link table. The dense grid needs one only for per-link
+        // transmitter positions: only links whose transmitter was wrapped carry
+        // one, and when no link is wrapped nothing is uploaded and the kernel
+        // keeps using the cell's own position, so a scenario without wraparound
+        // is unaffected.
+        if (ws.sparse)
         {
-            std::vector<float> linkTxLoc;
+            gpu->setSlotTable(ws.slots, true);
+        }
+        else
+        {
+            std::vector<SlotDescGpu> table;
             for (const auto& ctx : runtimeLinks)
             {
                 if (!ctx.sLocPerLinkValid)
                 {
                     continue;
                 }
-                if (linkTxLoc.empty())
+                if (table.empty())
                 {
-                    linkTxLoc.assign(size_t(nSite) * nUt * 4, 0.0f);
+                    table.resize(ws.nSlots);
                 }
-                const size_t o = size_t(ctx.lspReadIdx) * 4;
-                if (o + 3 < linkTxLoc.size())
-                {
-                    linkTxLoc[o + 0] = static_cast<float>(ctx.sLocPerLink.x);
-                    linkTxLoc[o + 1] = static_cast<float>(ctx.sLocPerLink.y);
-                    linkTxLoc[o + 2] = static_cast<float>(ctx.sLocPerLink.z);
-                    linkTxLoc[o + 3] = 1.0f;
-                }
+                SlotDescGpu& sd = table.at(ctx.lspReadIdx);
+                sd.txLoc[0] = static_cast<float>(ctx.sLocPerLink.x);
+                sd.txLoc[1] = static_cast<float>(ctx.sLocPerLink.y);
+                sd.txLoc[2] = static_cast<float>(ctx.sLocPerLink.z);
+                sd.txLoc[3] = 1.0f;
             }
-            gpu->setLinkTxPositions(linkTxLoc);
+            gpu->setSlotTable(table, false);
         }
         gpu->calLinkParam(nSite,
                           nUt,
@@ -5219,7 +5361,7 @@ ThreeGppChannelModelWgpuMezzanine::RunClusterPipeline(RefreshWorkspace& ws)
     // redrawing it, as the base model does, so this follows unconditionally
     // and only the environment switch turns it off.
     const bool scEnabled = scEnv;
-    std::vector<uint32_t> scSkipMask(size_t(nSite) * nUt, 0u);
+    std::vector<uint32_t> scSkipMask(ws.nSlots, 0u);
     std::vector<const RuntimeLinkCtx*> scDriftLinks;
     // MEZ_SC_LOG=1: per refresh, why links were NOT drifted (regenerated).
     static const bool s_scLog = []() {
@@ -5488,8 +5630,9 @@ ThreeGppChannelModelWgpuMezzanine::ReadbackClusterParams(RefreshWorkspace& ws)
     //     which does not require per-ray angles.
     {
         SLS_PHASE_SCOPE("Mez::ReadParams");
-        linkParams = gpu->readLinkParams(nSite, nUt);
-        clusterParams = gpu->readClusterParams(nSite, nUt);
+        // A sparse table reads as one row of nSlots slots.
+        linkParams = gpu->readLinkParams(ws.sparse ? 1u : nSite, ws.sparse ? ws.nSlots : nUt);
+        clusterParams = gpu->readClusterParams(ws.sparse ? 1u : nSite, ws.sparse ? ws.nSlots : nUt);
 
         // MEZ_CRNVAR=<path>: recover the drawn LSP normal cv = (log10(LSP)-mu)/sigma
         // per link and dump it. var(cv) should be 1; a value > 1 means the
@@ -5554,7 +5697,7 @@ ThreeGppChannelModelWgpuMezzanine::ReadbackClusterParams(RefreshWorkspace& ws)
         if (diagRays)
         {
             const std::vector<float> packed = gpu->downloadClusterOutputsPacked();
-            const size_t nLinks = size_t(nSite) * nUt;
+            const size_t nLinks = ws.nSlots;
             constexpr size_t kCr = size_t(MAX_CLUSTERS) * MAX_RAYS; // 400
             xprFlat.resize(nLinks * kCr);
             phiNmAoaFlat.resize(nLinks * kCr);
@@ -9025,12 +9168,16 @@ ThreeGppChannelModelWgpuMezzanine::UpdateChannel()
     // Path B (skipLspCluster=true) skips the expensive CRN/LSP/clusterRay
     // kernels + 8 MB ReadParams readback; the GPU cluster-params buffers from
     // the previous full run are still valid for static channels.
-    if (m_prevGridDims != std::make_pair(ws.nSite, ws.nUt))
+    // A sparse link table keeps each link's slot (and its contents) when it
+    // grows, so only the dense grid, or a switch between the two, renumbers.
+    const auto gridDims =
+        ws.sparse ? std::make_pair(kSlotDead, kSlotDead) : std::make_pair(ws.nSite, ws.nUt);
+    if (m_prevGridDims != gridDims)
     {
         // The grid buffers are resized for the new dimensions, so no link can
         // keep or drift the clusters its slot held: every link redraws.
         m_prevLspReadIdx.clear();
-        m_prevGridDims = {ws.nSite, ws.nUt};
+        m_prevGridDims = gridDims;
     }
     if (!ws.skipLspCluster)
     {
