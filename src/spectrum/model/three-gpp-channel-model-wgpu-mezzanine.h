@@ -24,6 +24,7 @@ class ThreeGppGpuMatrixRegistrationTest; // reads the matrix registrations
 class ThreeGppGpuWaveSplitTest;          // caps the long-term ring
 class ThreeGppGpuPrecodedCovarianceTest; // reads the resident channels
 class ThreeGppGpuSubWaveTest;            // lowers the sub-wave length
+class ThreeGppGpuGridResizeTest;         // reads the grid stamp
 
 namespace ns3
 {
@@ -1783,6 +1784,7 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     friend class ::ThreeGppGpuWaveSplitTest;
     friend class ::ThreeGppGpuPrecodedCovarianceTest;
     friend class ::ThreeGppGpuSubWaveTest;
+    friend class ::ThreeGppGpuGridResizeTest;
 
     /// Recycled deferred-H target matrices. Every request used to
     /// Create<Complex3DVector> (54 KB zero-init valarray) -- measured as the
@@ -2093,6 +2095,8 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     /// paramsKey's channel params at the previous refresh. A drift
     /// (procedure A) is only valid when the slot mapping is unchanged.
     std::unordered_map<uint64_t, uint32_t> m_prevLspReadIdx;
+    /// Grid dimensions (sites, terminals) the device buffers held at the last refresh.
+    std::pair<uint32_t, uint32_t> m_prevGridDims{0, 0};
     /// Matrix keys whose ns-3 ChannelMatrix VALUES have been materialised
     /// (float->double copied) at least once. Under MEZ_SKIP_MATCOPY the
     /// per-element matrix is only needed for the very first fill of each

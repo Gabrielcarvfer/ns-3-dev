@@ -6740,6 +6740,157 @@ ThreeGppGpuStaticTerminalTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * A refresh that grows the device grid (here a second site joins the same
+ * terminals) redraws every link. The grid buffers are resized for the new
+ * dimensions, so a link that kept its slot index used to keep, or drift,
+ * clusters its slot no longer held: it came back with no clusters and its
+ * matrix was never rewritten.
+ */
+class ThreeGppGpuGridResizeTest : public TestCase
+{
+  public:
+    ThreeGppGpuGridResizeTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuGridResizeTest::ThreeGppGpuGridResizeTest()
+    : TestCase("A refresh that grows the grid redraws every link")
+{
+}
+
+void
+ThreeGppGpuGridResizeTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute("UpdatePeriod", TimeValue(MilliSeconds(100)));
+    spectrumLoss->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+            "LinkO2iConditionToAntennaHeight",
+            BooleanValue(true))));
+
+    auto makeAntenna = [](uint32_t rows, uint32_t cols) {
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        PhasedArrayModel::ComplexVector w(ant->GetNumElems());
+        for (size_t e = 0; e < ant->GetNumElems(); ++e)
+        {
+            w[e] = 1.0 / std::sqrt(double(ant->GetNumElems()));
+        }
+        ant->SetBeamformingVector(w);
+        return ant;
+    };
+    auto attach = [](Ptr<MobilityModel> mob) {
+        auto node = CreateObject<Node>();
+        node->AggregateObject(mob);
+        return mob;
+    };
+    auto makeSite = [&](const Vector& pos) {
+        auto mob = attach(CreateObject<ConstantPositionMobilityModel>());
+        mob->SetPosition(pos);
+        return mob;
+    };
+
+    // Terminals that stand still, so the first site's links keep their slots
+    // and clusters across refreshes.
+    std::vector<Ptr<MobilityModel>> terms;
+    std::vector<Ptr<PhasedArrayModel>> termAnts;
+    for (uint32_t u = 0; u < 4; ++u)
+    {
+        const double a = 2.0 * M_PI * u / 4;
+        auto still = CreateObject<StaticFadingTerminalMobility>();
+        still->SetPosition(Vector(60.0 * std::cos(a), 60.0 * std::sin(a), 1.5));
+        still->SetFadingVelocity(Vector(0.8333, 0.0, 0.0));
+        terms.push_back(attach(still));
+        termAnts.push_back(makeAntenna(1, 2));
+    }
+    auto linksOf = [&](Ptr<MobilityModel> site, Ptr<PhasedArrayModel> siteAnt) {
+        std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+        for (size_t u = 0; u < terms.size(); ++u)
+        {
+            specs.push_back({site, terms[u], siteAnt, termAnts[u]});
+        }
+        return specs;
+    };
+    auto first = linksOf(makeSite(Vector(0.0, 0.0, 25.0)), makeAntenna(2, 2));
+    auto second = linksOf(makeSite(Vector(200.0, 0.0, 25.0)), makeAntenna(2, 2));
+
+    Bands bands;
+    for (uint32_t rb = 0; rb < 12; ++rb)
+    {
+        BandInfo bi;
+        bi.fl = 4e9 + rb * 180e3;
+        bi.fc = bi.fl + 90e3;
+        bi.fh = bi.fl + 180e3;
+        bands.push_back(bi);
+    }
+    auto spectrumModel = Create<SpectrumModel>(bands);
+    auto evaluate = [&](const std::vector<MatrixBasedChannelModel::LinkSpec>& specs) {
+        for (const auto& spec : specs)
+        {
+            auto params = Create<SpectrumSignalParameters>();
+            params->psd = Create<SpectrumValue>(spectrumModel);
+            (*params->psd) = 1.0;
+            spectrumLoss->CalcRxPowerSpectralDensity(params,
+                                                     spec.a,
+                                                     spec.b,
+                                                     spec.aAntenna,
+                                                     spec.bAntenna,
+                                                     spec.aAntenna->GetBeamformingVector(),
+                                                     spec.bAntenna->GetBeamformingVector());
+        }
+    };
+
+    uint32_t withoutClusters = 0;
+    uint32_t notRewritten = 0;
+    Time gridGen;
+    Simulator::Schedule(MilliSeconds(10), [&]() { channel->PrepareLinks(first); });
+    for (uint32_t ms = 10; ms <= 30; ms += 10)
+    {
+        Simulator::Schedule(MilliSeconds(ms) + MicroSeconds(1), [&]() {
+            evaluate(first);
+            channel->EnsureBatchFresh();
+        });
+    }
+    Simulator::Schedule(MilliSeconds(35), [&]() {
+        auto both = first;
+        both.insert(both.end(), second.begin(), second.end());
+        channel->PrepareLinks(both);
+        channel->EnsureBatchFresh();
+        gridGen = channel->m_rayGridGen;
+        for (const auto& spec : first)
+        {
+            auto params = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+                channel->GetParams(spec.a, spec.b));
+            withoutClusters += !params || params->m_reducedClusterNumber == 0;
+            auto it = channel->m_channelMatrixMap.find(
+                MatrixBasedChannelModel::GetKey(spec.aAntenna->GetId(), spec.bAntenna->GetId()));
+            notRewritten += it == channel->m_channelMatrixMap.end() ||
+                            it->second->m_generatedTime != channel->m_rayGridGen;
+        }
+    });
+    Simulator::Stop(MilliSeconds(50));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_EQ(gridGen, MilliSeconds(35), "the second site did not refresh the grid");
+    NS_TEST_EXPECT_MSG_EQ(withoutClusters, 0, "links of the first site lost their clusters");
+    NS_TEST_EXPECT_MSG_EQ(notRewritten, 0, "matrices of the first site were not rewritten");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * Check that an error on the WebGPU device reaches the device error handler,
  * whose default aborts, instead of letting the simulation continue with
  * dropped dispatches and stale readbacks.
@@ -8805,6 +8956,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuCachedLongTermBeamTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuDeviceErrorTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuStaticTerminalTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuGridResizeTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMatrixRegistrationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuOnDemandHostMatrixTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuDeviceBeamSweepTest(), TestCase::Duration::QUICK);

@@ -9013,6 +9013,13 @@ ThreeGppChannelModelWgpuMezzanine::UpdateChannel()
     // Path B (skipLspCluster=true) skips the expensive CRN/LSP/clusterRay
     // kernels + 8 MB ReadParams readback; the GPU cluster-params buffers from
     // the previous full run are still valid for static channels.
+    if (m_prevGridDims != std::make_pair(ws.nSite, ws.nUt))
+    {
+        // The grid buffers are resized for the new dimensions, so no link can
+        // keep or drift the clusters its slot held: every link redraws.
+        m_prevLspReadIdx.clear();
+        m_prevGridDims = {ws.nSite, ws.nUt};
+    }
     if (!ws.skipLspCluster)
     {
         RunLspPipeline(ws);
