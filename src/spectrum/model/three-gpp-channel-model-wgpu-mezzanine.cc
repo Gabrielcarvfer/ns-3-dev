@@ -221,6 +221,13 @@ ThreeGppChannelModelWgpuMezzanine::ThreeGppChannelModelWgpuMezzanine()
     {
         m_ltRayOn = (e[0] == '1');
     }
+    // Without the channel hook every delivery contracts the host matrix, so
+    // the refresh reads the matrices back in one batch rather than on demand,
+    // delivery by delivery.
+    if (const char* hook = std::getenv("MEZ_CHANNEL_HOOK"); !hook || hook[0] != '1')
+    {
+        m_hostMatrixAlways = true;
+    }
     if (const char* e = std::getenv("MEZ_HOST_MATRIX"))
     {
         m_hostMatrixAlways = (e[0] == '1');

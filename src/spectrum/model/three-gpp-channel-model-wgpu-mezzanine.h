@@ -1045,7 +1045,8 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     /// contracts the host matrix instead, as the route declined requests take.
     bool m_ltRayOn{true};
     /// MEZ_HOST_MATRIX: materialise the element matrix on the host even for a
-    /// bucket the ray long-term kernel serves (tests compare against it)
+    /// bucket the ray long-term kernel serves (tests compare against it); on
+    /// by default without the channel hook, whose deliveries contract on the host
     bool m_hostMatrixAlways{false};
     /// CUDA data plane (MEZ_BACKEND=aerial with MEZ_CUDA_PLANE=1, the
     /// default): the per-slot contract, covariance batch and pair sweep run

@@ -54,6 +54,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -6891,6 +6892,127 @@ ThreeGppGpuGridResizeTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * Without the channel hook every delivery contracts the host matrix, so a
+ * refresh reads all matrices back at once; with the hook they stay on the
+ * device. The hook-less drop-in path used to read each matrix back on demand,
+ * delivery by delivery, which made it slower than the CPU.
+ */
+class ThreeGppGpuHostMatrixWithoutHookTest : public TestCase
+{
+  public:
+    ThreeGppGpuHostMatrixWithoutHookTest();
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Refresh a few links and count the matrices already on the host.
+     * @param hook value of MEZ_CHANNEL_HOOK while the model is built
+     * @param links set to the number of links refreshed
+     * @return the number of matrices materialised on the host
+     */
+    uint32_t HostMatrices(const char* hook, uint32_t& links);
+};
+
+ThreeGppGpuHostMatrixWithoutHookTest::ThreeGppGpuHostMatrixWithoutHookTest()
+    : TestCase("Without the channel hook a refresh reads every matrix back to the host")
+{
+}
+
+uint32_t
+ThreeGppGpuHostMatrixWithoutHookTest::HostMatrices(const char* hook, uint32_t& links)
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    // The device route of path D: ray long terms on, the hook as given.
+    std::vector<std::pair<const char*, std::optional<std::string>>> saved;
+    for (const char* knob : {"MEZ_CHANNEL_HOOK", "MEZ_LT_RAY"})
+    {
+        const char* prev = std::getenv(knob);
+        saved.emplace_back(knob, prev ? std::optional<std::string>(prev) : std::nullopt);
+    }
+    setenv("MEZ_CHANNEL_HOOK", hook, 1);
+    setenv("MEZ_LT_RAY", "1", 1);
+    auto channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    for (const auto& [knob, prev] : saved)
+    {
+        if (prev)
+        {
+            setenv(knob, prev->c_str(), 1);
+        }
+        else
+        {
+            unsetenv(knob);
+        }
+    }
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+            "LinkO2iConditionToAntennaHeight",
+            BooleanValue(true))));
+
+    auto makeEnd = [](const Vector& pos, uint32_t rows, uint32_t cols) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(pos);
+        node->AggregateObject(mob);
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        PhasedArrayModel::ComplexVector w(ant->GetNumElems());
+        for (size_t e = 0; e < ant->GetNumElems(); ++e)
+        {
+            w[e] = 1.0 / std::sqrt(double(ant->GetNumElems()));
+        }
+        ant->SetBeamformingVector(w);
+        return std::make_pair(Ptr<MobilityModel>(mob), Ptr<PhasedArrayModel>(ant));
+    };
+    auto [siteMob, siteAnt] = makeEnd(Vector(0.0, 0.0, 25.0), 2, 2);
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (uint32_t u = 0; u < 4; ++u)
+    {
+        const double a = 2.0 * M_PI * u / 4;
+        auto [ueMob, ueAnt] = makeEnd(Vector(60.0 * std::cos(a), 60.0 * std::sin(a), 1.5), 1, 2);
+        specs.push_back({siteMob, ueMob, siteAnt, ueAnt});
+    }
+
+    uint32_t onHost = 0;
+    Simulator::Schedule(MilliSeconds(10), [&]() {
+        channel->PrepareLinks(specs);
+        channel->EnsureBatchFresh();
+        for (const auto& spec : specs)
+        {
+            onHost += channel->HostMatrixMaterialised(
+                channel->GetChannel(spec.a, spec.b, spec.aAntenna, spec.bAntenna));
+        }
+    });
+    Simulator::Stop(MilliSeconds(20));
+    Simulator::Run();
+    Simulator::Destroy();
+    links = specs.size();
+    return onHost;
+}
+
+void
+ThreeGppGpuHostMatrixWithoutHookTest::DoRun()
+{
+    uint32_t links = 0;
+    NS_TEST_EXPECT_MSG_EQ(HostMatrices("0", links),
+                          links,
+                          "a refresh without the hook left matrices on the device");
+    NS_TEST_EXPECT_MSG_EQ(HostMatrices("1", links),
+                          0,
+                          "a refresh with the hook read matrices back to the host");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * Check that an error on the WebGPU device reaches the device error handler,
  * whose default aborts, instead of letting the simulation continue with
  * dropped dispatches and stale readbacks.
@@ -8957,6 +9079,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuDeviceErrorTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuStaticTerminalTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuGridResizeTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuHostMatrixWithoutHookTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMatrixRegistrationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuOnDemandHostMatrixTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuDeviceBeamSweepTest(), TestCase::Duration::QUICK);
