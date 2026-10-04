@@ -26,6 +26,53 @@
 #include <random>
 #include <vector>
 
+namespace
+{
+/**
+ * Releases a WebGPU handle when the scope ends: the C++ wrapper's handles do
+ * not release themselves, and a bind group or command buffer that is never
+ * released keeps its descriptors allocated for the rest of the run.
+ */
+template <typename T>
+class ScopedRelease
+{
+  public:
+    /**
+     * @param handle the handle to release at the end of the scope
+     */
+    explicit ScopedRelease(T& handle)
+        : m_handle(handle)
+    {
+    }
+
+    ~ScopedRelease()
+    {
+        if (m_handle)
+        {
+            m_handle.release();
+        }
+    }
+
+    ScopedRelease(const ScopedRelease&) = delete;
+    ScopedRelease& operator=(const ScopedRelease&) = delete;
+
+  private:
+    T& m_handle; ///< the handle released at the end of the scope
+};
+
+/**
+ * Submit a command buffer and release it; the queue keeps what it needs.
+ * @param queue the queue
+ * @param commands the finished command buffer
+ */
+void
+SubmitAndRelease(wgpu::Queue& queue, wgpu::CommandBuffer commands)
+{
+    queue.submit(1, &commands);
+    commands.release();
+}
+} // namespace
+
 #ifdef SLS_CHAN_HDF5
 #include <H5Cpp.h>
 #endif
@@ -1426,6 +1473,7 @@ SlsChanWgpu::generateCRN(float maxX,
                 genUni.boundX,
                 genUni.boundY);
         auto fillLayout = crnFillPipeline_.getBindGroupLayout(0);
+        ScopedRelease<wgpu::BindGroupLayout> fillLayoutRelease(fillLayout);
         std::vector<wgpu::BindGroupEntry> fillEntries(3, wgpu::Default);
         fillEntries[0].binding = 0;
         fillEntries[0].buffer = genUniBuf;
@@ -1442,10 +1490,12 @@ SlsChanWgpu::generateCRN(float maxX,
         fillBgDesc.entries = fillEntries.data();
         SLS_LOG("[DEBUG] dispatchGrid: creating fill bind group...\n");
         wgpu::BindGroup fillBg = device_.createBindGroup(fillBgDesc);
+        ScopedRelease<wgpu::BindGroup> fillBgRelease(fillBg);
         SLS_LOG("[DEBUG] dispatchGrid: fill bind group created, fillBg=%p\n", (void*)fillBg);
 
         // -- Conv bind group --
         auto convLayout = crnConvPipeline_.getBindGroupLayout(0);
+        ScopedRelease<wgpu::BindGroupLayout> convLayoutRelease(convLayout);
         std::vector<wgpu::BindGroupEntry> convEntries(3, wgpu::Default);
         convEntries[0].binding = 0;
         convEntries[0].buffer = genUniBuf;
@@ -1461,9 +1511,11 @@ SlsChanWgpu::generateCRN(float maxX,
         convBgDesc.entryCount = 3;
         convBgDesc.entries = convEntries.data();
         wgpu::BindGroup convBg = device_.createBindGroup(convBgDesc);
+        ScopedRelease<wgpu::BindGroup> convBgRelease(convBg);
 
         // -- Norm bind group --
         auto normLayout = crnNormPipeline_.getBindGroupLayout(0);
+        ScopedRelease<wgpu::BindGroupLayout> normLayoutRelease(normLayout);
         std::vector<wgpu::BindGroupEntry> normEntries(2, wgpu::Default);
         normEntries[0].binding = 4;
         normEntries[0].buffer = normUniBuf;
@@ -1476,6 +1528,7 @@ SlsChanWgpu::generateCRN(float maxX,
         normBgDesc.entryCount = 2;
         normBgDesc.entries = normEntries.data();
         wgpu::BindGroup normBg = device_.createBindGroup(normBgDesc);
+        ScopedRelease<wgpu::BindGroup> normBgRelease(normBg);
 
         // Pass 1: fill
         {
@@ -1487,18 +1540,21 @@ SlsChanWgpu::generateCRN(float maxX,
                     workgroups,
                     (unsigned long long)chunk_total);
             wgpu::CommandEncoder enc1 = device_.createCommandEncoder(wgpu::Default);
+            ScopedRelease<wgpu::CommandEncoder> enc1Release(enc1);
             auto pass = enc1.beginComputePass(wgpu::Default);
+            ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
             pass.setPipeline(crnFillPipeline_);
             pass.setBindGroup(0u, fillBg, (size_t)0, nullptr);
             pass.dispatchWorkgroups(workgroups, 1u, 1u);
             pass.end();
-            queue_.submit(enc1.finish(wgpu::Default));
+            SubmitAndRelease(queue_, enc1.finish(wgpu::Default));
             // No waitIdle here: WebGPU queue ordering ensures enc2 sees enc1's writes.
         }
 
         // Pass 2: convolve + normalize + copy
         {
             wgpu::CommandEncoder enc2 = device_.createCommandEncoder(wgpu::Default);
+            ScopedRelease<wgpu::CommandEncoder> enc2Release(enc2);
             {
                 // Convolve dispatch: use 1D grid to stay under WebGPU 65535 limit
                 const uint64_t chunk_total = (chunkY > 0) ? (pnx * chunkY) : (pnx * pny);
@@ -1508,6 +1564,7 @@ SlsChanWgpu::generateCRN(float maxX,
                     convWorkgroups,
                     (unsigned long long)chunk_total);
                 auto pass1 = enc2.beginComputePass(wgpu::Default);
+                ScopedRelease<wgpu::ComputePassEncoder> pass1Release(pass1);
                 pass1.setPipeline(crnConvPipeline_);
                 pass1.setBindGroup(0u, convBg, (size_t)0, nullptr);
                 pass1.dispatchWorkgroups(convWorkgroups, 1u, 1u);
@@ -1515,13 +1572,14 @@ SlsChanWgpu::generateCRN(float maxX,
             }
             {
                 auto pass2 = enc2.beginComputePass(wgpu::Default);
+                ScopedRelease<wgpu::ComputePassEncoder> pass2Release(pass2);
                 pass2.setPipeline(crnNormPipeline_);
                 pass2.setBindGroup(0u, normBg, (size_t)0, nullptr);
                 pass2.dispatchWorkgroups(1u, 1u, 1u);
                 pass2.end();
             }
             enc2.copyBufferToBuffer(gridBuf, 0, outputBuf, destOffset, gridBytes);
-            queue_.submit(enc2.finish(wgpu::Default));
+            SubmitAndRelease(queue_, enc2.finish(wgpu::Default));
             // No waitIdle: caller is responsible for flushing after all dispatches.
         }
     };
@@ -1575,7 +1633,8 @@ SlsChanWgpu::generateCRN(float maxX,
         // (this submit), which the GPU completes, allowing tick() to free it.
         {
             wgpu::CommandEncoder enc = device_.createCommandEncoder(wgpu::Default);
-            queue_.submit(enc.finish(wgpu::Default));
+            ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
+            SubmitAndRelease(queue_, enc.finish(wgpu::Default));
         }
         waitIdle();
         slsMemProbe("crn-after-release");
@@ -1856,6 +1915,7 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
     }
 
     auto bg0Layout = linkParamPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> bg0LayoutRelease(bg0Layout);
     // cal_link_param_kernel uses bindings 6-16 (11 entries: 1 uniform +
     // 10 storage). The combined crn_data + crn_offsets bindings replaced
     // the previous 3+3 split; binding 16 carries the per-link transmitter
@@ -1896,9 +1956,12 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
     bgDesc.entryCount = (uint32_t)entries.size();
     bgDesc.entries = entries.data();
     wgpu::BindGroup bg0 = device_.createBindGroup(bgDesc);
+    ScopedRelease<wgpu::BindGroup> bg0Release(bg0);
 
     wgpu::CommandEncoder enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     auto pass = enc.beginComputePass(wgpu::Default);
+    ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
     pass.setPipeline(linkParamPipeline_);
     pass.setBindGroup(0u, bg0, (size_t)0, nullptr);
     pass.dispatchWorkgroups(nSite, (nUT + 255u) / 256u, 1u);
@@ -1906,7 +1969,7 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
     enc.copyBufferToBuffer(linkParamsBuf_, 0, stagingBuf_, 0, linkParamsSz);
     wgpu::CommandBufferDescriptor cbDesc = wgpu::Default;
     assert(!isDead());
-    queue_.submit(enc.finish(cbDesc));
+    SubmitAndRelease(queue_, enc.finish(cbDesc));
     waitIdle();
     assert(!isDead());
 }
@@ -2092,6 +2155,7 @@ SlsChanWgpu::calClusterRay(uint32_t nSite, uint32_t nUT, float nowSec)
     }
 
     auto layout1 = clusterRayPipeline_.getBindGroupLayout(1);
+    ScopedRelease<wgpu::BindGroupLayout> layout1Release(layout1);
     // Was 12 bindings (6 separate output arrays at bindings 6..11);
     // packed into one at binding 6, plus the skip mask at 7 -> 8 entries.
     std::vector<wgpu::BindGroupEntry> e0(9, wgpu::Default);
@@ -2120,16 +2184,19 @@ SlsChanWgpu::calClusterRay(uint32_t nSite, uint32_t nUT, float nowSec)
     bgd1.entries = e0.data();
     auto bg0 = emptyBg(clusterRayPipeline_, 0);
     auto bg1 = device_.createBindGroup(bgd1);
+    ScopedRelease<wgpu::BindGroup> bg1Release(bg1);
 
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     auto pass = enc.beginComputePass(wgpu::Default);
+    ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
     pass.setPipeline(clusterRayPipeline_);
     pass.setBindGroup(0u, bg0, (size_t)0, nullptr);
     pass.setBindGroup(1u, bg1, (size_t)0, nullptr);
     pass.dispatchWorkgroups(nSite, (nUT + 255u) / 256u, 1u);
     pass.end();
     assert(!isDead());
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     assert(!isDead());
 }
@@ -2215,6 +2282,7 @@ SlsChanWgpu::driftPackedAngles(const std::vector<DriftEntryGpu>& entries)
     queue_.writeBuffer(driftBuf_, 0, entries.data(), bytes);
 
     auto layout1 = driftPipeline_.getBindGroupLayout(1);
+    ScopedRelease<wgpu::BindGroupLayout> layout1Release(layout1);
     std::vector<wgpu::BindGroupEntry> e0(2, wgpu::Default);
     e0[0].binding = 6;
     e0[0].buffer = clusterOutputsBuf_;
@@ -2228,16 +2296,19 @@ SlsChanWgpu::driftPackedAngles(const std::vector<DriftEntryGpu>& entries)
     bgd.entries = e0.data();
     auto bg0 = emptyBg(driftPipeline_, 0);
     auto bg1 = device_.createBindGroup(bgd);
+    ScopedRelease<wgpu::BindGroup> bg1Release(bg1);
 
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     auto pass = enc.beginComputePass(wgpu::Default);
+    ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
     pass.setPipeline(driftPipeline_);
     pass.setBindGroup(0u, bg0, (size_t)0, nullptr);
     pass.setBindGroup(1u, bg1, (size_t)0, nullptr);
     const uint32_t total = static_cast<uint32_t>(entries.size()) * 400u;
     pass.dispatchWorkgroups((total + 63u) / 64u, 1u, 1u);
     pass.end();
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
 }
 
@@ -2310,11 +2381,14 @@ SlsChanWgpu::driftClustersGpu(float nowSec,
     E(ea, 10, driftUniBuf_);
     E(ea, 11, driftDeltaBuf_);
     wgpu::BindGroupDescriptor bda = wgpu::Default;
-    bda.layout = driftClusterPipeline_.getBindGroupLayout(1);
+    wgpu::BindGroupLayout bgLayout1 = driftClusterPipeline_.getBindGroupLayout(1);
+    ScopedRelease<wgpu::BindGroupLayout> bgLayout1Release(bgLayout1);
+    bda.layout = bgLayout1;
     bda.entryCount = ea.size();
     bda.entries = ea.data();
     auto bgA0 = emptyBg(driftClusterPipeline_, 0);
     auto bgA1 = device_.createBindGroup(bda);
+    ScopedRelease<wgpu::BindGroup> bgA1Release(bgA1);
     // drift_packed_angles_all_kernel: cluster, packed, skip, state, uniform, delta
     std::vector<wgpu::BindGroupEntry> eb;
     E(eb, 3, clusterParamsBuf_);
@@ -2324,15 +2398,20 @@ SlsChanWgpu::driftClustersGpu(float nowSec,
     E(eb, 10, driftUniBuf_);
     E(eb, 11, driftDeltaBuf_);
     wgpu::BindGroupDescriptor bdb = wgpu::Default;
-    bdb.layout = driftAllPipeline_.getBindGroupLayout(1);
+    wgpu::BindGroupLayout bgLayout2 = driftAllPipeline_.getBindGroupLayout(1);
+    ScopedRelease<wgpu::BindGroupLayout> bgLayout2Release(bgLayout2);
+    bdb.layout = bgLayout2;
     bdb.entryCount = eb.size();
     bdb.entries = eb.data();
     auto bgB0 = emptyBg(driftAllPipeline_, 0);
     auto bgB1 = device_.createBindGroup(bdb);
+    ScopedRelease<wgpu::BindGroup> bgB1Release(bgB1);
 
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     {
         auto pass = enc.beginComputePass(wgpu::Default);
+        ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
         pass.setPipeline(driftClusterPipeline_);
         pass.setBindGroup(0u, bgA0, (size_t)0, nullptr);
         pass.setBindGroup(1u, bgA1, (size_t)0, nullptr);
@@ -2341,6 +2420,7 @@ SlsChanWgpu::driftClustersGpu(float nowSec,
     }
     {
         auto pass = enc.beginComputePass(wgpu::Default);
+        ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
         pass.setPipeline(driftAllPipeline_);
         pass.setBindGroup(0u, bgB0, (size_t)0, nullptr);
         pass.setBindGroup(1u, bgB1, (size_t)0, nullptr);
@@ -2348,7 +2428,7 @@ SlsChanWgpu::driftClustersGpu(float nowSec,
         pass.dispatchWorkgroups(uint32_t((total + 63u) / 64u), 1u, 1u);
         pass.end();
     }
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
 }
 
@@ -2474,6 +2554,7 @@ SlsChanWgpu::generateCIR(const std::vector<ActiveLink>& activeLinks,
     }
 
     auto layout2 = generateCIRPipeline_.getBindGroupLayout(2);
+    ScopedRelease<wgpu::BindGroupLayout> layout2Release(layout2);
     // 14 entries after the Dawn SSBO-pack refactor:
     //   3 outputs (cirCoe + cirNormDelay + cirNtaps) -> one packed at 11
     //   cir_dbg removed (was at 16)
@@ -2510,9 +2591,12 @@ SlsChanWgpu::generateCIR(const std::vector<ActiveLink>& activeLinks,
     auto bg0 = emptyBg(generateCIRPipeline_, 0);
     auto bg1 = emptyBg(generateCIRPipeline_, 1);
     auto bg2 = device_.createBindGroup(bgd2);
+    ScopedRelease<wgpu::BindGroup> bg2Release(bg2);
 
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     auto pass = enc.beginComputePass(wgpu::Default);
+    ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
     pass.setPipeline(generateCIRPipeline_);
     pass.setBindGroup(0u, bg0, (size_t)0, nullptr);
     pass.setBindGroup(1u, bg1, (size_t)0, nullptr);
@@ -2520,7 +2604,7 @@ SlsChanWgpu::generateCIR(const std::vector<ActiveLink>& activeLinks,
     pass.dispatchWorkgroups(nActiveLinks, nSnapshots, 1u);
     pass.end();
     assert(!isDead());
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     assert(!isDead());
 }
@@ -2578,6 +2662,7 @@ SlsChanWgpu::generateCFR(const std::vector<ActiveLink>& activeLinks,
     ssDispatchBuf_ = makeBuffer(sizeof(du), WGPUBufferUsage_Uniform, &du);
 
     auto layout3 = generateCFRPipeline_.getBindGroupLayout(3);
+    ScopedRelease<wgpu::BindGroupLayout> layout3Release(layout3);
     std::vector<wgpu::BindGroupEntry> e0(10, wgpu::Default);
     auto E = [](std::vector<wgpu::BindGroupEntry>& v,
                 int i,
@@ -2624,9 +2709,12 @@ SlsChanWgpu::generateCFR(const std::vector<ActiveLink>& activeLinks,
     auto bg1 = emptyBg(generateCFRPipeline_, 1);
     auto bg2 = emptyBg(generateCFRPipeline_, 2);
     auto bg3 = device_.createBindGroup(bgd3);
+    ScopedRelease<wgpu::BindGroup> bg3Release(bg3);
 
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     auto pass = enc.beginComputePass(wgpu::Default);
+    ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
     pass.setPipeline(generateCFRPipeline_);
     pass.setBindGroup(0u, bg0, (size_t)0, nullptr);
     pass.setBindGroup(1u, bg1, (size_t)0, nullptr);
@@ -2635,7 +2723,7 @@ SlsChanWgpu::generateCFR(const std::vector<ActiveLink>& activeLinks,
     pass.dispatchWorkgroups(nActiveLinks, nSnapshots, 1u);
     pass.end();
     assert(!isDead());
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     assert(!isDead());
 }
@@ -2741,6 +2829,7 @@ SlsChanWgpu::generateCFRBatched(const std::vector<ActiveLink>& activeLinks,
 
         // Build bind group
         auto layout3 = generateCFRPipeline_.getBindGroupLayout(3);
+        ScopedRelease<wgpu::BindGroupLayout> layout3Release(layout3);
         std::vector<wgpu::BindGroupEntry> entries(10, wgpu::Default);
         auto E = [](std::vector<wgpu::BindGroupEntry>& v,
                     int i,
@@ -2770,10 +2859,13 @@ SlsChanWgpu::generateCFRBatched(const std::vector<ActiveLink>& activeLinks,
         auto bg1 = emptyBg(generateCFRPipeline_, 1);
         auto bg2 = emptyBg(generateCFRPipeline_, 2);
         auto bg3 = device_.createBindGroup(bgd);
+        ScopedRelease<wgpu::BindGroup> bg3Release(bg3);
 
         // Compute pass -- dispatch CFR per batch
         auto enc = device_.createCommandEncoder(wgpu::Default);
+        ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
         auto pass = enc.beginComputePass(wgpu::Default);
+        ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
         pass.setPipeline(generateCFRPipeline_);
         pass.setBindGroup(0u, bg0, (size_t)0, nullptr);
         pass.setBindGroup(1u, bg1, (size_t)0, nullptr);
@@ -2782,15 +2874,16 @@ SlsChanWgpu::generateCFRBatched(const std::vector<ActiveLink>& activeLinks,
         pass.dispatchWorkgroups(batchLen, nSnapshots, 1u);
         pass.end();
         assert(!isDead());
-        queue_.submit(enc.finish(wgpu::Default));
+        SubmitAndRelease(queue_, enc.finish(wgpu::Default));
         waitIdle();
         assert(!isDead());
 
         // Read back this batch (create a NEW encoder -- the previous one is already finished)
         auto staging = makeBuffer(batchBufBytes, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
         auto enc2 = device_.createCommandEncoder(wgpu::Default);
+        ScopedRelease<wgpu::CommandEncoder> enc2Release(enc2);
         enc2.copyBufferToBuffer(batchBuf, 0, staging, 0, batchBufBytes);
-        queue_.submit(enc2.finish(wgpu::Default));
+        SubmitAndRelease(queue_, enc2.finish(wgpu::Default));
         waitIdle();
 
         // Copy into host accumulator
@@ -2836,8 +2929,9 @@ SlsChanWgpu::readCirCoe(uint32_t nActiveLinks,
         cirStagingBuf_ = makeBuffer(sz, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
     }
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     enc.copyBufferToBuffer(cirOutputsPackedBuf_, 0, cirStagingBuf_, 0, sz);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     return mapReadBuffer<std::complex<float>>(cirStagingBuf_, sz);
 }
@@ -2856,8 +2950,9 @@ SlsChanWgpu::readFreqChanPrbg(uint32_t nActiveLinks,
         cfrStagingBuf_ = makeBuffer(sz, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
     }
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     enc.copyBufferToBuffer(freqChanPrbgBuf_, 0, cfrStagingBuf_, 0, sz);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     return mapReadBuffer<std::complex<float>>(cfrStagingBuf_, sz);
 }
@@ -2910,7 +3005,8 @@ SlsChanWgpu::resetBatchScratchCapacities()
     dropBuffer(powBatchStagingBuf_);
     {
         wgpu::CommandEncoder enc = device_.createCommandEncoder(wgpu::Default);
-        queue_.submit(enc.finish(wgpu::Default));
+        ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
+        SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     }
     waitIdle();
 }
@@ -2961,8 +3057,9 @@ SlsChanWgpu::readClusterParams(uint32_t nSite, uint32_t nUT)
     }
 
     wgpu::CommandEncoder enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     enc.copyBufferToBuffer(clusterParamsBuf_, 0, clusterParamsStagingBuf_, 0, sz);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
 
     return mapReadBuffer<ClusterParamsGpu>(clusterParamsStagingBuf_, sz);
@@ -2991,8 +3088,9 @@ SlsChanWgpu::downloadClusterOutputsPacked()
     }
 
     wgpu::CommandEncoder enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     enc.copyBufferToBuffer(clusterOutputsBuf_, 0, clusterOutputsStagingBuf_, 0, totalBytes);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
 
     return mapReadBuffer<float>(clusterOutputsStagingBuf_, totalBytes);
@@ -3025,12 +3123,13 @@ SlsChanWgpu::readAllClusterData(uint32_t nSite, uint32_t nUT)
     }
 
     wgpu::CommandEncoder enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     enc.copyBufferToBuffer(clusterParamsBuf_, 0, clusterParamsStagingBuf_, 0, cpSz);
     if (coSz > 0)
     {
         enc.copyBufferToBuffer(clusterOutputsBuf_, 0, clusterOutputsStagingBuf_, 0, coSz);
     }
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
 
     AllClusterData result;
@@ -3059,8 +3158,9 @@ SlsChanWgpu::readCirNtaps()
     const uint64_t sz = uint64_t(cirPackedNLinks_) * 4u;
     wgpu::Buffer staging = makeBuffer(sz, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     enc.copyBufferToBuffer(cirOutputsPackedBuf_, cirCoeBytes + normDelayBytes, staging, 0, sz);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     return mapReadBuffer<uint32_t>(staging, sz);
 }
@@ -3117,8 +3217,9 @@ SlsChanWgpu::sliceClusterOutput(uint32_t linkOffF32, uint32_t perLinkLenF32)
     wgpu::Buffer staging =
         makeBuffer(totalBytes, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     enc.copyBufferToBuffer(clusterOutputsBuf_, 0, staging, 0, totalBytes);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     auto whole = mapReadBuffer<float>(staging, totalBytes);
 
@@ -3290,25 +3391,34 @@ SlsChanWgpu::genChannelMatrix(const std::vector<ActiveLink>& activeLinks,
     // Both kernels statically reference the same binding set, so the same
     // entry list builds a bind group for each pipeline's auto layout.
     wgpu::BindGroupDescriptor bgd = wgpu::Default;
-    bgd.layout = channelMatrixPipeline_.getBindGroupLayout(0);
+    wgpu::BindGroupLayout bgLayout3 = channelMatrixPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> bgLayout3Release(bgLayout3);
+    bgd.layout = bgLayout3;
     bgd.entryCount = static_cast<uint32_t>(entries.size());
     bgd.entries = entries.data();
     wgpu::BindGroup bg0 = device_.createBindGroup(bgd);
-    bgd.layout = matFieldPrePipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroup> bg0Release(bg0);
+    wgpu::BindGroupLayout bgLayout4 = matFieldPrePipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> bgLayout4Release(bgLayout4);
+    bgd.layout = bgLayout4;
     wgpu::BindGroup bgFp = device_.createBindGroup(bgd);
+    ScopedRelease<wgpu::BindGroup> bgFpRelease(bgFp);
 
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     {
         // Field precompute: one thread per (link, cluster-ray) slot. The
         // implicit barrier between passes makes the writes visible to the
         // matrix kernel below.
         auto pass = enc.beginComputePass(wgpu::Default);
+        ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
         pass.setPipeline(matFieldPrePipeline_);
         pass.setBindGroup(0u, bgFp, (size_t)0, nullptr);
         pass.dispatchWorkgroups((nActiveLinks * 481u + 63u) / 64u, 1u, 1u);
         pass.end();
     }
     auto pass = enc.beginComputePass(wgpu::Default);
+    ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
     pass.setPipeline(channelMatrixPipeline_);
     pass.setBindGroup(0u, bg0, (size_t)0, nullptr);
     // workgroup_size = (64, 1, 1)
@@ -3318,7 +3428,7 @@ SlsChanWgpu::genChannelMatrix(const std::vector<ActiveLink>& activeLinks,
     pass.dispatchWorkgroups(nActiveLinks, numOverallCluster, usGroups);
     pass.end();
     assert(!isDead());
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     (void)activeLinks; // bound via activeLinkBuf_ from uploadActiveLinkBuf
 }
@@ -3356,8 +3466,9 @@ SlsChanWgpu::readChannelMatrixInto(uint32_t nLinks,
             makeBuffer(totalBytes, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
     }
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     enc.copyBufferToBuffer(channelMatrixBuf_, 0, channelMatrixStagingBuf_, 0, totalBytes);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     return mapReadBufferInto(channelMatrixStagingBuf_, totalBytes, dst);
 }
@@ -3515,6 +3626,7 @@ SlsChanWgpu::genLongTerm(uint32_t nActiveLinks,
     queue_.writeBuffer(longTermDispatchBuf_, 0, &du, sizeof(du));
 
     auto layout0 = longTermPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> layout0Release(layout0);
     std::vector<wgpu::BindGroupEntry> entries(7, wgpu::Default);
     auto E = [&](int i, uint32_t b, wgpu::Buffer buf, uint64_t sz = WGPU_WHOLE_SIZE) {
         entries[i].binding = b;
@@ -3535,9 +3647,12 @@ SlsChanWgpu::genLongTerm(uint32_t nActiveLinks,
     bgd.entryCount = static_cast<uint32_t>(entries.size());
     bgd.entries = entries.data();
     wgpu::BindGroup bg0 = device_.createBindGroup(bgd);
+    ScopedRelease<wgpu::BindGroup> bg0Release(bg0);
 
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     auto pass = enc.beginComputePass(wgpu::Default);
+    ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
     pass.setPipeline(longTermPipeline_);
     pass.setBindGroup(0u, bg0, (size_t)0, nullptr);
     // workgroup_size = (64, 1, 1)
@@ -3547,7 +3662,7 @@ SlsChanWgpu::genLongTerm(uint32_t nActiveLinks,
     pass.dispatchWorkgroups(groups, 1u, 1u);
     pass.end();
     assert(!isDead());
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     longTermCfgSPortElems_ = sPortElems;
     longTermCfgUPortElems_ = uPortElems;
@@ -3586,8 +3701,9 @@ SlsChanWgpu::readLongTermInto(uint32_t nLinks,
             makeBuffer(totalBytes, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
     }
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     enc.copyBufferToBuffer(longTermOutBuf_, 0, longTermStagingBuf_, 0, totalBytes);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     return mapReadBufferInto(longTermStagingBuf_, totalBytes, dst);
 }
@@ -3829,14 +3945,21 @@ SlsChanWgpu::genChannelMatrixAndLongTermFused(uint32_t nActiveLinks,
         E(10, 41, matFieldPreBuf_);
     }
     wgpu::BindGroupDescriptor cmBgd = wgpu::Default;
-    cmBgd.layout = channelMatrixPipeline_.getBindGroupLayout(0);
+    wgpu::BindGroupLayout bgLayout5 = channelMatrixPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> bgLayout5Release(bgLayout5);
+    cmBgd.layout = bgLayout5;
     cmBgd.entryCount = static_cast<uint32_t>(cmEntries.size());
     cmBgd.entries = cmEntries.data();
     wgpu::BindGroup cmBG = device_.createBindGroup(cmBgd);
-    cmBgd.layout = matFieldPrePipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroup> cmBGRelease(cmBG);
+    wgpu::BindGroupLayout bgLayout6 = matFieldPrePipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> bgLayout6Release(bgLayout6);
+    cmBgd.layout = bgLayout6;
     wgpu::BindGroup fpBG = device_.createBindGroup(cmBgd);
+    ScopedRelease<wgpu::BindGroup> fpBGRelease(fpBG);
 
     auto ltLayout = longTermPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> ltLayoutRelease(ltLayout);
     std::vector<wgpu::BindGroupEntry> ltEntries(7, wgpu::Default);
     {
         auto E = [&](int i, uint32_t b, wgpu::Buffer buf, uint64_t sz = WGPU_WHOLE_SIZE) {
@@ -3858,6 +3981,7 @@ SlsChanWgpu::genChannelMatrixAndLongTermFused(uint32_t nActiveLinks,
     ltBgd.entryCount = static_cast<uint32_t>(ltEntries.size());
     ltBgd.entries = ltEntries.data();
     wgpu::BindGroup ltBG = device_.createBindGroup(ltBgd);
+    ScopedRelease<wgpu::BindGroup> ltBGRelease(ltBG);
 
     // -- Part 5: ONE encoder -- compute(CM) + copy(CM) + compute(LT) + copy(LT)
     // WebGPU guarantees execution order within an encoder; implicit storage
@@ -3865,11 +3989,13 @@ SlsChanWgpu::genChannelMatrixAndLongTermFused(uint32_t nActiveLinks,
     // genChannelMatrix writes are visible to both the staging copy and to
     // genLongTerm's reads of channelMatrixBuf_.
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
 
     // Compute pass 0: field precompute (one thread per (link, cluster-ray);
     // implicit barrier between passes makes the writes visible to pass 1).
     {
         auto pass = enc.beginComputePass(wgpu::Default);
+        ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
         pass.setPipeline(matFieldPrePipeline_);
         pass.setBindGroup(0u, fpBG, (size_t)0, nullptr);
         pass.dispatchWorkgroups((nActiveLinks * 481u + 63u) / 64u, 1u, 1u);
@@ -3879,6 +4005,7 @@ SlsChanWgpu::genChannelMatrixAndLongTermFused(uint32_t nActiveLinks,
     // Compute pass 1: gen_channel_matrix_kernel
     {
         auto pass = enc.beginComputePass(wgpu::Default);
+        ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
         pass.setPipeline(channelMatrixPipeline_);
         pass.setBindGroup(0u, cmBG, (size_t)0, nullptr);
         const uint32_t usGroups = (uSize * sSize + 63u) / 64u;
@@ -3899,6 +4026,7 @@ SlsChanWgpu::genChannelMatrixAndLongTermFused(uint32_t nActiveLinks,
     // written by pass 1; implicit barrier before this pass guarantees ordering)
     {
         auto pass = enc.beginComputePass(wgpu::Default);
+        ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
         pass.setPipeline(longTermPipeline_);
         pass.setBindGroup(0u, ltBG, (size_t)0, nullptr);
         const uint64_t ltTotal = uint64_t(nActiveLinks) * sPorts * uPorts * kMatMaxPages;
@@ -3911,7 +4039,7 @@ SlsChanWgpu::genChannelMatrixAndLongTermFused(uint32_t nActiveLinks,
 
     // ONE submit + ONE waitIdle instead of 4
     assert(!isDead());
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
 
     // Map both staging buffers (uses Dawn waitAny, not counted as WaitIdle).
@@ -4063,18 +4191,24 @@ SlsChanWgpu::ltGenDispatch(const std::vector<uint64_t>& chanUpOffsets,
     E(4, 124, lgWBuf_, std::max<uint64_t>(weights.size() * 8, 256));
     E(5, 125, dhLtCacheBuf_, dhLtCacheBuf_.getSize());
     WGPUBindGroupDescriptor bgd{};
-    bgd.layout = lgPipeline_.getBindGroupLayout(0);
+    wgpu::BindGroupLayout bgLayout7 = lgPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> bgLayout7Release(bgLayout7);
+    bgd.layout = bgLayout7;
     bgd.entryCount = 6;
     bgd.entries = entries.data();
     wgpu::BindGroup bg = device_.createBindGroup(bgd);
+    ScopedRelease<wgpu::BindGroup> bgRelease(bg);
     wgpu::CommandEncoder enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     auto pass = enc.beginComputePass(wgpu::Default);
+    ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
     pass.setPipeline(lgPipeline_);
     pass.setBindGroup(0, bg, 0, nullptr);
     pass.dispatchWorkgroups((nReq * maxClus + 63) / 64, 1, 1);
     pass.end();
     wgpu::CommandBuffer cmd = enc.finish(wgpu::Default);
     queue_.submit(1, &cmd);
+    cmd.release();
     return true;
 }
 
@@ -4222,17 +4356,25 @@ SlsChanWgpu::ltRayDispatch(const std::vector<uint32_t>& metaMaps,
     E(e2, 134, dhLtCacheBuf_, dhLtCacheBuf_.getSize());
     E(e2, 135, lrFieldBuf_, fieldBytes);
     WGPUBindGroupDescriptor bgd1{};
-    bgd1.layout = lrFieldPipeline_.getBindGroupLayout(0);
+    wgpu::BindGroupLayout bgLayout8 = lrFieldPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> bgLayout8Release(bgLayout8);
+    bgd1.layout = bgLayout8;
     bgd1.entryCount = e1.size();
     bgd1.entries = e1.data();
     wgpu::BindGroup bg1 = device_.createBindGroup(bgd1);
+    ScopedRelease<wgpu::BindGroup> bg1Release(bg1);
     WGPUBindGroupDescriptor bgd2{};
-    bgd2.layout = lrPipeline_.getBindGroupLayout(0);
+    wgpu::BindGroupLayout bgLayout9 = lrPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> bgLayout9Release(bgLayout9);
+    bgd2.layout = bgLayout9;
     bgd2.entryCount = e2.size();
     bgd2.entries = e2.data();
     wgpu::BindGroup bg2 = device_.createBindGroup(bgd2);
+    ScopedRelease<wgpu::BindGroup> bg2Release(bg2);
     wgpu::CommandEncoder enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     auto pass = enc.beginComputePass(wgpu::Default);
+    ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
     pass.setPipeline(lrFieldPipeline_);
     pass.setBindGroup(0, bg1, 0, nullptr);
     // One thread per (link, cluster-ray); past the per-dimension limit the
@@ -4246,6 +4388,7 @@ SlsChanWgpu::ltRayDispatch(const std::vector<uint32_t>& metaMaps,
     pass.end();
     wgpu::CommandBuffer cmd = enc.finish(wgpu::Default);
     queue_.submit(1, &cmd);
+    cmd.release();
     return true;
 }
 
@@ -4417,12 +4560,17 @@ SlsChanWgpu::pairSweepImpl(uint32_t nPairs,
     E(7, 117, psOutBuf_, outBytes);
     E(8, 118, psDopBuf_, std::max<uint64_t>(dopFlat.size() * 8, 256));
     WGPUBindGroupDescriptor bgd{};
-    bgd.layout = psPipeline_.getBindGroupLayout(0);
+    wgpu::BindGroupLayout bgLayout10 = psPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> bgLayout10Release(bgLayout10);
+    bgd.layout = bgLayout10;
     bgd.entryCount = 9;
     bgd.entries = entries.data();
     wgpu::BindGroup bg = device_.createBindGroup(bgd);
+    ScopedRelease<wgpu::BindGroup> bgRelease(bg);
     wgpu::CommandEncoder enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     auto pass = enc.beginComputePass(wgpu::Default);
+    ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
     pass.setPipeline(psPipeline_);
     pass.setBindGroup(0, bg, 0, nullptr);
     const uint32_t total = nPairs * nTx * nRx;
@@ -4431,6 +4579,7 @@ SlsChanWgpu::pairSweepImpl(uint32_t nPairs,
     enc.copyBufferToBuffer(psOutBuf_, 0, psStagingBuf_, 0, outBytes);
     wgpu::CommandBuffer cmd = enc.finish(wgpu::Default);
     queue_.submit(1, &cmd);
+    cmd.release();
     std::vector<float> out = mapReadBuffer<float>(psStagingBuf_, outBytes);
     return out;
 }
@@ -4711,6 +4860,7 @@ SlsChanWgpu::deferredContract(uint32_t nReq,
     queue_.writeBuffer(dhSvitBuf_, 0, svitFlat.data(), svBytes);
 
     auto layout0 = specPipeline.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> layout0Release(layout0);
     std::vector<wgpu::BindGroupEntry> entries(9, wgpu::Default);
     auto E = [&](int i, uint32_t b, wgpu::Buffer buf, uint64_t sz) {
         entries[i].binding = b;
@@ -4739,9 +4889,12 @@ SlsChanWgpu::deferredContract(uint32_t nReq,
     bgd.entryCount = static_cast<uint32_t>(entries.size());
     bgd.entries = entries.data();
     wgpu::BindGroup bg0 = device_.createBindGroup(bgd);
+    ScopedRelease<wgpu::BindGroup> bg0Release(bg0);
 
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     auto pass = enc.beginComputePass(wgpu::Default);
+    ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
     pass.setPipeline(specPipeline);
     pass.setBindGroup(0u, bg0, (size_t)0, nullptr);
     const uint64_t total = uint64_t(nReq) * numRb;
@@ -4765,7 +4918,7 @@ SlsChanWgpu::deferredContract(uint32_t nReq,
             t.psd = TakeDhStaging(psdBytes);
             enc.copyBufferToBuffer(dhPsdBuf_, 0, t.psd, 0, psdBytes);
         }
-        queue_.submit(enc.finish(wgpu::Default));
+        SubmitAndRelease(queue_, enc.finish(wgpu::Default));
         if (waveIdOut)
         {
             *waveIdOut = waveId;
@@ -4784,7 +4937,7 @@ SlsChanWgpu::deferredContract(uint32_t nReq,
     {
         enc.copyBufferToBuffer(dhPsdBuf_, 0, dhPsdStagingBuf_, 0, psdBytes);
     }
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     hOut = mapReadBuffer<std::complex<float>>(dhStagingBuf_, outBytes);
     if (psdOut)
@@ -4902,6 +5055,7 @@ SlsChanWgpu::genSpecChan(uint32_t linkIdx,
     // insertion and causes the GPU to stall. Per-call createBindGroup
     // is the right pattern when buffer contents change every dispatch.
     auto layout0 = specChanPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> layout0Release(layout0);
     std::vector<wgpu::BindGroupEntry> entries(5, wgpu::Default);
     auto E = [&](int i, uint32_t b, wgpu::Buffer buf, uint64_t sz = WGPU_WHOLE_SIZE) {
         entries[i].binding = b;
@@ -4920,9 +5074,12 @@ SlsChanWgpu::genSpecChan(uint32_t linkIdx,
     bgd.entryCount = static_cast<uint32_t>(entries.size());
     bgd.entries = entries.data();
     wgpu::BindGroup bg0 = device_.createBindGroup(bgd);
+    ScopedRelease<wgpu::BindGroup> bg0Release(bg0);
 
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     auto pass = enc.beginComputePass(wgpu::Default);
+    ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
     pass.setPipeline(specChanPipeline_);
     pass.setBindGroup(0u, bg0, (size_t)0, nullptr);
     const uint64_t total = uint64_t(numRxPorts) * numTxPorts * numRb;
@@ -4930,7 +5087,7 @@ SlsChanWgpu::genSpecChan(uint32_t linkIdx,
     pass.dispatchWorkgroups(groups, 1u, 1u);
     pass.end();
     enc.copyBufferToBuffer(specChanOutBuf_, 0, specChanStagingBuf_, 0, outBytes);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     return mapReadBuffer<std::complex<float>>(specChanStagingBuf_, outBytes);
 }
@@ -5069,6 +5226,7 @@ SlsChanWgpu::genSpecBatch(uint32_t nLinks,
     // Build bind group: {70=dispatch, 71=longTerm, 72=doppler, 73=delays,
     //                    74=rbFreqs, 77=powOut, 78=hOut}
     auto layout = genSpecPowPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> layoutRelease(layout);
     std::vector<wgpu::BindGroupEntry> entries(7, wgpu::Default);
     auto E = [&](int i, uint32_t b, wgpu::Buffer buf, uint64_t sz = WGPU_WHOLE_SIZE) {
         entries[i].binding = b;
@@ -5089,12 +5247,15 @@ SlsChanWgpu::genSpecBatch(uint32_t nLinks,
     bgd.entryCount = static_cast<uint32_t>(entries.size());
     bgd.entries = entries.data();
     wgpu::BindGroup bg = device_.createBindGroup(bgd);
+    ScopedRelease<wgpu::BindGroup> bgRelease(bg);
 
     // Submit compute pass without stalling -- caller drives the WaitIdle
     // once all M slot dispatches are queued (via waitForSpecBatch()).
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     {
         auto pass = enc.beginComputePass(wgpu::Default);
+        ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
         pass.setPipeline(genSpecPowPipeline_);
         pass.setBindGroup(0u, bg, (size_t)0, nullptr);
         const uint32_t total = nLinks * numRb;
@@ -5102,7 +5263,7 @@ SlsChanWgpu::genSpecBatch(uint32_t nLinks,
         pass.dispatchWorkgroups(xGrps, 1u, 1u);
         pass.end();
     }
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     // No waitIdle here -- batched caller calls waitForSpecBatch() after all M dispatches.
 }
 
@@ -5148,6 +5309,7 @@ SlsChanWgpu::computeInterfCov(const std::vector<float>& chanFlat,
         makeBuffer(outBytes, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
 
     auto layout = interfCovPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> layoutRelease(layout);
     std::vector<wgpu::BindGroupEntry> entries(4, wgpu::Default);
     auto E = [&](int i, uint32_t b, wgpu::Buffer buf, uint64_t sz = WGPU_WHOLE_SIZE) {
         entries[i].binding = b;
@@ -5164,10 +5326,13 @@ SlsChanWgpu::computeInterfCov(const std::vector<float>& chanFlat,
     bgd.entryCount = static_cast<uint32_t>(entries.size());
     bgd.entries = entries.data();
     wgpu::BindGroup bg = device_.createBindGroup(bgd);
+    ScopedRelease<wgpu::BindGroup> bgRelease(bg);
 
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     {
         auto pass = enc.beginComputePass(wgpu::Default);
+        ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
         pass.setPipeline(interfCovPipeline_);
         pass.setBindGroup(0u, bg, (size_t)0, nullptr);
         const uint32_t total = nRxPorts * nRxPorts * nRb;
@@ -5175,7 +5340,7 @@ SlsChanWgpu::computeInterfCov(const std::vector<float>& chanFlat,
         pass.end();
     }
     enc.copyBufferToBuffer(outBuf, 0, stagingBuf, 0, outBytes);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
 
     return mapReadBuffer<float>(stagingBuf, outBytes);
 }
@@ -5224,6 +5389,7 @@ SlsChanWgpu::uploadLtSlotsFlat(const std::vector<uint64_t>& offsets,
     }
     queue_.writeBuffer(ltStagingBuf_, 0, arena.data(), arenaBytes);
     wgpu::CommandEncoder enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     uint64_t src = 0;
     for (size_t k = 0; k < offsets.size(); ++k)
     {
@@ -5231,7 +5397,7 @@ SlsChanWgpu::uploadLtSlotsFlat(const std::vector<uint64_t>& offsets,
         enc.copyBufferToBuffer(ltStagingBuf_, src, dhLtCacheBuf_, offsets[k], bytes);
         src += bytes;
     }
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     return true;
 }
 
@@ -5256,13 +5422,14 @@ SlsChanWgpu::readLtSlots(const std::vector<uint64_t>& offsets,
         dhSlabStagingBuf_ = makeBuffer(total, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
     }
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     uint64_t dst = 0;
     for (size_t k = 0; k < offsets.size(); ++k)
     {
         enc.copyBufferToBuffer(dhLtCacheBuf_, offsets[k], dhSlabStagingBuf_, dst, bytes[k]);
         dst += bytes[k];
     }
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     out = mapReadBuffer<std::complex<float>>(dhSlabStagingBuf_, total);
     return out.size() * sizeof(std::complex<float>) == total;
@@ -5293,13 +5460,14 @@ SlsChanWgpu::readWaveSlabs(const std::vector<SlabReadSpec>& slabs,
         dhSlabStagingBuf_ = makeBuffer(total, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
     }
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     uint64_t dst = 0;
     for (const auto& sl : slabs)
     {
         enc.copyBufferToBuffer(dhWaves_[sl.waveId], sl.srcOffset, dhSlabStagingBuf_, dst, sl.bytes);
         dst += sl.bytes;
     }
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     out = mapReadBuffer<std::complex<float>>(dhSlabStagingBuf_, total);
     return out.size() * sizeof(std::complex<float>) == total;
@@ -5328,13 +5496,14 @@ SlsChanWgpu::readWaveSlabs(const std::vector<SlabReadSpec>& slabs, const SlabCon
         dhSlabStagingBuf_ = makeBuffer(total, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
     }
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     uint64_t dst = 0;
     for (const auto& sl : slabs)
     {
         enc.copyBufferToBuffer(dhWaves_[sl.waveId], sl.srcOffset, dhSlabStagingBuf_, dst, sl.bytes);
         dst += sl.bytes;
     }
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     return mapReadBufferWith(dhSlabStagingBuf_, total, [&](const void* mapped) {
         consume(static_cast<const std::complex<float>*>(mapped),
@@ -5381,6 +5550,7 @@ SlsChanWgpu::EncodeCovGather(wgpu::ComputePassEncoder& pass,
         }
     };
     auto gatherLayout = dhGatherPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> gatherLayoutRelease(gatherLayout);
     pass.setPipeline(dhGatherPipeline_);
     size_t groupIdx = 0;
     for (const auto& [waveId, specs] : byWave)
@@ -5431,6 +5601,7 @@ SlsChanWgpu::EncodeCovGather(wgpu::ComputePassEncoder& pass,
         gbgd.entryCount = static_cast<uint32_t>(ge.size());
         gbgd.entries = ge.data();
         wgpu::BindGroup gbg = device_.createBindGroup(gbgd);
+        ScopedRelease<wgpu::BindGroup> gbgRelease(gbg);
         pass.setBindGroup(0u, gbg, (size_t)0, nullptr);
         const uint64_t chunksPerSpec = (uint64_t(elems) + 7u) / 8u;
         const uint64_t threads = uint64_t(specs.size()) * chunksPerSpec;
@@ -5611,7 +5782,9 @@ SlsChanWgpu::computeInterfCovBatchResident(const std::vector<CovCopySpec>& copie
     wgpu::Buffer stagingBuf = covStagingBuf_;
 
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     auto pass = enc.beginComputePass(wgpu::Default);
+    ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
 
     // Gathers write chanBuf; dispatch-order visibility makes the covariance
     // dispatch below see the assembled input.
@@ -5622,6 +5795,7 @@ SlsChanWgpu::computeInterfCovBatchResident(const std::vector<CovCopySpec>& copie
 
     // Covariance dispatch over the assembled input.
     auto layout = interfCovBatchPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> layoutRelease(layout);
     std::vector<wgpu::BindGroupEntry> entries(5, wgpu::Default);
     auto E = [&](int i2, uint32_t b, wgpu::Buffer buf, uint64_t sz) {
         entries[i2].binding = b;
@@ -5639,13 +5813,14 @@ SlsChanWgpu::computeInterfCovBatchResident(const std::vector<CovCopySpec>& copie
     bgd.entryCount = static_cast<uint32_t>(entries.size());
     bgd.entries = entries.data();
     wgpu::BindGroup bg = device_.createBindGroup(bgd);
+    ScopedRelease<wgpu::BindGroup> bgRelease(bg);
     pass.setPipeline(interfCovBatchPipeline_);
     pass.setBindGroup(0u, bg, (size_t)0, nullptr);
     const uint64_t threads = static_cast<uint64_t>(nChunks) * nRxPorts * nRxPorts * nRb;
     pass.dispatchWorkgroups(static_cast<uint32_t>((threads + 63u) / 64u), 1u, 1u);
     pass.end();
     enc.copyBufferToBuffer(outBuf, 0, stagingBuf, 0, outBytes);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     return mapReadBuffer<float>(stagingBuf, outBytes);
 }
@@ -5736,7 +5911,9 @@ SlsChanWgpu::computeInterfCovPrecoded(const std::vector<CovCopySpec>& copies,
     queue_.writeBuffer(covNoiseBuf_, 0, noiseFlat.data(), noiseB);
 
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     auto pass = enc.beginComputePass(wgpu::Default);
+    ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
     if (!EncodeCovGather(pass, copies, covChanBuf_, chanB))
     {
         pass.end();
@@ -5757,10 +5934,13 @@ SlsChanWgpu::computeInterfCovPrecoded(const std::vector<CovCopySpec>& copies,
     E(5, 145, covNoiseBuf_, noiseB);
     E(6, 146, covOutBuf_, outBytes);
     wgpu::BindGroupDescriptor bgd = wgpu::Default;
-    bgd.layout = interfCovPrecPipeline_.getBindGroupLayout(0);
+    wgpu::BindGroupLayout bgLayout11 = interfCovPrecPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> bgLayout11Release(bgLayout11);
+    bgd.layout = bgLayout11;
     bgd.entryCount = static_cast<uint32_t>(entries.size());
     bgd.entries = entries.data();
     wgpu::BindGroup bg = device_.createBindGroup(bgd);
+    ScopedRelease<wgpu::BindGroup> bgRelease(bg);
     pass.setPipeline(interfCovPrecPipeline_);
     pass.setBindGroup(0u, bg, (size_t)0, nullptr);
     const uint64_t groups = (outElems + 63) / 64;
@@ -5768,7 +5948,7 @@ SlsChanWgpu::computeInterfCovPrecoded(const std::vector<CovCopySpec>& copies,
     pass.dispatchWorkgroups(gx, uint32_t((groups + gx - 1) / gx), 1);
     pass.end();
     enc.copyBufferToBuffer(covOutBuf_, 0, covStagingBuf_, 0, outBytes);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     return mapReadBuffer<float>(covStagingBuf_, outBytes);
 }
@@ -5837,6 +6017,7 @@ SlsChanWgpu::computeInterfCovBatch(const std::vector<float>& chanFlat,
     wgpu::Buffer stagingBuf = covStagingBuf_;
 
     auto layout = interfCovBatchPipeline_.getBindGroupLayout(0);
+    ScopedRelease<wgpu::BindGroupLayout> layoutRelease(layout);
     std::vector<wgpu::BindGroupEntry> entries(5, wgpu::Default);
     auto E = [&](int i, uint32_t b, wgpu::Buffer buf, uint64_t sz = WGPU_WHOLE_SIZE) {
         entries[i].binding = b;
@@ -5854,10 +6035,13 @@ SlsChanWgpu::computeInterfCovBatch(const std::vector<float>& chanFlat,
     bgd.entryCount = static_cast<uint32_t>(entries.size());
     bgd.entries = entries.data();
     wgpu::BindGroup bg = device_.createBindGroup(bgd);
+    ScopedRelease<wgpu::BindGroup> bgRelease(bg);
 
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     {
         auto pass = enc.beginComputePass(wgpu::Default);
+        ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
         pass.setPipeline(interfCovBatchPipeline_);
         pass.setBindGroup(0u, bg, (size_t)0, nullptr);
         const uint32_t total = nChunks * nRxPorts * nRxPorts * nRb;
@@ -5865,7 +6049,7 @@ SlsChanWgpu::computeInterfCovBatch(const std::vector<float>& chanFlat,
         pass.end();
     }
     enc.copyBufferToBuffer(outBuf, 0, stagingBuf, 0, outBytes);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
 
     return mapReadBuffer<float>(stagingBuf, outBytes);
 }
@@ -5893,8 +6077,9 @@ SlsChanWgpu::readSpecHBatchInto(uint32_t nLinks,
         uint64_t(nSlots) * nLinks * numRb * rxtx * sizeof(std::complex<float>);
     assert(reduceBatchOutBuf_.getSize() >= totalBytes);
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     enc.copyBufferToBuffer(reduceBatchOutBuf_, 0, reduceBatchStagingBuf_, 0, totalBytes);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     return mapReadBufferInto(reduceBatchStagingBuf_, totalBytes, dst);
 }
@@ -5911,8 +6096,9 @@ SlsChanWgpu::readPowBatchInto(uint32_t nLinks, uint32_t numRb, uint32_t nSlots, 
     const uint64_t totalBytes = 2ull * nSlots * nLinks * numRb * sizeof(float);
     assert(powBatchOutBuf_.getSize() >= totalBytes);
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     enc.copyBufferToBuffer(powBatchOutBuf_, 0, powBatchStagingBuf_, 0, totalBytes);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     return mapReadBufferInto(powBatchStagingBuf_, totalBytes, dst);
 }
@@ -5939,12 +6125,13 @@ SlsChanWgpu::readSpecHAndPowBatchInto(uint32_t nLinks,
     assert(reduceBatchOutBuf_.getSize() >= hBytes);
     assert(powBatchOutBuf_.getSize() >= powBytes);
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     // Beam sections are contiguous; beamIdx selects which to copy back.
     const uint64_t hSrcOff = uint64_t(beamIdx) * hBytes;
     const uint64_t powSrcOff = uint64_t(beamIdx) * powBytes;
     enc.copyBufferToBuffer(reduceBatchOutBuf_, hSrcOff, reduceBatchStagingBuf_, 0, hBytes);
     enc.copyBufferToBuffer(powBatchOutBuf_, powSrcOff, powBatchStagingBuf_, 0, powBytes);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     const bool okH = mapReadBufferInto(reduceBatchStagingBuf_, hBytes, hDst);
     const bool okP = mapReadBufferInto(powBatchStagingBuf_, powBytes, powDst);
@@ -5990,8 +6177,9 @@ SlsChanWgpu::readReducedPowInto(uint32_t nLinks, uint32_t numRb, float* dst)
     const uint64_t totalBytes = uint64_t(nLinks) * numRb * sizeof(float);
     assert(reduceBatchOutBuf_.getSize() >= totalBytes);
     auto enc = device_.createCommandEncoder(wgpu::Default);
+    ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     enc.copyBufferToBuffer(reduceBatchOutBuf_, 0, reduceBatchStagingBuf_, 0, totalBytes);
-    queue_.submit(enc.finish(wgpu::Default));
+    SubmitAndRelease(queue_, enc.finish(wgpu::Default));
     waitIdle();
     return mapReadBufferInto(reduceBatchStagingBuf_, totalBytes, dst);
 }
