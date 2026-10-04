@@ -6016,7 +6016,16 @@ ThreeGppChannelModelWgpuMezzanine::PrepareBucket(RefreshWorkspace& ws, BucketWor
     // -- Accumulators -------------------------------------------------
     bw.perLinkMatLen = size_t(bUSize) * bSSize * SlsChanWgpu::kMatMaxPages;
     bw.perLinkLT = ltCanDispatch ? size_t(ltSPorts) * ltUPorts * SlsChanWgpu::kMatMaxPages : 0;
-    matFlat.resize(size_t(nBucketLinks) * bw.perLinkMatLen);
+    // The host reads the element matrices only when they are copied into the
+    // channel matrices (see PopulateChannelMaps); otherwise they stay on the
+    // device and a bucket-sized buffer would only be zero-filled for nothing.
+    const bool wideBucket = m_ltRayOn && !m_hostMatrixAlways &&
+                            uint64_t(bw.ltSPorts) * bw.ltUPorts * 24u > LtRing().narrowElems;
+    const bool deviceOnly = HResidentEnabled() && m_ltRayOn && !m_hostMatrixAlways;
+    if (ws.forceMatReadback || (!ws.liteUncached && !wideBucket && !deviceOnly))
+    {
+        matFlat.resize(size_t(nBucketLinks) * bw.perLinkMatLen);
+    }
     longTermFlat.clear();
     if (ltCanDispatch)
     {
@@ -7174,17 +7183,11 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
             }
             ChannelMatrix* matrix = PeekPointer(matrixRef);
             matrix->m_generatedTime = Simulator::Now();
-            matrix->m_nodeIds = std::make_pair(ctx.sMob->GetObject<Node>()->GetId(),
-                                               ctx.uMob->GetObject<Node>()->GetId());
+            matrix->m_nodeIds = std::make_pair(ctx.sNodeId, ctx.uNodeId);
             matrix->m_antennaPair = std::make_pair(ctx.sAntId, ctx.uAntId);
             const size_t perPage = size_t(bUSize) * bSSize;
             const size_t linkBase = bi * perLinkMatLen;
             const size_t linkCells = perPage * size_t(numOverallCluster);
-            NS_ASSERT_MSG(linkBase + linkCells <= matFlat.size(),
-                          "Mez::Populate: matFlat OOB: linkBase="
-                              << linkBase << " linkCells=" << linkCells << " matFlat.size()="
-                              << matFlat.size() << " (lspReadIdx=" << ctx.lspReadIdx
-                              << " perLinkMatLen=" << perLinkMatLen << ")");
             // Element-matrix value copy (float GPU output -> the ns-3
             // double ChannelMatrix). In steady state these VALUES are
             // rarely consumed: PRX evals are served from the spec/lt
@@ -7212,6 +7215,11 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
             const bool deviceOnly = HResidentEnabled() && m_ltRayOn && !m_hostMatrixAlways;
             if (!wideBucket && !deviceOnly && (!skipMatCopy || firstFill))
             {
+                NS_ASSERT_MSG(linkBase + linkCells <= matFlat.size(),
+                              "Mez::Populate: matFlat OOB: linkBase="
+                                  << linkBase << " linkCells=" << linkCells << " matFlat.size()="
+                                  << matFlat.size() << " (lspReadIdx=" << ctx.lspReadIdx
+                                  << " perLinkMatLen=" << perLinkMatLen << ")");
                 const std::complex<float>* __restrict__ src = matFlat.data() + linkBase;
                 std::complex<double>* __restrict__ dst = matrix->m_channel.GetPagePtr(0);
                 for (size_t k = 0; k < linkCells; ++k)
