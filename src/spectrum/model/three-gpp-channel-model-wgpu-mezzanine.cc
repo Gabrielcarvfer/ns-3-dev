@@ -6703,8 +6703,6 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
     {
         SLS_PHASE_SCOPE("Mez::Populate");
         constexpr uint32_t numClusters_pop = SlsChanWgpu::kMatMaxPages;
-        Ptr<ParamsTable> dummyTable = Create<ParamsTable>();
-        dummyTable->m_cDS = 0.0;
         bucketDelaysFlat.assign(size_t(nBucketLinks) * numClusters_pop, 0.0f);
         bucketSpatialProj.assign(size_t(nBucketLinks) * numClusters_pop, 0.0);
         for (uint32_t bi = 0; bi < nBucketLinks; ++bi)
@@ -6910,21 +6908,23 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
             // Z_n from the generated powers: Z_n = -10 log10(P_n / e^{-tau_n
             // (r-1)/(r DS)}) up to one common constant, which the
             // normalization in GenerateClusterPowers cancels exactly.
+            // r_tau, the cluster count and the cluster delay spread depend on the
+            // scenario and the condition only, so the refresh's three tables
+            // serve every link.
+            const Ptr<const ParamsTable>& tbl =
+                params->m_o2iCondition == ChannelCondition::O2I
+                    ? ws.tO2i
+                    : (params->m_losCondition == ChannelCondition::LOS ? ws.tLos : ws.tNlos);
+            NS_ABORT_MSG_IF(!tbl, "No parameter table for a device-filled link");
             {
-                // r_tau and the cluster count depend on the scenario and the
-                // condition only, so the refresh's three tables serve every link.
-                const Ptr<const ParamsTable>& tbl =
-                    params->m_o2iCondition == ChannelCondition::O2I
-                        ? ws.tO2i
-                        : (params->m_losCondition == ChannelCondition::LOS ? ws.tLos : ws.tNlos);
                 // The host procedure A walks one shadowing term per cluster of
                 // the table, pruned clusters included, as the CPU model draws
                 // them; the pruned ones stay at zero.
                 params->m_clusterShadowing.assign(
-                    tbl ? std::max<size_t>(cp.nCluster, tbl->m_numOfCluster) : cp.nCluster,
+                    std::max<size_t>(cp.nCluster, tbl->m_numOfCluster),
                     0.0);
                 const double ds = params->m_DS;
-                if (tbl && ds > 0.0)
+                if (ds > 0.0)
                 {
                     const double rTau = tbl->m_rTau;
                     for (uint32_t c = 0; c < cp.nCluster; ++c)
@@ -6971,8 +6971,13 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
                 d += params->m_dis3D / 3e8;
             }
 
+            // The two strongest clusters split into three sub-clusters each,
+            // delayed by 0, 1.28 and 2.56 times the cluster delay spread of
+            // the link's table (TR 38.901 Table 7.5-5), as the device's own
+            // CIR kernel and the CPU model place them; the device spectrum
+            // kernels take these delays from here.
             FindStrongestClusters(params,
-                                  dummyTable,
+                                  tbl,
                                   &params->m_cluster1st,
                                   &params->m_cluster2nd,
                                   &params->m_delay,

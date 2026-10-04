@@ -7019,6 +7019,156 @@ ThreeGppGpuHostUpdateShapeTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * The sub-clusters of the two strongest clusters of a parameter set the
+ * device fills are delayed by 1.28 and 2.56 times the cluster delay spread of
+ * the link's table (TR 38.901 Table 7.5-5), as the CPU model and the device's
+ * CIR kernel place them. The device spectrum kernels take these delays from
+ * the parameter set; the fill used a zero delay spread, which put every
+ * sub-cluster on its cluster's delay.
+ */
+class ThreeGppGpuSubClusterDelayTest : public TestCase
+{
+  public:
+    ThreeGppGpuSubClusterDelayTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuSubClusterDelayTest::ThreeGppGpuSubClusterDelayTest()
+    : TestCase("Device parameter sets delay the strongest sub-clusters by the cluster delay spread")
+{
+}
+
+void
+ThreeGppGpuSubClusterDelayTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute("UpdatePeriod", TimeValue(MilliSeconds(100)));
+    spectrumLoss->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+            "LinkO2iConditionToAntennaHeight",
+            BooleanValue(true))));
+
+    auto makeAntenna = [](uint32_t rows, uint32_t cols) {
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        PhasedArrayModel::ComplexVector w(ant->GetNumElems());
+        for (size_t e = 0; e < ant->GetNumElems(); ++e)
+        {
+            w[e] = 1.0 / std::sqrt(double(ant->GetNumElems()));
+        }
+        ant->SetBeamformingVector(w);
+        return ant;
+    };
+    auto attach = [](Ptr<MobilityModel> mob) {
+        auto node = CreateObject<Node>();
+        node->AggregateObject(mob);
+        return mob;
+    };
+    auto site = attach(CreateObject<ConstantPositionMobilityModel>());
+    site->SetPosition(Vector(0.0, 0.0, 25.0));
+    auto siteAnt = makeAntenna(2, 2);
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (uint32_t u = 0; u < 16; ++u)
+    {
+        const double a = 2.0 * M_PI * u / 16;
+        const double r = 40.0 + 30.0 * u;
+        auto term = attach(CreateObject<ConstantPositionMobilityModel>());
+        term->SetPosition(Vector(r * std::cos(a), r * std::sin(a), 1.5));
+        specs.push_back({site, term, siteAnt, makeAntenna(1, 2)});
+    }
+
+    Bands bands;
+    for (uint32_t rb = 0; rb < 12; ++rb)
+    {
+        BandInfo bi;
+        bi.fl = 4e9 + rb * 180e3;
+        bi.fc = bi.fl + 90e3;
+        bi.fh = bi.fl + 180e3;
+        bands.push_back(bi);
+    }
+    auto spectrumModel = Create<SpectrumModel>(bands);
+
+    uint32_t populated = 0;
+    uint32_t misplaced = 0;
+    Simulator::Schedule(MilliSeconds(10), [&]() { channel->PrepareLinks(specs); });
+    Simulator::Schedule(MilliSeconds(10) + MicroSeconds(1), [&]() {
+        for (const auto& spec : specs)
+        {
+            auto params = Create<SpectrumSignalParameters>();
+            params->psd = Create<SpectrumValue>(spectrumModel);
+            (*params->psd) = 1.0;
+            spectrumLoss->CalcRxPowerSpectralDensity(params,
+                                                     spec.a,
+                                                     spec.b,
+                                                     spec.aAntenna,
+                                                     spec.bAntenna,
+                                                     spec.aAntenna->GetBeamformingVector(),
+                                                     spec.bAntenna->GetBeamformingVector());
+        }
+        channel->EnsureBatchFresh();
+        for (const auto& spec : specs)
+        {
+            auto params = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+                channel->GetParams(spec.a, spec.b));
+            if (!params || params->m_reducedClusterNumber == 0)
+            {
+                continue;
+            }
+            auto table = channel->GetThreeGppTable(
+                spec.a,
+                spec.b,
+                channel->m_channelConditionModel->GetChannelCondition(spec.a, spec.b));
+            ++populated;
+            // Sub-clusters follow the clusters: 1.28 and 2.56 cDS after the
+            // strongest, then after the second strongest when it differs.
+            const auto& d = params->m_delay;
+            const uint8_t n = params->m_reducedClusterNumber;
+            std::vector<double> expected;
+            const uint8_t c1 = params->m_cluster1st;
+            const uint8_t c2 = params->m_cluster2nd;
+            const auto split = [&](uint8_t c) {
+                expected.push_back(d[c] + 1.28 * table->m_cDS);
+                expected.push_back(d[c] + 2.56 * table->m_cDS);
+            };
+            if (c1 == c2)
+            {
+                split(c1);
+            }
+            else
+            {
+                split(std::min(c1, c2));
+                split(std::max(c1, c2));
+            }
+            bool ok = d.size() == n + expected.size();
+            for (size_t k = 0; ok && k < expected.size(); ++k)
+            {
+                ok = std::abs(d[n + k] - expected[k]) < 1e-12;
+            }
+            misplaced += !ok;
+        }
+    });
+    Simulator::Stop(MilliSeconds(20));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_EQ(populated, specs.size(), "the device did not fill every link");
+    NS_TEST_EXPECT_MSG_EQ(misplaced, 0, "parameter sets with misplaced sub-cluster delays");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * Shared fixture of the sparse link table tests: a UMa model whose transmitting
  * terminals ride the device on the sparse link table, a 12-RB band and node
  * builders. A terminal carries a NetDevice that is not a base station's, which
@@ -9529,6 +9679,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuStaticTerminalTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuGridResizeTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuHostUpdateShapeTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuSubClusterDelayTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSparseTableTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMovingTransmitterTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuHostMatrixWithoutHookTest(), TestCase::Duration::QUICK);

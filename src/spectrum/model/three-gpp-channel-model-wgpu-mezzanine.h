@@ -26,6 +26,7 @@ class ThreeGppGpuPrecodedCovarianceTest; // reads the resident channels
 class ThreeGppGpuSubWaveTest;            // lowers the sub-wave length
 class ThreeGppGpuGridResizeTest;         // reads the grid stamp
 class ThreeGppGpuHostUpdateShapeTest;    // reads the parameter tables
+class ThreeGppGpuSubClusterDelayTest;    // reads the parameter tables
 class ThreeGppGpuSparseTableTest;        // switches the sparse link table on
 struct SparseTableFixture;               // switches the sparse link table on
 class ThreeGppGpuMovingTransmitterTest;  // switches the sparse link table on
@@ -1806,6 +1807,7 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     friend class ::ThreeGppGpuSubWaveTest;
     friend class ::ThreeGppGpuGridResizeTest;
     friend class ::ThreeGppGpuHostUpdateShapeTest;
+    friend class ::ThreeGppGpuSubClusterDelayTest;
     friend class ::ThreeGppGpuSparseTableTest;
     friend struct ::SparseTableFixture;
     friend class ::ThreeGppGpuMovingTransmitterTest;
