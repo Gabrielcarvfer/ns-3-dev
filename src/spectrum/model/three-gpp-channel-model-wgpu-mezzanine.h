@@ -23,6 +23,7 @@ class ThreeGppGpuMultiCellTest; // plants a lost resident target
 class ThreeGppGpuMatrixRegistrationTest; // reads the matrix registrations
 class ThreeGppGpuWaveSplitTest;          // caps the long-term ring
 class ThreeGppGpuPrecodedCovarianceTest; // reads the resident channels
+class ThreeGppGpuSubWaveTest;            // lowers the sub-wave length
 
 namespace ns3
 {
@@ -312,6 +313,11 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
 
     /// Execute every queued deferred spectrum request (same-timestamp event).
     void FlushDeferredSpec() const;
+
+    /// Requests queued in one instant before the queue is started on the
+    /// device without waiting, so the device works while the deliveries of
+    /// the instant are still being evaluated.
+    static constexpr size_t kSubWaveRequests = 2048;
 
     /**
      * Register a BS->UE link for GPU generation before any evaluation of it
@@ -1353,6 +1359,66 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
      */
     void StampChanSlot(uint32_t slot) const;
 
+    /// One started contraction of a queued wave, read at completion.
+    struct PendingDeferredChunk
+    {
+        std::vector<size_t> idxs;    ///< requests of the wave in this chunk
+        std::vector<uint32_t> hOffs; ///< their H offsets in the output wave
+        uint32_t numRb{0};           ///< resource blocks of the chunk
+        uint64_t waveId{0};          ///< resident output wave
+        uint64_t ticket{0};          ///< data plane ticket
+    };
+
+    /// A queued wave whose contractions were started but not yet read.
+    struct PendingDeferredWave
+    {
+        std::vector<DeferredSpecReq> work;        ///< the wave's requests
+        std::vector<PendingDeferredChunk> chunks; ///< its started contractions
+    };
+
+    mutable std::deque<PendingDeferredWave> m_pendingWaves; ///< started, in submission order
+    size_t m_subWaveRequests{kSubWaveRequests};             ///< queue length that starts a sub-wave
+    mutable uint64_t m_subWavesStarted{0};                  ///< sub-waves started before the flush
+
+    /**
+     * Start the queued requests on the device. With resident H and long
+     * terms, the contractions are started without waiting and the wave is
+     * kept until CompleteDeferredWaves; otherwise the wave is completed here.
+     */
+    void SubmitDeferredWave() const;
+
+    /// Read every started wave, in submission order, and finish its requests.
+    void CompleteDeferredWaves() const;
+
+    /**
+     * Serve the requests that no contraction served on the host, and recycle
+     * the wave's request objects.
+     * @param work the wave's requests
+     */
+    void FinishDeferredWaveOnHost(std::vector<DeferredSpecReq>& work) const;
+
+    /**
+     * Write the results of one contraction into its requests.
+     * @param work the wave's requests
+     * @param idxs requests of the wave in the contraction
+     * @param hOffs their H offsets in the output wave
+     * @param numRb resource blocks
+     * @param waveId the resident output wave
+     * @param hOut the H wave, when it was read back
+     * @param psdRows the PSD per (request, rb)
+     * @param registerResident record the matrices as resident on the device
+     * @param served receives the requests served
+     */
+    void FinishDeferredChunk(std::vector<DeferredSpecReq>& work,
+                             const std::vector<size_t>& idxs,
+                             const std::vector<uint32_t>& hOffs,
+                             uint32_t numRb,
+                             uint64_t waveId,
+                             const std::vector<std::complex<float>>& hOut,
+                             const std::vector<float>& psdRows,
+                             bool registerResident,
+                             std::vector<size_t>& served) const;
+
     /**
      * Dispatch the requests queued so far when a ring has no slot left for
      * this wave, so the rest of the wave continues in the freed rings instead
@@ -1716,6 +1782,7 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     friend class ::ThreeGppGpuMatrixRegistrationTest;
     friend class ::ThreeGppGpuWaveSplitTest;
     friend class ::ThreeGppGpuPrecodedCovarianceTest;
+    friend class ::ThreeGppGpuSubWaveTest;
 
     /// Recycled deferred-H target matrices. Every request used to
     /// Create<Complex3DVector> (54 KB zero-init valarray) -- measured as the

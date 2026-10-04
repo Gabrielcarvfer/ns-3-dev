@@ -11,6 +11,7 @@
 #include <complex>
 #include <cstdint>
 #include <functional>
+#include <unordered_map>
 #include <vector>
 
 namespace ns3
@@ -206,6 +207,89 @@ class SlsChanDataPlane
                                   std::vector<float>* psdOut = nullptr) = 0;
 
     /**
+     * Start a deferred contraction that keeps H on the device, without
+     * waiting for it; deferredContractFinish waits for it and returns its
+     * probe and PSD. Starts complete in submission order. The arguments are
+     * deferredContract's with skipReadback set.
+     *
+     * @param nReq requests
+     * @param numRb resource blocks (uniform)
+     * @param rxtx rx*tx port product (uniform)
+     * @param meta per-request {ltOff, dtOff, nCluster | nRx<<16, hOff} in complex units
+     * @param ltFlat concatenated longTermT per request (ignored when ltResident)
+     * @param delayFlat per-cluster (frac(f0*d), d) pairs
+     * @param dopFlat per-cluster eval-time Doppler phasors
+     * @param rbFreqs RB centre frequencies as offsets from f0
+     * @param svitFlat per-request per-RB sqrtVit
+     * @param waveIdOut id of the resident output wave
+     * @param ltResident read LT from the LT cache at absolute offsets
+     * @param wantPsd also produce the in-kernel no-precoding PSD
+     * @param ticketOut receives the ticket for deferredContractFinish
+     * @return false if the contraction could not start (caller falls back)
+     */
+    virtual bool deferredContractStart(uint32_t nReq,
+                                       uint32_t numRb,
+                                       uint32_t rxtx,
+                                       const std::vector<std::array<uint32_t, 4>>& meta,
+                                       const std::vector<std::complex<float>>& ltFlat,
+                                       const std::vector<float>& delayFlat,
+                                       const std::vector<std::complex<float>>& dopFlat,
+                                       const std::vector<float>& rbFreqs,
+                                       const std::vector<float>& svitFlat,
+                                       uint64_t* waveIdOut,
+                                       bool ltResident,
+                                       bool wantPsd,
+                                       uint64_t& ticketOut)
+    {
+        StartedContract r;
+        if (!deferredContract(nReq,
+                              numRb,
+                              rxtx,
+                              meta,
+                              ltFlat,
+                              delayFlat,
+                              dopFlat,
+                              rbFreqs,
+                              svitFlat,
+                              r.probe,
+                              waveIdOut,
+                              true,
+                              ltResident,
+                              wantPsd ? &r.psd : nullptr))
+        {
+            return false;
+        }
+        ticketOut = ++m_lastTicket;
+        m_started.emplace(ticketOut, std::move(r));
+        return true;
+    }
+
+    /**
+     * Wait for a started contraction.
+     * @param ticket the ticket deferredContractStart returned
+     * @param probe receives the 256 B sentinel window of the output wave
+     * @param psdOut receives the PSD per (req, rb) when it was requested
+     * @return false if the contraction failed (caller falls back)
+     */
+    virtual bool deferredContractFinish(uint64_t ticket,
+                                        std::vector<std::complex<float>>& probe,
+                                        std::vector<float>* psdOut)
+    {
+        auto it = m_started.find(ticket);
+        if (it == m_started.end())
+        {
+            return false;
+        }
+        probe = std::move(it->second.probe);
+        if (psdOut)
+        {
+            *psdOut = std::move(it->second.psd);
+        }
+        m_started.erase(it);
+        return !probe.empty();
+    }
+
+    /**
      * @param waveId id returned by deferredContract
      * @return true while the wave buffer is resident
      */
@@ -398,6 +482,17 @@ class SlsChanDataPlane
     {
         return {};
     }
+
+  private:
+    /// Results of a contraction the default deferredContractStart ran at once.
+    struct StartedContract
+    {
+        std::vector<std::complex<float>> probe; ///< sentinel window
+        std::vector<float> psd;                 ///< PSD per (req, rb)
+    };
+
+    std::unordered_map<uint64_t, StartedContract> m_started; ///< ticket -> results
+    uint64_t m_lastTicket{0};                                ///< last ticket issued
 };
 
 /**

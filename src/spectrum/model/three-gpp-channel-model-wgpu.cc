@@ -4752,30 +4752,32 @@ SlsChanWgpu::deferredContract(uint32_t nReq,
     if (skipReadback)
     {
         // M5: H stays resident. Copy a 256 B sentinel window so a silently
-        // invalidated submit is still detectable (all-zero probe).
-        const uint64_t probeBytes = std::min<uint64_t>(outBytes, 256);
-        if (!dhProbeStagingBuf_)
-        {
-            dropBuffer(dhProbeStagingBuf_);
-            dhProbeStagingBuf_ = makeBuffer(256, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
-        }
-        enc.copyBufferToBuffer(waveBuf, 0, dhProbeStagingBuf_, 0, probeBytes);
+        // invalidated submit is still detectable (all-zero probe). Each
+        // contraction reads back through its own staging buffers, so several
+        // can be in flight.
+        DhTicket t;
+        t.probeBytes = std::min<uint64_t>(outBytes, 256);
+        t.probe = TakeDhStaging(256);
+        enc.copyBufferToBuffer(waveBuf, 0, t.probe, 0, t.probeBytes);
         if (psdOut)
         {
-            enc.copyBufferToBuffer(dhPsdBuf_, 0, dhPsdStagingBuf_, 0, psdBytes);
+            t.psdBytes = psdBytes;
+            t.psd = TakeDhStaging(psdBytes);
+            enc.copyBufferToBuffer(dhPsdBuf_, 0, t.psd, 0, psdBytes);
         }
         queue_.submit(enc.finish(wgpu::Default));
-        waitIdle();
-        hOut = mapReadBuffer<std::complex<float>>(dhProbeStagingBuf_, probeBytes);
-        if (psdOut)
-        {
-            *psdOut = mapReadBuffer<float>(dhPsdStagingBuf_, psdBytes);
-        }
         if (waveIdOut)
         {
             *waveIdOut = waveId;
         }
-        return !hOut.empty();
+        if (dhStartTicket_)
+        {
+            *dhStartTicket_ = ++dhLastTicket_;
+            dhTickets_.emplace(*dhStartTicket_, t);
+            return true;
+        }
+        waitIdle();
+        return FinishDhTicket(t, hOut, psdOut);
     }
     enc.copyBufferToBuffer(waveBuf, 0, dhStagingBuf_, 0, outBytes);
     if (psdOut)
@@ -5436,6 +5438,111 @@ SlsChanWgpu::EncodeCovGather(wgpu::ComputePassEncoder& pass,
     }
 
     return true;
+}
+
+wgpu::Buffer
+SlsChanWgpu::TakeDhStaging(uint64_t bytes)
+{
+    for (size_t i = 0; i < dhStagingFree_.size(); ++i)
+    {
+        if (dhStagingFree_[i].getSize() >= bytes)
+        {
+            wgpu::Buffer b = dhStagingFree_[i];
+            dhStagingFree_.erase(dhStagingFree_.begin() + i);
+            return b;
+        }
+    }
+    uint64_t size = 256;
+    while (size < bytes)
+    {
+        size <<= 1;
+    }
+    return makeBuffer(size, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
+}
+
+bool
+SlsChanWgpu::FinishDhTicket(DhTicket& t,
+                            std::vector<std::complex<float>>& probe,
+                            std::vector<float>* psdOut)
+{
+    probe = mapReadBuffer<std::complex<float>>(t.probe, t.probeBytes);
+    if (psdOut && t.psd)
+    {
+        *psdOut = mapReadBuffer<float>(t.psd, t.psdBytes);
+    }
+    for (wgpu::Buffer* b : {&t.probe, &t.psd})
+    {
+        if (!*b)
+        {
+            continue;
+        }
+        if (dhStagingFree_.size() < 64)
+        {
+            dhStagingFree_.push_back(*b);
+        }
+        else
+        {
+            dropBuffer(*b);
+        }
+    }
+    return !probe.empty();
+}
+
+bool
+SlsChanWgpu::deferredContractStart(uint32_t nReq,
+                                   uint32_t numRb,
+                                   uint32_t rxtx,
+                                   const std::vector<std::array<uint32_t, 4>>& meta,
+                                   const std::vector<std::complex<float>>& ltFlat,
+                                   const std::vector<float>& delayFlat,
+                                   const std::vector<std::complex<float>>& dopFlat,
+                                   const std::vector<float>& rbFreqs,
+                                   const std::vector<float>& svitFlat,
+                                   uint64_t* waveIdOut,
+                                   bool ltResident,
+                                   bool wantPsd,
+                                   uint64_t& ticketOut)
+{
+    std::vector<std::complex<float>> unused;
+    std::vector<float> psdUnused;
+    dhStartTicket_ = &ticketOut;
+    const bool ok = deferredContract(nReq,
+                                     numRb,
+                                     rxtx,
+                                     meta,
+                                     ltFlat,
+                                     delayFlat,
+                                     dopFlat,
+                                     rbFreqs,
+                                     svitFlat,
+                                     unused,
+                                     waveIdOut,
+                                     true,
+                                     ltResident,
+                                     wantPsd ? &psdUnused : nullptr);
+    dhStartTicket_ = nullptr;
+    return ok;
+}
+
+bool
+SlsChanWgpu::deferredContractFinish(uint64_t ticket,
+                                    std::vector<std::complex<float>>& probe,
+                                    std::vector<float>* psdOut)
+{
+    auto it = dhTickets_.find(ticket);
+    if (it == dhTickets_.end())
+    {
+        return false;
+    }
+    DhTicket t = it->second;
+    dhTickets_.erase(it);
+    const bool ok = FinishDhTicket(t, probe, psdOut);
+    if (dhTickets_.empty())
+    {
+        // Recycle the upload staging of the waves just read.
+        device_.tick();
+    }
+    return ok;
 }
 
 std::vector<float>

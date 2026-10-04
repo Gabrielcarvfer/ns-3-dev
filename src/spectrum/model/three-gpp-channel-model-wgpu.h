@@ -15,6 +15,7 @@
 #include <iostream>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // HDF5 include (optional, conditional on SLS_CHAN_HDF5)
@@ -1044,6 +1045,22 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
      * @param out receives the concatenated slab payloads in request order
      * @return true on success (false: caller must not trust @p out)
      */
+    bool deferredContractStart(uint32_t nReq,
+                               uint32_t numRb,
+                               uint32_t rxtx,
+                               const std::vector<std::array<uint32_t, 4>>& meta,
+                               const std::vector<std::complex<float>>& ltFlat,
+                               const std::vector<float>& delayFlat,
+                               const std::vector<std::complex<float>>& dopFlat,
+                               const std::vector<float>& rbFreqs,
+                               const std::vector<float>& svitFlat,
+                               uint64_t* waveIdOut,
+                               bool ltResident,
+                               bool wantPsd,
+                               uint64_t& ticketOut) override;
+    bool deferredContractFinish(uint64_t ticket,
+                                std::vector<std::complex<float>>& probe,
+                                std::vector<float>* psdOut) override;
     bool readWaveSlabs(const std::vector<SlabReadSpec>& slabs,
                        std::vector<std::complex<float>>& out) override;
     bool readWaveSlabs(const std::vector<SlabReadSpec>& slabs,
@@ -1486,10 +1503,41 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
     wgpu::ComputePipeline specChanPipeline_;
     wgpu::ComputePipeline deferredSpecPipeline_;   ///< deferred_spec_kernel
     wgpu::ComputePipeline deferredSpecWgPipeline_; ///< deferred_spec_wg_kernel
-    wgpu::ComputePipeline dhGatherPipeline_;       ///< dh_gather_kernel
-    wgpu::ComputePipeline interfCovPrecPipeline_;  ///< gen_interf_cov_prec_kernel
-    wgpu::Buffer covChunkDescBuf_;                 ///< precoded covariance: per-chunk ranges
-    wgpu::Buffer covGramBuf_;                      ///< precoded covariance: Gram matrices
+
+    /// Readback of one started deferred contraction.
+    struct DhTicket
+    {
+        wgpu::Buffer probe;     ///< sentinel window staging
+        wgpu::Buffer psd;       ///< PSD staging, if requested
+        uint64_t probeBytes{0}; ///< bytes in probe
+        uint64_t psdBytes{0};   ///< bytes in psd
+    };
+
+    std::unordered_map<uint64_t, DhTicket> dhTickets_; ///< started, not finished
+    uint64_t dhLastTicket_{0};                         ///< last ticket issued
+    uint64_t* dhStartTicket_{nullptr};                 ///< set while starting asynchronously
+    std::vector<wgpu::Buffer> dhStagingFree_;          ///< idle readback staging buffers
+
+    /**
+     * @param bytes the size needed
+     * @return an idle MapRead staging buffer of at least that size
+     */
+    wgpu::Buffer TakeDhStaging(uint64_t bytes);
+
+    /**
+     * Map a contraction's staging buffers and return them to the pool.
+     * @param t the contraction's readback
+     * @param probe receives the sentinel window
+     * @param psdOut receives the PSD, if requested
+     * @return false if the sentinel window could not be read
+     */
+    bool FinishDhTicket(DhTicket& t,
+                        std::vector<std::complex<float>>& probe,
+                        std::vector<float>* psdOut);
+    wgpu::ComputePipeline dhGatherPipeline_;      ///< dh_gather_kernel
+    wgpu::ComputePipeline interfCovPrecPipeline_; ///< gen_interf_cov_prec_kernel
+    wgpu::Buffer covChunkDescBuf_;                ///< precoded covariance: per-chunk ranges
+    wgpu::Buffer covGramBuf_;                     ///< precoded covariance: Gram matrices
 
     /**
      * Record the gathers that copy resident channels into a covariance input.

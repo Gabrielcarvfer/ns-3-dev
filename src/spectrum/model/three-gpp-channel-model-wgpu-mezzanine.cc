@@ -1914,6 +1914,12 @@ ThreeGppChannelModelWgpuMezzanine::TryDeferSpectrumChannelMatrix(
         m_deferredFlushScheduled = true;
         Simulator::ScheduleNow(&ThreeGppChannelModelWgpuMezzanine::FlushDeferredSpec, this);
     }
+    if (m_deferredSpecQueue.size() >= m_subWaveRequests && HResidentEnabled() && s_ltResident)
+    {
+        // Start what the instant queued so far; the flush reads it back.
+        ++m_subWavesStarted;
+        SubmitDeferredWave();
+    }
     return h;
 }
 
@@ -2080,7 +2086,278 @@ ThreeGppChannelModelWgpuMezzanine::MaterializeResidentHBatch(
 }
 
 void
+ThreeGppChannelModelWgpuMezzanine::FinishDeferredChunk(std::vector<DeferredSpecReq>& work,
+                                                       const std::vector<size_t>& idxs,
+                                                       const std::vector<uint32_t>& hOffs,
+                                                       uint32_t numRb,
+                                                       uint64_t waveId,
+                                                       const std::vector<std::complex<float>>& hOut,
+                                                       const std::vector<float>& psdRows,
+                                                       bool registerResident,
+                                                       std::vector<size_t>& served) const
+{
+    static const bool s_ltResident = []() {
+        const char* e = std::getenv("MEZ_LT_RESIDENT");
+        return e && e[0] == '1';
+    }();
+    static const bool s_kernelPsd = []() {
+        const char* e = std::getenv("MEZ_PSD_KERNEL");
+        return e && e[0] == '1';
+    }();
+    const bool hResident = HResidentEnabled();
+    SlsChanDataPlane* gpu = DataPlane();
+    for (size_t k = 0; k < idxs.size(); ++k)
+    {
+        auto& req = work[idxs[k]];
+        if (s_kernelPsd)
+        {
+            static uint64_t s_psdWb = 0;
+            if (((++s_psdWb) % 20000) == 1)
+            {
+                std::fprintf(stderr,
+                             "[MEZ_PSD] wb#%llu psd=%p rows=%zu need=%zu v0=%g\n",
+                             (unsigned long long)s_psdWb,
+                             (void*)PeekPointer(req.psd),
+                             psdRows.size(),
+                             (k + 1) * size_t(numRb),
+                             psdRows.empty() ? -1.0 : double(psdRows[k * size_t(numRb)]));
+            }
+        }
+        static const int s_psdAudit = []() {
+            const char* e = std::getenv("MEZ_PSD_AUDIT");
+            return e ? std::atoi(e) : 0;
+        }();
+        if (s_psdAudit == 2 && req.psd && psdRows.size() >= (k + 1) * size_t(numRb))
+        {
+            // Mode 2: req.psd currently holds the CPU psdOut (the
+            // hooked skip is disabled by the audit); compare the
+            // kernel row against it BEFORE the overwrite below.
+            const float* kout = psdRows.data() + k * size_t(numRb);
+            double worst = 0.0;
+            uint32_t worstRb = 0;
+            double worstRef = 0.0;
+            double worstK = 0.0;
+            for (uint32_t rb = 0; rb < numRb; ++rb)
+            {
+                const double ref = (*req.psd)[rb];
+                const double kv = double(kout[rb]);
+                if (ref <= 0.0)
+                {
+                    continue;
+                }
+                const double rerr = std::abs(kv - ref) / ref;
+                if (rerr > worst)
+                {
+                    worst = rerr;
+                    worstRb = rb;
+                    worstRef = ref;
+                    worstK = kv;
+                }
+            }
+            static uint64_t s_n2 = 0;
+            static uint64_t s_b2 = 0;
+            if (worst > 0.05)
+            {
+                ++s_b2;
+                if (s_b2 <= 6 && req.auditLtOff != UINT32_MAX)
+                {
+                    std::vector<std::complex<float>> slotBuf;
+                    if (gpu->readLtSlots({uint64_t(req.ltOff) * sizeof(std::complex<float>)},
+                                         {req.ltLen},
+                                         slotBuf) &&
+                        slotBuf.size() >= req.ltLen)
+                    {
+                        const auto* truth = m_deferredLtArena.data() + req.auditLtOff;
+                        const size_t nRxA = req.numRxPorts;
+                        const size_t nTxA = req.numTxPorts;
+                        const size_t rt = nRxA * nTxA;
+                        const size_t nC = rt ? req.ltLen / rt : 0;
+                        double dEq = 0.0;
+                        double dTr = 0.0;
+                        double nrm = 0.0;
+                        bool allZero = true;
+                        for (size_t c = 0; c < nC; ++c)
+                        {
+                            for (size_t rx = 0; rx < nRxA; ++rx)
+                            {
+                                for (size_t tx = 0; tx < nTxA; ++tx)
+                                {
+                                    const auto g = slotBuf[c * rt + rx + nRxA * tx];
+                                    const auto t = truth[c * rt + rx + nRxA * tx];
+                                    const auto tt = truth[c * rt + tx + nTxA * rx];
+                                    dEq += std::norm(g - t);
+                                    dTr += std::norm(g - tt);
+                                    nrm += std::norm(t);
+                                    if (g != std::complex<float>(0.0f, 0.0f))
+                                    {
+                                        allZero = false;
+                                    }
+                                }
+                            }
+                        }
+                        std::fprintf(stderr,
+                                     "[LT_DUMP] bad#%llu fresh=%d eq=%.3g tr=%.3g "
+                                     "zero=%d nrm=%.3g off=%u len=%u\n",
+                                     (unsigned long long)s_b2,
+                                     int(req.ltFresh),
+                                     nrm > 0 ? dEq / nrm : -1.0,
+                                     nrm > 0 ? dTr / nrm : -1.0,
+                                     int(allZero),
+                                     nrm,
+                                     req.ltOff,
+                                     req.ltLen);
+                    }
+                }
+                if (s_b2 <= 20)
+                {
+                    std::fprintf(stderr,
+                                 "[PSD_AUDIT2] BAD relerr=%.3g rb=%u ref=%.6g k=%.6g "
+                                 "nRx=%u nTx=%u nClus=%zu\n",
+                                 worst,
+                                 worstRb,
+                                 worstRef,
+                                 worstK,
+                                 unsigned(req.numRxPorts),
+                                 unsigned(req.numTxPorts),
+                                 req.delays.size());
+                }
+            }
+            if (((++s_n2) % 20000) == 1)
+            {
+                std::fprintf(stderr,
+                             "[PSD_AUDIT2] n=%llu bad(>5%%)=%llu\n",
+                             (unsigned long long)s_n2,
+                             (unsigned long long)s_b2);
+            }
+        }
+        if (s_psdAudit == 1 && !s_ltResident && req.psd &&
+            psdRows.size() >= (k + 1) * size_t(numRb))
+        {
+            // f64 reference from the same f32 inputs the kernel saw.
+            const size_t nClus = req.delays.size();
+            const size_t nRx = req.numRxPorts;
+            const size_t nTx = req.numTxPorts;
+            const size_t rt = nRx * nTx;
+            const std::complex<float>* lt = m_deferredLtArena.data() + req.ltOff;
+            const float* kout = psdRows.data() + k * size_t(numRb);
+            double worst = 0.0;
+            uint32_t worstRb = 0;
+            double worstRef = 0.0;
+            double worstK = 0.0;
+            for (uint32_t rb = 0; rb < numRb; ++rb)
+            {
+                const double sv = req.sqrtVit[rb];
+                double acc = 0.0;
+                for (size_t rx = 0; rx < nRx; ++rx)
+                {
+                    std::complex<double> hsum{0.0, 0.0};
+                    for (size_t c = 0; c < nClus; ++c)
+                    {
+                        const double ph = -2.0 * M_PI * m_batchRbFreqsD[rb] * double(req.delays[c]);
+                        const std::complex<double> ds{std::cos(ph), std::sin(ph)};
+                        const std::complex<double> dp{double(req.dop[c].real()),
+                                                      double(req.dop[c].imag())};
+                        std::complex<double> u{0.0, 0.0};
+                        for (size_t tx = 0; tx < nTx; ++tx)
+                        {
+                            const auto& l = lt[c * rt + (rx + nRx * tx)];
+                            u += std::complex<double>(l.real(), l.imag());
+                        }
+                        hsum += u * ds * dp;
+                    }
+                    acc += std::norm(hsum);
+                }
+                const double ref = acc * sv * sv / std::max<size_t>(nTx, 1);
+                const double kv = double(kout[rb]);
+                const double denom = std::max(ref, 1e-300);
+                const double rerr = std::abs(kv - ref) / denom;
+                if (rerr > worst && ref > 0.0)
+                {
+                    worst = rerr;
+                    worstRb = rb;
+                    worstRef = ref;
+                    worstK = kv;
+                }
+            }
+            static uint64_t s_nAudit = 0;
+            static uint64_t s_nBad = 0;
+            if (worst > 0.05)
+            {
+                ++s_nBad;
+                if (s_nBad <= 20)
+                {
+                    std::fprintf(stderr,
+                                 "[PSD_AUDIT] BAD relerr=%.3g rb=%u ref=%.6g k=%.6g "
+                                 "nRx=%zu nTx=%zu nClus=%zu numRb=%u\n",
+                                 worst,
+                                 worstRb,
+                                 worstRef,
+                                 worstK,
+                                 nRx,
+                                 nTx,
+                                 nClus,
+                                 numRb);
+                }
+            }
+            if (((++s_nAudit) % 20000) == 1 || (s_nAudit == 200000))
+            {
+                std::fprintf(stderr,
+                             "[PSD_AUDIT] n=%llu bad(>5%%)=%llu\n",
+                             (unsigned long long)s_nAudit,
+                             (unsigned long long)s_nBad);
+            }
+        }
+        if (s_kernelPsd && req.psd && psdRows.size() >= (k + 1) * size_t(numRb))
+        {
+            // Channel-hook mode: the kernel produced the no-precoding
+            // PSD; deliveries run in a LATER event, so writing here is
+            // race-free by construction.
+            const float* row = psdRows.data() + k * size_t(numRb);
+            for (uint32_t rb = 0; rb < numRb; ++rb)
+            {
+                (*req.psd)[rb] = static_cast<double>(row[rb]);
+            }
+        }
+        const uint32_t rq = uint32_t(req.numRxPorts) * req.numTxPorts;
+        if (!hResident)
+        {
+            const std::complex<float>* src = hOut.data() + hOffs[k];
+            for (uint32_t rb = 0; rb < numRb; ++rb)
+            {
+                auto* outRow = reinterpret_cast<double*>(req.h->GetPagePtr(rb));
+                const std::complex<float>* row = src + size_t(rb) * rq;
+                for (uint32_t i = 0; i < rq; ++i)
+                {
+                    outRow[i * 2] = row[i].real();
+                    outRow[i * 2 + 1] = row[i].imag();
+                }
+            }
+        }
+        m_deferredPending.Erase(PeekPointer(req.h));
+        // Record GPU residency so the covariance batch can consume this
+        // matrix without re-uploading it.
+        if (registerResident)
+        {
+            m_residentH.Assign(
+                PeekPointer(req.h),
+                ResidentH{waveId, uint64_t(hOffs[k]) * sizeof(std::complex<float>), numRb, rq});
+            m_waveTargets[waveId].push_back({req.h, req.pooled});
+        }
+        req.h = nullptr; // mark served for the CPU loop below
+        served.push_back(idxs[k]);
+    }
+}
+
+void
 ThreeGppChannelModelWgpuMezzanine::FlushDeferredSpec() const
+{
+    m_deferredFlushScheduled = false;
+    SubmitDeferredWave();
+    CompleteDeferredWaves();
+}
+
+void
+ThreeGppChannelModelWgpuMezzanine::SubmitDeferredWave() const
 {
     {
         // Cohort sweep for the H-target pool: retire released targets from
@@ -2122,7 +2399,6 @@ ThreeGppChannelModelWgpuMezzanine::FlushDeferredSpec() const
             }
         }
     }
-    m_deferredFlushScheduled = false;
     // v1: CPU execution of the queued wave -- bit-identical math to the
     // synchronous PRX path (contraction, sqrtVit scale, no-precoding PSD
     // reduction), just moved to one place per timestamp. This validates the
@@ -2132,6 +2408,7 @@ ThreeGppChannelModelWgpuMezzanine::FlushDeferredSpec() const
     SLS_PHASE_SCOPE("Mez::FlushDeferredSpec");
     std::vector<DeferredSpecReq> work;
     work.swap(m_deferredSpecQueue);
+    std::vector<PendingDeferredChunk> pendingChunks;
 
     // v2: one GPU dispatch per (numRb, rxtx) group -- in practice one group per
     // timestamp. Requests the GPU cannot serve fall through to the CPU loop.
@@ -2549,6 +2826,46 @@ ThreeGppChannelModelWgpuMezzanine::FlushDeferredSpec() const
                     SaveEvictedTargets(
                         gpu->wavesEvictedBy(uint64_t(hOff) * sizeof(std::complex<float>)));
                 }
+                if (hResident && s_ltResident)
+                {
+                    PendingDeferredChunk pc;
+                    if (!gpu->deferredContractStart(uint32_t(idxs.size()),
+                                                    numRb,
+                                                    rxtx,
+                                                    meta,
+                                                    ltFlat,
+                                                    delaysFlat,
+                                                    dopFlat,
+                                                    rbfRel,
+                                                    svitFlat,
+                                                    &waveId,
+                                                    s_ltResident,
+                                                    s_kernelPsd,
+                                                    pc.ticket))
+                    {
+                        continue; // whole chunk falls back to CPU below
+                    }
+                    // Recorded now, so a readback or an eviction of this wave
+                    // before its completion is queued after its contraction.
+                    pc.idxs = idxs;
+                    pc.hOffs.resize(idxs.size());
+                    pc.numRb = numRb;
+                    pc.waveId = waveId;
+                    for (size_t k = 0; k < idxs.size(); ++k)
+                    {
+                        auto& req = work[idxs[k]];
+                        pc.hOffs[k] = meta[k][3];
+                        m_residentH.Assign(
+                            PeekPointer(req.h),
+                            ResidentH{waveId,
+                                      uint64_t(meta[k][3]) * sizeof(std::complex<float>),
+                                      numRb,
+                                      uint32_t(req.numRxPorts) * req.numTxPorts});
+                        m_waveTargets[waveId].push_back({req.h, req.pooled});
+                    }
+                    pendingChunks.push_back(std::move(pc));
+                    continue;
+                }
                 if (!gpu->deferredContract(uint32_t(idxs.size()),
                                            numRb,
                                            rxtx,
@@ -2586,248 +2903,20 @@ ThreeGppChannelModelWgpuMezzanine::FlushDeferredSpec() const
                     }
                     continue; // CPU fallback for this chunk
                 }
+                std::vector<uint32_t> hOffs(idxs.size());
                 for (size_t k = 0; k < idxs.size(); ++k)
                 {
-                    auto& req = work[idxs[k]];
-                    if (s_kernelPsd)
-                    {
-                        static uint64_t s_psdWb = 0;
-                        if (((++s_psdWb) % 20000) == 1)
-                        {
-                            std::fprintf(stderr,
-                                         "[MEZ_PSD] wb#%llu psd=%p rows=%zu need=%zu v0=%g\n",
-                                         (unsigned long long)s_psdWb,
-                                         (void*)PeekPointer(req.psd),
-                                         psdRows.size(),
-                                         (k + 1) * size_t(numRb),
-                                         psdRows.empty() ? -1.0
-                                                         : double(psdRows[k * size_t(numRb)]));
-                        }
-                    }
-                    static const int s_psdAudit = []() {
-                        const char* e = std::getenv("MEZ_PSD_AUDIT");
-                        return e ? std::atoi(e) : 0;
-                    }();
-                    if (s_psdAudit == 2 && req.psd && psdRows.size() >= (k + 1) * size_t(numRb))
-                    {
-                        // Mode 2: req.psd currently holds the CPU psdOut (the
-                        // hooked skip is disabled by the audit); compare the
-                        // kernel row against it BEFORE the overwrite below.
-                        const float* kout = psdRows.data() + k * size_t(numRb);
-                        double worst = 0.0;
-                        uint32_t worstRb = 0;
-                        double worstRef = 0.0;
-                        double worstK = 0.0;
-                        for (uint32_t rb = 0; rb < numRb; ++rb)
-                        {
-                            const double ref = (*req.psd)[rb];
-                            const double kv = double(kout[rb]);
-                            if (ref <= 0.0)
-                            {
-                                continue;
-                            }
-                            const double rerr = std::abs(kv - ref) / ref;
-                            if (rerr > worst)
-                            {
-                                worst = rerr;
-                                worstRb = rb;
-                                worstRef = ref;
-                                worstK = kv;
-                            }
-                        }
-                        static uint64_t s_n2 = 0;
-                        static uint64_t s_b2 = 0;
-                        if (worst > 0.05)
-                        {
-                            ++s_b2;
-                            if (s_b2 <= 6 && req.auditLtOff != UINT32_MAX)
-                            {
-                                std::vector<std::complex<float>> slotBuf;
-                                if (gpu->readLtSlots(
-                                        {uint64_t(req.ltOff) * sizeof(std::complex<float>)},
-                                        {req.ltLen},
-                                        slotBuf) &&
-                                    slotBuf.size() >= req.ltLen)
-                                {
-                                    const auto* truth = m_deferredLtArena.data() + req.auditLtOff;
-                                    const size_t nRxA = req.numRxPorts;
-                                    const size_t nTxA = req.numTxPorts;
-                                    const size_t rt = nRxA * nTxA;
-                                    const size_t nC = rt ? req.ltLen / rt : 0;
-                                    double dEq = 0.0;
-                                    double dTr = 0.0;
-                                    double nrm = 0.0;
-                                    bool allZero = true;
-                                    for (size_t c = 0; c < nC; ++c)
-                                    {
-                                        for (size_t rx = 0; rx < nRxA; ++rx)
-                                        {
-                                            for (size_t tx = 0; tx < nTxA; ++tx)
-                                            {
-                                                const auto g = slotBuf[c * rt + rx + nRxA * tx];
-                                                const auto t = truth[c * rt + rx + nRxA * tx];
-                                                const auto tt = truth[c * rt + tx + nTxA * rx];
-                                                dEq += std::norm(g - t);
-                                                dTr += std::norm(g - tt);
-                                                nrm += std::norm(t);
-                                                if (g != std::complex<float>(0.0f, 0.0f))
-                                                {
-                                                    allZero = false;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    std::fprintf(stderr,
-                                                 "[LT_DUMP] bad#%llu fresh=%d eq=%.3g tr=%.3g "
-                                                 "zero=%d nrm=%.3g off=%u len=%u\n",
-                                                 (unsigned long long)s_b2,
-                                                 int(req.ltFresh),
-                                                 nrm > 0 ? dEq / nrm : -1.0,
-                                                 nrm > 0 ? dTr / nrm : -1.0,
-                                                 int(allZero),
-                                                 nrm,
-                                                 req.ltOff,
-                                                 req.ltLen);
-                                }
-                            }
-                            if (s_b2 <= 20)
-                            {
-                                std::fprintf(stderr,
-                                             "[PSD_AUDIT2] BAD relerr=%.3g rb=%u ref=%.6g k=%.6g "
-                                             "nRx=%u nTx=%u nClus=%zu\n",
-                                             worst,
-                                             worstRb,
-                                             worstRef,
-                                             worstK,
-                                             unsigned(req.numRxPorts),
-                                             unsigned(req.numTxPorts),
-                                             req.delays.size());
-                            }
-                        }
-                        if (((++s_n2) % 20000) == 1)
-                        {
-                            std::fprintf(stderr,
-                                         "[PSD_AUDIT2] n=%llu bad(>5%%)=%llu\n",
-                                         (unsigned long long)s_n2,
-                                         (unsigned long long)s_b2);
-                        }
-                    }
-                    if (s_psdAudit == 1 && !s_ltResident && req.psd &&
-                        psdRows.size() >= (k + 1) * size_t(numRb))
-                    {
-                        // f64 reference from the same f32 inputs the kernel saw.
-                        const size_t nClus = req.delays.size();
-                        const size_t nRx = req.numRxPorts;
-                        const size_t nTx = req.numTxPorts;
-                        const size_t rt = nRx * nTx;
-                        const std::complex<float>* lt = m_deferredLtArena.data() + req.ltOff;
-                        const float* kout = psdRows.data() + k * size_t(numRb);
-                        double worst = 0.0;
-                        uint32_t worstRb = 0;
-                        double worstRef = 0.0;
-                        double worstK = 0.0;
-                        for (uint32_t rb = 0; rb < numRb; ++rb)
-                        {
-                            const double sv = req.sqrtVit[rb];
-                            double acc = 0.0;
-                            for (size_t rx = 0; rx < nRx; ++rx)
-                            {
-                                std::complex<double> hsum{0.0, 0.0};
-                                for (size_t c = 0; c < nClus; ++c)
-                                {
-                                    const double ph =
-                                        -2.0 * M_PI * m_batchRbFreqsD[rb] * double(req.delays[c]);
-                                    const std::complex<double> ds{std::cos(ph), std::sin(ph)};
-                                    const std::complex<double> dp{double(req.dop[c].real()),
-                                                                  double(req.dop[c].imag())};
-                                    std::complex<double> u{0.0, 0.0};
-                                    for (size_t tx = 0; tx < nTx; ++tx)
-                                    {
-                                        const auto& l = lt[c * rt + (rx + nRx * tx)];
-                                        u += std::complex<double>(l.real(), l.imag());
-                                    }
-                                    hsum += u * ds * dp;
-                                }
-                                acc += std::norm(hsum);
-                            }
-                            const double ref = acc * sv * sv / std::max<size_t>(nTx, 1);
-                            const double kv = double(kout[rb]);
-                            const double denom = std::max(ref, 1e-300);
-                            const double rerr = std::abs(kv - ref) / denom;
-                            if (rerr > worst && ref > 0.0)
-                            {
-                                worst = rerr;
-                                worstRb = rb;
-                                worstRef = ref;
-                                worstK = kv;
-                            }
-                        }
-                        static uint64_t s_nAudit = 0;
-                        static uint64_t s_nBad = 0;
-                        if (worst > 0.05)
-                        {
-                            ++s_nBad;
-                            if (s_nBad <= 20)
-                            {
-                                std::fprintf(stderr,
-                                             "[PSD_AUDIT] BAD relerr=%.3g rb=%u ref=%.6g k=%.6g "
-                                             "nRx=%zu nTx=%zu nClus=%zu numRb=%u\n",
-                                             worst,
-                                             worstRb,
-                                             worstRef,
-                                             worstK,
-                                             nRx,
-                                             nTx,
-                                             nClus,
-                                             numRb);
-                            }
-                        }
-                        if (((++s_nAudit) % 20000) == 1 || (s_nAudit == 200000))
-                        {
-                            std::fprintf(stderr,
-                                         "[PSD_AUDIT] n=%llu bad(>5%%)=%llu\n",
-                                         (unsigned long long)s_nAudit,
-                                         (unsigned long long)s_nBad);
-                        }
-                    }
-                    if (s_kernelPsd && req.psd && psdRows.size() >= (k + 1) * size_t(numRb))
-                    {
-                        // Channel-hook mode: the kernel produced the no-precoding
-                        // PSD; deliveries run in a LATER event, so writing here is
-                        // race-free by construction.
-                        const float* row = psdRows.data() + k * size_t(numRb);
-                        for (uint32_t rb = 0; rb < numRb; ++rb)
-                        {
-                            (*req.psd)[rb] = static_cast<double>(row[rb]);
-                        }
-                    }
-                    const uint32_t rq = uint32_t(req.numRxPorts) * req.numTxPorts;
-                    if (!hResident)
-                    {
-                        const std::complex<float>* src = hOut.data() + meta[k][3];
-                        for (uint32_t rb = 0; rb < numRb; ++rb)
-                        {
-                            auto* outRow = reinterpret_cast<double*>(req.h->GetPagePtr(rb));
-                            const std::complex<float>* row = src + size_t(rb) * rq;
-                            for (uint32_t i = 0; i < rq; ++i)
-                            {
-                                outRow[i * 2] = row[i].real();
-                                outRow[i * 2 + 1] = row[i].imag();
-                            }
-                        }
-                    }
-                    m_deferredPending.Erase(PeekPointer(req.h));
-                    // Record GPU residency so the covariance batch can consume this
-                    // matrix without re-uploading it.
-                    m_residentH.Assign(PeekPointer(req.h),
-                                       ResidentH{waveId,
-                                                 uint64_t(meta[k][3]) * sizeof(std::complex<float>),
-                                                 numRb,
-                                                 rq});
-                    m_waveTargets[waveId].push_back({req.h, req.pooled});
-                    req.h = nullptr; // mark served for the CPU loop below
-                    gpuServed.push_back(idxs[k]);
+                    hOffs[k] = meta[k][3];
                 }
+                FinishDeferredChunk(work,
+                                    idxs,
+                                    hOffs,
+                                    numRb,
+                                    waveId,
+                                    hOut,
+                                    psdRows,
+                                    /*registerResident=*/true,
+                                    gpuServed);
             } // chunk loop
         }
         s_reqsGpu += gpuServed.size();
@@ -2843,6 +2932,77 @@ ThreeGppChannelModelWgpuMezzanine::FlushDeferredSpec() const
         }
     }
 
+    if (pendingChunks.empty())
+    {
+        FinishDeferredWaveOnHost(work);
+        // Arena content was consumed by the GPU upload (and any CPU fallback);
+        // reset for the next wave, keeping capacity.
+        m_deferredLtArena.clear();
+        ++m_ltWaveEpoch; // slots referenced by the finished wave become evictable
+        return;
+    }
+    // The device runs the waves in order, so a later wave may reuse this
+    // wave's long-term slots before it is read back.
+    ++m_ltWaveEpoch;
+    m_pendingWaves.push_back({std::move(work), std::move(pendingChunks)});
+}
+
+void
+ThreeGppChannelModelWgpuMezzanine::CompleteDeferredWaves() const
+{
+    static const bool s_kernelPsd = []() {
+        const char* e = std::getenv("MEZ_PSD_KERNEL");
+        return e && e[0] == '1';
+    }();
+    while (!m_pendingWaves.empty())
+    {
+        PendingDeferredWave pw = std::move(m_pendingWaves.front());
+        m_pendingWaves.pop_front();
+        SlsChanDataPlane* gpu = DataPlane();
+        std::vector<size_t> served;
+        for (auto& c : pw.chunks)
+        {
+            std::vector<std::complex<float>> probe;
+            std::vector<float> psd;
+            const bool ok =
+                gpu && gpu->deferredContractFinish(c.ticket, probe, s_kernelPsd ? &psd : nullptr);
+            // Sentinel validation: a silently-invalidated submit maps back
+            // stale/zero staging content. A wave of real channels cannot be
+            // all-zero.
+            bool anyNonZero = false;
+            for (size_t zi = 0; ok && zi < probe.size() && !anyNonZero; zi += 97)
+            {
+                anyNonZero = probe[zi] != std::complex<float>(0.0f, 0.0f);
+            }
+            if (!anyNonZero)
+            {
+                std::fprintf(stderr,
+                             "[MEZ_DEFER] started contraction failed (%zu reqs): host fallback\n",
+                             c.idxs.size());
+                for (size_t qi : c.idxs)
+                {
+                    m_residentH.Erase(PeekPointer(pw.work[qi].h));
+                }
+                continue;
+            }
+            FinishDeferredChunk(pw.work,
+                                c.idxs,
+                                c.hOffs,
+                                c.numRb,
+                                c.waveId,
+                                probe,
+                                psd,
+                                /*registerResident=*/false,
+                                served);
+        }
+        FinishDeferredWaveOnHost(pw.work);
+    }
+}
+
+void
+ThreeGppChannelModelWgpuMezzanine::FinishDeferredWaveOnHost(
+    std::vector<DeferredSpecReq>& work) const
+{
     for (auto& req : work)
     {
         if (!req.h)
@@ -2965,10 +3125,6 @@ ThreeGppChannelModelWgpuMezzanine::FlushDeferredSpec() const
         }
         m_deferredPending.Erase(PeekPointer(req.h));
     }
-    // Arena content was consumed by the GPU upload (and any CPU fallback);
-    // reset for the next wave, keeping capacity.
-    m_deferredLtArena.clear();
-    ++m_ltWaveEpoch; // slots referenced by the finished wave become evictable
     // Retire the request objects (with their vector capacities) for reuse by
     // the next wave's enqueues; drop Ptrs so nothing is kept alive.
     for (auto& r : work)
