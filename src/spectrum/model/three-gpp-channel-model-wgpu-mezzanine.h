@@ -25,6 +25,7 @@ class ThreeGppGpuWaveSplitTest;          // caps the long-term ring
 class ThreeGppGpuPrecodedCovarianceTest; // reads the resident channels
 class ThreeGppGpuSubWaveTest;            // lowers the sub-wave length
 class ThreeGppGpuGridResizeTest;         // reads the grid stamp
+class ThreeGppGpuHostUpdateShapeTest;    // reads the parameter tables
 
 namespace ns3
 {
@@ -1786,6 +1787,7 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     friend class ::ThreeGppGpuPrecodedCovarianceTest;
     friend class ::ThreeGppGpuSubWaveTest;
     friend class ::ThreeGppGpuGridResizeTest;
+    friend class ::ThreeGppGpuHostUpdateShapeTest;
 
     /// Recycled deferred-H target matrices. Every request used to
     /// Create<Complex3DVector> (54 KB zero-init valarray) -- measured as the

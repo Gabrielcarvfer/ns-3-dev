@@ -6892,6 +6892,133 @@ ThreeGppGpuGridResizeTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * A parameter set the device fills keeps one cluster shadowing term per
+ * cluster of its table, as the CPU model draws them, because the host
+ * procedure A walks that many terms. The fill kept only the clusters that
+ * survived the pruning, so a host update of a pruned link wrote past the end
+ * of the vector.
+ */
+class ThreeGppGpuHostUpdateShapeTest : public TestCase
+{
+  public:
+    ThreeGppGpuHostUpdateShapeTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuHostUpdateShapeTest::ThreeGppGpuHostUpdateShapeTest()
+    : TestCase("A device parameter set has a shadowing term per cluster of its table")
+{
+}
+
+void
+ThreeGppGpuHostUpdateShapeTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute("UpdatePeriod", TimeValue(MilliSeconds(100)));
+    spectrumLoss->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+            "LinkO2iConditionToAntennaHeight",
+            BooleanValue(true))));
+
+    auto makeAntenna = [](uint32_t rows, uint32_t cols) {
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        PhasedArrayModel::ComplexVector w(ant->GetNumElems());
+        for (size_t e = 0; e < ant->GetNumElems(); ++e)
+        {
+            w[e] = 1.0 / std::sqrt(double(ant->GetNumElems()));
+        }
+        ant->SetBeamformingVector(w);
+        return ant;
+    };
+    auto attach = [](Ptr<MobilityModel> mob) {
+        auto node = CreateObject<Node>();
+        node->AggregateObject(mob);
+        return mob;
+    };
+    auto site = attach(CreateObject<ConstantPositionMobilityModel>());
+    site->SetPosition(Vector(0.0, 0.0, 25.0));
+    auto siteAnt = makeAntenna(2, 2);
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (uint32_t u = 0; u < 16; ++u)
+    {
+        const double a = 2.0 * M_PI * u / 16;
+        const double r = 40.0 + 30.0 * u;
+        auto term = attach(CreateObject<ConstantPositionMobilityModel>());
+        term->SetPosition(Vector(r * std::cos(a), r * std::sin(a), 1.5));
+        specs.push_back({site, term, siteAnt, makeAntenna(1, 2)});
+    }
+
+    Bands bands;
+    for (uint32_t rb = 0; rb < 12; ++rb)
+    {
+        BandInfo bi;
+        bi.fl = 4e9 + rb * 180e3;
+        bi.fc = bi.fl + 90e3;
+        bi.fh = bi.fl + 180e3;
+        bands.push_back(bi);
+    }
+    auto spectrumModel = Create<SpectrumModel>(bands);
+
+    uint32_t populated = 0;
+    uint32_t pruned = 0;
+    uint32_t shortSets = 0;
+    Simulator::Schedule(MilliSeconds(10), [&]() { channel->PrepareLinks(specs); });
+    Simulator::Schedule(MilliSeconds(10) + MicroSeconds(1), [&]() {
+        for (const auto& spec : specs)
+        {
+            auto params = Create<SpectrumSignalParameters>();
+            params->psd = Create<SpectrumValue>(spectrumModel);
+            (*params->psd) = 1.0;
+            spectrumLoss->CalcRxPowerSpectralDensity(params,
+                                                     spec.a,
+                                                     spec.b,
+                                                     spec.aAntenna,
+                                                     spec.bAntenna,
+                                                     spec.aAntenna->GetBeamformingVector(),
+                                                     spec.bAntenna->GetBeamformingVector());
+        }
+        channel->EnsureBatchFresh();
+        for (const auto& spec : specs)
+        {
+            auto params = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+                channel->GetParams(spec.a, spec.b));
+            if (!params || params->m_reducedClusterNumber == 0)
+            {
+                continue;
+            }
+            auto table = channel->GetThreeGppTable(
+                spec.a,
+                spec.b,
+                channel->m_channelConditionModel->GetChannelCondition(spec.a, spec.b));
+            ++populated;
+            pruned += params->m_reducedClusterNumber < table->m_numOfCluster;
+            shortSets += params->m_clusterShadowing.size() < table->m_numOfCluster;
+        }
+    });
+    Simulator::Stop(MilliSeconds(20));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_EQ(populated, specs.size(), "the device did not fill every link");
+    NS_TEST_ASSERT_MSG_GT(pruned, 0, "no link lost a cluster to the pruning");
+    NS_TEST_EXPECT_MSG_EQ(shortSets, 0, "parameter sets with fewer shadowing terms than clusters");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * Without the channel hook every delivery contracts the host matrix, so a
  * refresh reads all matrices back at once; with the hook they stay on the
  * device. The hook-less drop-in path used to read each matrix back on demand,
@@ -9079,6 +9206,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuDeviceErrorTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuStaticTerminalTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuGridResizeTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuHostUpdateShapeTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuHostMatrixWithoutHookTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMatrixRegistrationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuOnDemandHostMatrixTest(), TestCase::Duration::QUICK);

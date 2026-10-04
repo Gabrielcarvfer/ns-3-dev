@@ -6745,9 +6745,14 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
             // Z_n from the generated powers: Z_n = -10 log10(P_n / e^{-tau_n
             // (r-1)/(r DS)}) up to one common constant, which the
             // normalization in GenerateClusterPowers cancels exactly.
-            params->m_clusterShadowing.assign(cp.nCluster, 0.0);
             {
                 auto tbl = GetThreeGppTable(aMobOrdered, bMobOrdered, ctx.condition);
+                // The host procedure A walks one shadowing term per cluster of
+                // the table, pruned clusters included, as the CPU model draws
+                // them; the pruned ones stay at zero.
+                params->m_clusterShadowing.assign(
+                    tbl ? std::max<size_t>(cp.nCluster, tbl->m_numOfCluster) : cp.nCluster,
+                    0.0);
                 const double ds = params->m_DS;
                 if (tbl && ds > 0.0)
                 {
