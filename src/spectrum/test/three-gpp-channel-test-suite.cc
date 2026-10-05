@@ -6456,8 +6456,9 @@ ThreeGppGpuSubWaveTest::DoRun()
  * The out-of-cell covariance formed on the device from the interferers' raw
  * channels and precoders matches the host's sum of (H P)(H P)^H, for channels
  * still resident on the device and channels held on the host, with and without
- * precoders, and leaves the resident channels on the device. The receivers
- * used to read every interferer channel back to form it.
+ * precoders, and leaves the resident channels on the device. Without a
+ * precoder the power is split evenly across the transmit ports, P = I/sqrt(N).
+ * The receivers used to read every interferer channel back to form it.
  */
 class ThreeGppGpuPrecodedCovarianceTest : public TestCase
 {
@@ -6628,8 +6629,13 @@ ThreeGppGpuPrecodedCovarianceTest::DoRun()
         }
         for (size_t i = 0; i < chans[c].size(); ++i)
         {
+            // Without precoding the power is split evenly across the transmit ports.
             const ComplexMatrixArray eff =
-                precs[c][i] ? (*chans[c][i]) * (*precs[c][i]) : *chans[c][i];
+                precs[c][i]
+                    ? (*chans[c][i]) * (*precs[c][i])
+                    : (*chans[c][i]) *
+                          std::complex<double>{1.0 / std::sqrt(double(chans[c][i]->GetNumCols())),
+                                               0.0};
             ref += eff * eff.HermitianTranspose();
         }
         double peak = 0;

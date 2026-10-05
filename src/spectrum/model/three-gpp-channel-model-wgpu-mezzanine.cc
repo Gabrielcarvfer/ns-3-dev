@@ -804,7 +804,28 @@ ThreeGppChannelModelWgpuMezzanine::ComputeInterfCovPrecodedBatchGpu(
                 return {};
             }
             uint32_t gramOff = UINT32_MAX;
-            if (const auto& p = precs[i])
+            if (!precs[i] && nTxPorts > 1)
+            {
+                // Without precoding the transmit power is split evenly across the
+                // ports: the gram of the interferer is I / nTxPorts.
+                auto [it, fresh] = gramOf.try_emplace(nullptr, uint32_t(gram.size() / 2));
+                if (fresh)
+                {
+                    for (uint32_t rb = 0; rb < nRb; ++rb)
+                    {
+                        for (uint32_t tp = 0; tp < nTxPorts; ++tp)
+                        {
+                            for (uint32_t t = 0; t < nTxPorts; ++t)
+                            {
+                                gram.push_back(t == tp ? 1.0f / float(nTxPorts) : 0.0f);
+                                gram.push_back(0.0f);
+                            }
+                        }
+                    }
+                }
+                gramOff = it->second;
+            }
+            else if (const auto& p = precs[i])
             {
                 if (p->GetNumRows() != nTxPorts || p->GetNumPages() != nRb)
                 {
