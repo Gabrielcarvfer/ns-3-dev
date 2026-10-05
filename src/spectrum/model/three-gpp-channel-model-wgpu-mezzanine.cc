@@ -8693,7 +8693,6 @@ ThreeGppChannelModelWgpuMezzanine::RunDiagnosticAudits(RefreshWorkspace& ws)
                                           ? DynamicCast<ThreeGppChannelParams>(
                                                 m_channelParamsMap.at(ctx.paramsKey))
                                           : nullptr;
-                        const double fc0 = m_frequency;
                         constexpr double kRbW = 180e3;
                         constexpr int kNrb = 53;
                         if (gpPar2 && gpPar2->m_delay.size() >= nPages &&
@@ -8701,7 +8700,7 @@ ThreeGppChannelModelWgpuMezzanine::RunDiagnosticAudits(RefreshWorkspace& ws)
                         {
                             for (int rb = 0; rb < kNrb; ++rb)
                             {
-                                const double f = fc0 + (rb - kNrb / 2) * kRbW;
+                                const double f = (rb - kNrb / 2) * kRbW; // from the carrier
                                 for (size_t sp = 0; sp < sPorts; ++sp)
                                 {
                                     for (size_t up = 0; up < uPorts; ++up)
@@ -10320,7 +10319,7 @@ ThreeGppChannelModelWgpuMezzanine::ComputeBeamPairSweep(
         for (uint32_t c = 0; c < nClus; ++c)
         {
             const double d = delays[p][c];
-            const double t = f0 * d;
+            const double t = (f0 - m_frequency) * d;
             delayFlat.push_back(float(t - std::floor(t)));
             delayFlat.push_back(float(d));
             const std::complex<double> dp = (haveDop && c < doppler[p].GetSize())
@@ -10504,8 +10503,8 @@ ThreeGppChannelModelWgpuMezzanine::CaptureRbFreqs(Ptr<const SpectrumValue> psd)
     freqs.reserve(numRb);
     for (auto it = psd->ConstBandsBegin(); it != psd->ConstBandsEnd(); ++it)
     {
-        freqs.push_back(static_cast<float>(it->fc));
-        freqsD.push_back(it->fc);
+        freqs.push_back(static_cast<float>(it->fc - m_frequency));
+        freqsD.push_back(it->fc - m_frequency);
     }
     if (freqs.size() == numRb)
     {
@@ -11744,8 +11743,8 @@ ThreeGppChannelModelWgpuMezzanine::MaybeCaptureBatchRbFreqs(Ptr<const SpectrumVa
         freqs.reserve(numRb);
         for (auto it = inPsd->ConstBandsBegin(); it != bandsEnd && freqs.size() < numRb; ++it)
         {
-            freqs.push_back(static_cast<float>(it->fc));
-            freqsD.push_back(it->fc);
+            freqs.push_back(static_cast<float>(it->fc - m_frequency));
+            freqsD.push_back(it->fc - m_frequency);
         }
         if (freqs.size() == numRb)
         {
@@ -12728,7 +12727,7 @@ ThreeGppChannelModelWgpuMezzanine::ComputeBeamPairSweepOnDevice(
             for (uint32_t cl = 0; cl < nClus; ++cl)
             {
                 const double d = delays[p][cl];
-                const double t = f0 * d;
+                const double t = (f0 - m_frequency) * d;
                 delayFlat.push_back(float(t - std::floor(t)));
                 delayFlat.push_back(float(d));
                 const std::complex<double> dp = (p < doppler.size() && cl < doppler[p].GetSize())

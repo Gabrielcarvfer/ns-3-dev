@@ -334,6 +334,8 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
      * @param numTxPorts the number of antenna ports at the transmitter
      * @param numRxPorts the number of antenna ports at the receiver
      * @param isReverse true if params and longTerm were computed with RX->TX switched
+     * @param carrierFrequency the carrier frequency [Hz]; the cluster delays phase the
+     *        sub-bands by their offset from it
      * @return 3D spectrum channel matrix with dimensions numRxPorts * numTxPorts * numRBs
      */
     static Ptr<MatrixBasedChannelModel::Complex3DVector> GenSpectrumChannelMatrix(
@@ -345,6 +347,7 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
         const uint8_t numTxPorts,
         const uint8_t numRxPorts,
         const bool isReverse,
+        double carrierFrequency,
         Ptr<MatrixBasedChannelModel> channelModel = nullptr,
         uint64_t sWBeamHash = 0,
         uint64_t uWBeamHash = 0,
@@ -385,7 +388,6 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
         Ptr<const PhasedArrayModel> uAnt,
         const PhasedArrayModel::ComplexVector& sW,
         const PhasedArrayModel::ComplexVector& uW) const;
-
 
     /**
      * @brief Computes the beamforming gain and applies it to the TX PSD.

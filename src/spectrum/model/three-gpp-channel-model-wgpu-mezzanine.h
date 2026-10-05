@@ -1994,17 +1994,17 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
 
     // Captured RB band layout for the batched GenSpec path. The first
     // PRX eval ever runs through the per-eval hook with inPsd in hand;
-    // we snapshot the subband centre frequencies into m_batchRbFreqs
-    // there, return nullptr (so PRX uses CPU GenSpec for that one
-    // eval), and the NEXT UpdateChannel uses the snapshot to dispatch
-    // gen_spec_batch_kernel once for all active links. Subsequent
+    // we snapshot the subband centre frequencies, as offsets from the
+    // carrier, into m_batchRbFreqs there, return nullptr (so PRX uses
+    // CPU GenSpec for that one eval), and the NEXT UpdateChannel uses
+    // the snapshot to dispatch gen_spec_batch_kernel once for all
+    // active links. Subsequent
     // evals look up their pre-built chanSpct_unscaled, multiply by
     // sqrt(PSD[rb]), and return. RB freqs are checked for drift on
     // every cache lookup -- mismatch -> fall back to CPU.
     mutable std::vector<float> m_batchRbFreqs;
-    /// The same RB centre frequencies in double precision. A float resolves
-    /// 512 Hz at 4 GHz, i.e. up to 8 mrad of phase on a 5 us cluster, which
-    /// is what the delay phasors of the deferred path are built from.
+    /// The same RB centre frequency offsets in double precision, which the
+    /// delay phasors of the deferred path are built from.
     mutable std::vector<double> m_batchRbFreqsD;
     mutable uint64_t m_batchRbFreqsHash{0};
 
