@@ -4080,7 +4080,8 @@ fn pair_sweep_kernel(@builtin(global_invocation_id) gid: vec3<u32>)
     let sE = ps_par.s_elems;
     // rx-PORT-incoherent metric: power = sum_up |sum_c (sum_{u in port}
     // rxW_u sum_s H_c[u,s] txW_s) ds_c(rb)|^2 summed over rb. Coherent over
-    // all tx elements (== coherent tx-port sum), incoherent across rx ports
+    // the tx elements of txW (callers mask it to one tx port and sum the
+    // powers of the ports), incoherent across rx ports
     // (contiguous element blocks) -- matches the DoCalc no-precoding PSD; the
     // fully coherent rx sum let dual-pol contributions cancel and picked
     // systematically weak beams.
@@ -4100,6 +4101,10 @@ fn pair_sweep_kernel(@builtin(global_invocation_id) gid: vec3<u32>)
                 for (var e = 0u; e < sE; e++)
                 {
                     let tw = ps_txw[bt * sE + e];
+                    if (tw.x == 0.0 && tw.y == 0.0)
+                    {
+                        continue; // outside the swept transmit port
+                    }
                     let h = ps_h[hb + u + uE * e];
                     hbt += vec2f(h.x * tw.x - h.y * tw.y, h.x * tw.y + h.y * tw.x);
                 }
