@@ -3118,19 +3118,11 @@ ThreeGppChannelModelWgpuMezzanine::FinishDeferredWaveOnHost(
                 const double invN = 1.0 / std::max<double>(1.0, double(req.numTxPorts));
                 for (size_t rb = 0; rb < req.numRb; ++rb)
                 {
-                    const auto* page = reinterpret_cast<const double*>(req.h->GetPagePtr(rb));
+                    const std::complex<double>* page = req.h->GetPagePtr(rb);
                     double acc = 0.0;
-                    for (size_t rx = 0; rx < req.numRxPorts; ++rx)
+                    for (size_t i = 0; i < size_t(req.numRxPorts) * req.numTxPorts; ++i)
                     {
-                        double sr = 0.0;
-                        double si = 0.0;
-                        for (size_t tx = 0; tx < req.numTxPorts; ++tx)
-                        {
-                            const size_t idx2 = (tx * req.numRxPorts + rx) * 2;
-                            sr += page[idx2];
-                            si += page[idx2 + 1];
-                        }
-                        acc += sr * sr + si * si;
+                        acc += std::norm(page[i]);
                     }
                     (*req.psd)[rb] = acc * invN;
                 }
@@ -11395,8 +11387,9 @@ ThreeGppChannelModelWgpuMezzanine::TryServeBatchEntry(Ptr<const ChannelMatrix> c
             // (numRxPorts = UE ports, numTxPorts = gNB ports). A forward
             // eval must match the stored ports directly and reads the
             // forward reduction; a reverse (UL) eval arrives with the
-            // ports swapped and reads the reverse reduction
-            // sum_tx |sum_rx H|^2 computed by the same kernel pass.
+            // ports swapped and reads the reverse one, which the kernel
+            // writes with the same value: without precoding the ports add
+            // without a common phase in either direction.
             const bool fwdOk =
                 !isReverse && e.numRxPorts == numRxPorts && e.numTxPorts == numTxPorts;
             const bool revOk =
@@ -11418,8 +11411,8 @@ ThreeGppChannelModelWgpuMezzanine::TryServeBatchEntry(Ptr<const ChannelMatrix> c
                 }
                 SLS_PHASE_SCOPE("Mez::TryGenSpecHit");
                 // GPU reduction kernel computed:
-                //   reducedPow[link,rb]    = sum_rx |sum_tx H_unscaled[rx,tx,rb]|^2
-                //   reducedPowRev[link,rb] = sum_tx |sum_rx H_unscaled[rx,tx,rb]|^2
+                //   reducedPow[link,rb] = reducedPowRev[link,rb]
+                //                       = sum_rx sum_tx |H_unscaled[rx,tx,rb]|^2
                 //
                 // For small MIMO (numRx*numTx <= kMaxMimoFakeEntries) return a
                 // (numRx,numTx,numRb) matrix with amplitude only at H[0,0,rb] so
@@ -11491,28 +11484,13 @@ ThreeGppChannelModelWgpuMezzanine::TryServeBatchEntry(Ptr<const ChannelMatrix> c
                         for (size_t rb = 0; rb < e.numRb; ++rb)
                         {
                             const std::complex<float>* slice = dst + rb * rxtxE;
-                            float fwdAcc = 0.0f;
-                            for (size_t rx = 0; rx < e.numRxPorts; ++rx)
+                            float acc = 0.0f;
+                            for (size_t k = 0; k < size_t(e.numRxPorts) * e.numTxPorts; ++k)
                             {
-                                std::complex<float> rs{0.0f, 0.0f};
-                                for (size_t tx = 0; tx < e.numTxPorts; ++tx)
-                                {
-                                    rs += slice[tx * e.numRxPorts + rx];
-                                }
-                                fwdAcc += std::norm(rs);
+                                acc += std::norm(slice[k]);
                             }
-                            powF[rb] = fwdAcc;
-                            float revAcc = 0.0f;
-                            for (size_t tx = 0; tx < e.numTxPorts; ++tx)
-                            {
-                                std::complex<float> cs{0.0f, 0.0f};
-                                for (size_t rx = 0; rx < e.numRxPorts; ++rx)
-                                {
-                                    cs += slice[tx * e.numRxPorts + rx];
-                                }
-                                revAcc += std::norm(cs);
-                            }
-                            powR[rb] = revAcc;
+                            powF[rb] = acc;
+                            powR[rb] = acc;
                         }
                         e.lastRotSec = nowSec;
                         static uint64_t s_rots = 0;
@@ -12022,37 +12000,22 @@ ThreeGppChannelModelWgpuMezzanine::ServeCpuMissEntry(
         }
         m_reducedPowNumRb = static_cast<uint32_t>(numRb);
 
-        // Scalar power rows for the 1-rx-port fast path:
-        //   pow[rb]    = sum_canRx |sum_canTx H|^2
-        //   powRev[rb] = sum_canTx |sum_canRx H|^2
+        // Scalar power rows for the 1-rx-port fast path, the transmit ports
+        // adding without a common phase in either direction:
+        //   pow[rb] = powRev[rb] = sum |H|^2
         {
             float* powF = m_specPowCpuFlat.data() + eRef.powBaseIdx;
             float* powR = m_specPowCpuRevFlat.data() + eRef.powBaseIdx;
             for (size_t rb = 0; rb < numRb; ++rb)
             {
                 const std::complex<float>* slice = hDst + rb * rxtx;
-                float fwdAcc = 0.0f;
-                for (size_t rx = 0; rx < canRx; ++rx)
+                float acc = 0.0f;
+                for (size_t k = 0; k < size_t(canRx) * canTx; ++k)
                 {
-                    std::complex<float> rs{0.0f, 0.0f};
-                    for (size_t tx = 0; tx < canTx; ++tx)
-                    {
-                        rs += slice[tx * canRx + rx];
-                    }
-                    fwdAcc += std::norm(rs);
+                    acc += std::norm(slice[k]);
                 }
-                powF[rb] = fwdAcc;
-                float revAcc = 0.0f;
-                for (size_t tx = 0; tx < canTx; ++tx)
-                {
-                    std::complex<float> cs{0.0f, 0.0f};
-                    for (size_t rx = 0; rx < canRx; ++rx)
-                    {
-                        cs += slice[tx * canRx + rx];
-                    }
-                    revAcc += std::norm(cs);
-                }
-                powR[rb] = revAcc;
+                powF[rb] = acc;
+                powR[rb] = acc;
             }
         }
 

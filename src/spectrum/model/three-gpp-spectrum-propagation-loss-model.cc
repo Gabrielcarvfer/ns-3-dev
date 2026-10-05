@@ -659,65 +659,6 @@ ThreeGppSpectrumPropagationLossModel::CalcBeamformingGain(
                                  (unsigned long long)s_fpTries,
                                  (unsigned long long)s_fpHits);
                 }
-                const auto* poTgpp =
-                    dynamic_cast<const ThreeGppChannelModel::ThreeGppChannelParams*>(
-                        PeekPointer(channelParams));
-                // Only a request that carries no precoding matrix may be
-                // deferred in the port-collapsed form: it keeps the received
-                // power but not the per-transmit-port channel, and a receiver
-                // holding a precoder multiplies the channel by it.
-#ifdef NS3_3GPP_GPU
-                // The collapsed slot is built from the host matrix, which a link
-                // served by the ray kernel does not keep; that kernel serves the
-                // full port shape instead.
-                const auto mezRay = DynamicCast<ThreeGppChannelModelWgpuMezzanine>(m_channelModel);
-                const bool rayServed = mezRay && mezRay->LtRayEnabled();
-#else
-                const bool rayServed = false;
-#endif
-                const bool poClass = scalarPsdOk && !rayServed &&
-                                     fpClus * size_t(numRxPorts) * numTxPorts > 1536 && poTgpp &&
-                                     poTgpp->m_txSpeed.GetLength() < 1e-9 &&
-                                     poTgpp->m_rxSpeed.GetLength() < 1e-9;
-                if (poClass)
-                {
-                    // Oversized static class (gNB-gNB): probe the SALTED psd-only
-                    // directory. A hit defers against the cached tx-collapsed u2
-                    // (Doppler-folded; time-invariant BECAUSE both endpoints are
-                    // static -- the guard above) with nTx=1 and ones-Doppler,
-                    // skipping GetLongTerm/CalcLongTerm for the class entirely.
-                    // Bit 63 is the class-B marker; GetKey puts bit 31 of the
-                    // smaller antenna id there. Antenna ids are small object
-                    // counters, so this is 0 in practice -- assert it so an id
-                    // >= 2^31 fails loudly instead of routing a real link into
-                    // the psd-only slot region with a salted key.
-                    NS_ASSERT_MSG((fpPairKey & (1ull << 63)) == 0,
-                                  "antenna id overflow collides with psd-only class-B marker");
-                    const uint64_t poPair = fpPairKey | (1ull << 63);
-                    const uint64_t poBeams = fpBeamsKey ^ 0x5D0F00D5A17ED000ull;
-                    if (m_channelModel->DeferLtProbe(poPair,
-                                                     poBeams,
-                                                     channelMatrix->m_generatedTime))
-                    {
-                        static const std::vector<std::complex<double>> kEmptyLt3;
-                        static thread_local std::vector<std::complex<double>> poOnesFp;
-                        poOnesFp.assign(fpClus, std::complex<double>(1.0, 0.0));
-                        fastPending = m_channelModel->TryDeferSpectrumChannelMatrix(
-                            kEmptyLt3,
-                            channelParams->m_delay,
-                            poOnesFp,
-                            fpVit,
-                            fpNumRb,
-                            numRxPorts,
-                            1,
-                            rxParams->psd,
-                            poPair,
-                            poBeams,
-                            channelMatrix->m_generatedTime,
-                            uint32_t(fpClus) * numRxPorts);
-                    }
-                    // miss: fall through to the full path, which stages the class
-                }
                 if (!fastPending &&
                     m_channelModel->DeferLtProbe(fpPairKey,
                                                  fpBeamsKey,
@@ -846,16 +787,11 @@ ThreeGppSpectrumPropagationLossModel::CalcBeamformingGain(
     // Calculate RX PSD from the spectrum channel matrix H and the
     // precoding matrix P as: PSD[rb] = sum_rx |sum_tx (P[tx,0,rb] *
     //                                                    H[rx,tx,rb])|^2
-    // Fast path: when no explicit precoding is provided we use the
-    // default isotropic 1/sqrt(N) column. That collapses the H*P
-    // matmul into a per-(rx,rb) sum, and the trace-of-(HP)^H*(HP)
-    // reduces to sum_{rx,rb} |that sum|^2 / N. Skipping the
-    // intermediate `hP` allocation + matmul + |z|^2 pass saves
-    // ~25KB of allocation and the per-rb x per-(rx,tx) double walk
-    // through the H matrix.
+    // Without a precoding matrix the power is split across the transmit
+    // ports without a common phase (see below), with no H*P product.
     auto specMat = rxParams->spectrumChannelMatrix;
-    // Deferred matrix: the PSD was already produced by the tx-collapsed fast
-    // path inside GenSpectrumChannelMatrix; running the reduction here would
+    // Deferred matrix: the PSD was already produced by the fast path inside
+    // GenSpectrumChannelMatrix; running the reduction here would
     // overwrite it from the still-zero H (and poison the memo).
     if (m_channelModel && m_channelModel->IsDeferredSpecPending(PeekPointer(specMat)))
     {
@@ -1259,9 +1195,9 @@ ThreeGppSpectrumPropagationLossModel::GenSpectrumChannelMatrix(
     // (cluster delays + eval-time Doppler phasors, ~240 B) and let the kernel
     // build the delay phasors from the shared RB frequencies -- delayT is
     // never materialized on this path. The PSD (synchronous by architecture)
-    // uses the tx-collapsed form directly on the CACHED delay sincos:
-    //   u2[c, rx] = (sum_tx longTermT[c, rx + nRx*tx]) * doppler[c]
-    //   psd[rb]   = (vit[rb] / nTx) * sum_rx |sum_c u2[c, rx] * ds[c, rb]|^2
+    // is formed directly on the CACHED delay sincos:
+    //   u2[c, rxtx] = longTermT[c, rxtx] * doppler[c]
+    //   psd[rb]     = (vit[rb] / nTx) * sum_rxtx |sum_c u2[c, rxtx] * ds[c, rb]|^2
     // which is exactly the no-precoding reduction of the sqrtVit-scaled H.
     // (audit mode is excluded via specAuditBudget; specAuditHeld is declared
     // later in the flow and is only ever set when the budget is positive)
@@ -1303,21 +1239,16 @@ ThreeGppSpectrumPropagationLossModel::GenSpectrumChannelMatrix(
             // u2 feeds only this CPU reduction; hooked evals skip both.
             ensureDelaySincos();
             const auto& srcDel = channelParams->m_cachedDelaySincos.GetValues();
-            u2.resize(numCluster * numRxPorts);
+            u2.resize(numCluster * rxtx);
             for (size_t c = 0; c < numCluster; ++c)
             {
                 const std::complex<double>* row = longTermT.data() + c * rxtx;
-                for (size_t rx = 0; rx < numRxPorts; ++rx)
+                for (size_t e = 0; e < rxtx; ++e)
                 {
-                    std::complex<double> acc{0.0, 0.0};
-                    for (size_t tx = 0; tx < numTxPorts; ++tx)
-                    {
-                        acc += row[rx + static_cast<size_t>(numRxPorts) * tx];
-                    }
-                    u2[c * numRxPorts + rx] = acc * dopVec[c];
+                    u2[c * rxtx + e] = row[e] * dopVec[c];
                 }
             }
-            hAcc.assign(size_t(numRb) * numRxPorts, std::complex<double>(0.0, 0.0));
+            hAcc.assign(size_t(numRb) * rxtx, std::complex<double>(0.0, 0.0));
             const double invN = 1.0 / static_cast<double>(numTxPorts);
             // c-outer: srcDel[c * numRb + rb] is unit-stride in rb, and the
             // accumulator tile stays hot; the rb-outer form strode srcDel by
@@ -1325,11 +1256,11 @@ ThreeGppSpectrumPropagationLossModel::GenSpectrumChannelMatrix(
             for (size_t c = 0; c < numCluster; ++c)
             {
                 const std::complex<double>* dsRow = &srcDel[0] + c * numRb;
-                const std::complex<double>* u2Row = u2.data() + c * numRxPorts;
-                for (size_t rx = 0; rx < numRxPorts; ++rx)
+                const std::complex<double>* u2Row = u2.data() + c * rxtx;
+                for (size_t e = 0; e < rxtx; ++e)
                 {
-                    const std::complex<double> u = u2Row[rx];
-                    std::complex<double>* accRow = hAcc.data() + size_t(rx) * numRb;
+                    const std::complex<double> u = u2Row[e];
+                    std::complex<double>* accRow = hAcc.data() + e * numRb;
                     for (size_t rb = 0; rb < numRb; ++rb)
                     {
                         accRow[rb] += u * dsRow[rb];
@@ -1339,9 +1270,9 @@ ThreeGppSpectrumPropagationLossModel::GenSpectrumChannelMatrix(
             for (size_t rb = 0; rb < numRb; ++rb)
             {
                 double acc = 0.0;
-                for (size_t rx = 0; rx < numRxPorts; ++rx)
+                for (size_t e = 0; e < rxtx; ++e)
                 {
-                    acc += std::norm(hAcc[size_t(rx) * numRb + rb]);
+                    acc += std::norm(hAcc[e * numRb + rb]);
                 }
                 psdOut[rb] = acc * invN * sqrtVit[rb] * sqrtVit[rb];
             }
@@ -1402,66 +1333,6 @@ ThreeGppSpectrumPropagationLossModel::GenSpectrumChannelMatrix(
                              "[PSD_AUDIT3] n=%llu stale(>1e-3)=%llu\n",
                              (unsigned long long)s_n3,
                              (unsigned long long)s_b3);
-            }
-        }
-        // PSD-ONLY defer for oversized port products (measured: the gNB-gNB
-        // class, 16 clusters x 256 rxtx). Their H matrices are never
-        // consumed (a transmitting gNB runs no MIMO SINR on DL-ctrl
-        // arrivals), yet the full CPU contraction for them was ~20% of the
-        // data-phase wall, and deferring them WITH H regressed wall via
-        // wave H-buffer traffic. Route them as an (nRx, 1) request whose
-        // "long term" is the tx-collapsed u2 (Doppler folded, scaled by
-        // sqrt(1/nTx) so the kernel's no-precoding reduction reproduces the
-        // exact CPU psd), ones-Doppler, salted beam key. The kernel then
-        // produces ONLY the collapsed psd; the (nRx, 1, numRb) fill target
-        // stays zero and unread.
-        const auto* poTgpp2 = dynamic_cast<const ThreeGppChannelModel::ThreeGppChannelParams*>(
-            PeekPointer(channelParams));
-        // Only when the signal carries no precoding matrix: the collapsed form
-        // keeps the power but not the per-port channel, and a receiver that
-        // holds a precoder multiplies the channel by it, which needs the real
-        // transmit-port dimension (a MIMO interferer does exactly that).
-        if (scalarPsdOk && s_hookPsd && numCluster * rxtx > 1536 && poTgpp2 &&
-            poTgpp2->m_txSpeed.GetLength() < 1e-9 && poTgpp2->m_rxSpeed.GetLength() < 1e-9)
-        {
-            static thread_local std::vector<std::complex<double>> poU2;
-            static thread_local std::vector<std::complex<double>> poOnes;
-            poU2.resize(numCluster * numRxPorts);
-            poOnes.assign(numCluster, std::complex<double>(1.0, 0.0));
-            const double poScale = 1.0 / std::sqrt(double(numTxPorts));
-            for (size_t c = 0; c < numCluster; ++c)
-            {
-                const std::complex<double>* row = longTermT.data() + c * rxtx;
-                for (size_t rx = 0; rx < numRxPorts; ++rx)
-                {
-                    std::complex<double> acc{0.0, 0.0};
-                    for (size_t tx = 0; tx < numTxPorts; ++tx)
-                    {
-                        acc += row[rx + static_cast<size_t>(numRxPorts) * tx];
-                    }
-                    poU2[c * numRxPorts + rx] = acc * dopVec[c] * poScale;
-                }
-            }
-            const uint64_t poBasePair =
-                MatrixBasedChannelModel::GetKey(channelMatrix->m_antennaPair.first,
-                                                channelMatrix->m_antennaPair.second);
-            NS_ASSERT_MSG((poBasePair & (1ull << 63)) == 0,
-                          "antenna id overflow collides with psd-only class-B marker");
-            if (auto pending = channelModel->TryDeferSpectrumChannelMatrix(
-                    poU2,
-                    channelParams->m_delay,
-                    poOnes,
-                    sqrtVit,
-                    numRb,
-                    numRxPorts,
-                    1,
-                    inPsd,
-                    poBasePair | (1ull << 63),
-                    ((sWBeamHash * 1099511628211ull) ^ uWBeamHash) ^
-                        (isReverse ? 0x9E3779B97F4A7C15ull : 0ull) ^ 0x5D0F00D5A17ED000ull,
-                    channelMatrix->m_generatedTime))
-            {
-                return pending;
             }
         }
         if (auto pending = channelModel->TryDeferSpectrumChannelMatrix(

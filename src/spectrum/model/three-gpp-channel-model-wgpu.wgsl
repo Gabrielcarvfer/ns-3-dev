@@ -3346,9 +3346,10 @@ fn gen_spec_batch_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
 // reduce_spec_batch_kernel
 //
 // Reduces the per-tick chanSpct_unscaled (produced by gen_spec_batch_kernel)
-// to a scalar isotropic-precoding power per (link, rb):
+// to a scalar no-precoding power per (link, rb), the transmit ports adding
+// without a common phase:
 //
-//   pow[link, rb] = sum_rx |sum_tx chanSpct_unscaled[link, rx, tx, rb]|^2
+//   pow[link, rb] = sum_rx sum_tx |chanSpct_unscaled[link, rx, tx, rb]|^2
 //
 // This matches the no-precoding formula in PRX::CBG::PsdReduction:
 //   psd[rb] = (1 / numTx) * inPsd[rb] * pow[link, rb]
@@ -3386,17 +3387,11 @@ fn reduce_spec_batch_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let per_link = per_page * rb_disp.n_rb;
     let base     = link_idx * per_link + rb * per_page;
 
-    // pow[link, rb] = sum_rx |sum_tx H_unscaled[link, rx, tx, rb]|^2
+    // pow[link, rb] = sum_rx sum_tx |H_unscaled[link, rx, tx, rb]|^2
     var pow_acc: f32 = 0.0;
-    for (var rx: u32 = 0u; rx < rb_disp.n_rx_ports; rx = rx + 1u) {
-        var sum_re: f32 = 0.0;
-        var sum_im: f32 = 0.0;
-        for (var tx: u32 = 0u; tx < rb_disp.n_tx_ports; tx = tx + 1u) {
-            let v = sb_chan_out[base + tx * rb_disp.n_rx_ports + rx];
-            sum_re = sum_re + v.x;
-            sum_im = sum_im + v.y;
-        }
-        pow_acc = pow_acc + sum_re * sum_re + sum_im * sum_im;
+    for (var i: u32 = 0u; i < per_page; i = i + 1u) {
+        let v = sb_chan_out[base + i];
+        pow_acc = pow_acc + dot(v, v);
     }
     rb_pow_out[link_idx * rb_disp.n_rb + rb] = pow_acc;
 }
@@ -3404,8 +3399,8 @@ fn reduce_spec_batch_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---------------------------------------------------------------------------
 // gen_spec_pow_kernel
 //
-// Fused outer-product + isotropic-power reduction.
-// Computes rb_pow_out[link, rb] = sum_rx |sum_tx H_unscaled[rx,tx,rb]|^2
+// Fused outer-product + no-precoding power reduction.
+// Computes rb_pow_out[link, rb] = sum_rx sum_tx |H_unscaled[rx,tx,rb]|^2
 // where H_unscaled[rx,tx,rb] = sum_c longTerm[c,rx,tx] * delayT[c,rb]
 // WITHOUT materializing the full (n_links * n_rx * n_tx * n_rb) chanSpct.
 //
@@ -3462,17 +3457,11 @@ fn gen_spec_pow_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var kb: u32 = 0u; kb < n_beams; kb = kb + 1u) {
     let lt_beam = lt_base  + kb * sb_disp.beam_lt_stride;
     let h_beam  = out_base + kb * sb_disp.beam_h_stride;
-    // Row sums (per rx, coherent over tx) accumulate the forward scalar
-    // power; column sums build the reverse one. Both are nearly free here
-    // and let 1-rx-port (scalar-covariance) evals skip the per-port copy
-    // entirely on the host.
-    var row_acc: array<vec2f, 32u>;
-    for (var rx: u32 = 0u; rx < sb_disp.n_rx_ports; rx = rx + 1u) {
-        row_acc[rx] = vec2f(0.0, 0.0);
-    }
-    var pow_rev: f32 = 0.0;
+    // The no-precoding power, the transmit ports adding without a common
+    // phase, is the same in both directions; it lets 1-rx-port (scalar-
+    // covariance) evals skip the per-port copy entirely on the host.
+    var pow_fwd: f32 = 0.0;
     for (var tx: u32 = 0u; tx < sb_disp.n_tx_ports; tx = tx + 1u) {
-        var col_sum = vec2f(0.0, 0.0);
         for (var rx: u32 = 0u; rx < sb_disp.n_rx_ports; rx = rx + 1u) {
             var acc = vec2f(0.0, 0.0);
             for (var c: u32 = 0u; c < sb_disp.n_clusters; c = c + 1u) {
@@ -3485,14 +3474,8 @@ fn gen_spec_pow_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Column-major page layout (rx fast) -- matches Complex3DVector,
             // so the host hit path is a contiguous scale-and-copy.
             h_out[h_beam + tx * sb_disp.n_rx_ports + rx] = acc;
-            row_acc[rx] = row_acc[rx] + acc;
-            col_sum = col_sum + acc;
+            pow_fwd = pow_fwd + dot(acc, acc);
         }
-        pow_rev = pow_rev + dot(col_sum, col_sum);
-    }
-    var pow_fwd: f32 = 0.0;
-    for (var rx: u32 = 0u; rx < sb_disp.n_rx_ports; rx = rx + 1u) {
-        pow_fwd = pow_fwd + dot(row_acc[rx], row_acc[rx]);
     }
     // Scalar power sections share rb_pow_out (binding 77): the forward
     // offset derives from the complex H offset (out_offset / rxtx); the
@@ -3501,7 +3484,7 @@ fn gen_spec_pow_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
                 + kb * sb_disp.beam_pow_stride;
     rb_pow_out[pow_idx] = pow_fwd;
     rb_pow_out[sb_disp.out_offset_rev + link_idx * sb_disp.n_rb + rb
-               + kb * sb_disp.beam_pow_stride] = pow_rev;
+               + kb * sb_disp.beam_pow_stride] = pow_fwd;
     } // end beam loop
 }
 
@@ -3647,8 +3630,6 @@ fn gen_spec_pow_smem_kernel(@builtin(global_invocation_id) gid: vec3<u32>,
     let lt_base     = link_idx * per_link_lt;
     var pow_acc: f32 = 0.0;
     for (var rx: u32 = 0u; rx < sb_disp.n_rx_ports; rx = rx + 1u) {
-        var sum_re: f32 = 0.0;
-        var sum_im: f32 = 0.0;
         for (var tx: u32 = 0u; tx < sb_disp.n_tx_ports; tx = tx + 1u) {
             var acc = vec2f(0.0, 0.0);
             for (var c: u32 = 0u; c < sb_disp.n_clusters; c = c + 1u) {
@@ -3658,10 +3639,8 @@ fn gen_spec_pow_smem_kernel(@builtin(global_invocation_id) gid: vec3<u32>,
                 acc = acc + vec2f(lt.x * dt.x - lt.y * dt.y,
                                   lt.x * dt.y + lt.y * dt.x);
             }
-            sum_re = sum_re + acc.x;
-            sum_im = sum_im + acc.y;
+            pow_acc = pow_acc + dot(acc, acc);
         }
-        pow_acc = pow_acc + sum_re * sum_re + sum_im * sum_im;
     }
     rb_pow_out[sb_disp.out_offset + link_idx * sb_disp.n_rb + rb] = pow_acc;
 }
@@ -3705,8 +3684,6 @@ fn gen_spec_pow_reg_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var pow_acc: f32 = 0.0;
     for (var rx: u32 = 0u; rx < sb_disp.n_rx_ports; rx = rx + 1u) {
-        var sum_re: f32 = 0.0;
-        var sum_im: f32 = 0.0;
         for (var tx: u32 = 0u; tx < sb_disp.n_tx_ports; tx = tx + 1u) {
             var acc = vec2f(0.0, 0.0);
             for (var c: u32 = 0u; c < sb_disp.n_clusters; c = c + 1u) {
@@ -3716,10 +3693,8 @@ fn gen_spec_pow_reg_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
                 acc = acc + vec2f(lt.x * dt.x - lt.y * dt.y,
                                   lt.x * dt.y + lt.y * dt.x);
             }
-            sum_re = sum_re + acc.x;
-            sum_im = sum_im + acc.y;
+            pow_acc = pow_acc + dot(acc, acc);
         }
-        pow_acc = pow_acc + sum_re * sum_re + sum_im * sum_im;
     }
     rb_pow_out[sb_disp.out_offset + link_idx * sb_disp.n_rb + rb] = pow_acc;
 }
@@ -3783,11 +3758,7 @@ fn deferred_spec_kernel(@builtin(global_invocation_id) gid: vec3<u32>,
     let rxtx = select(dh_p.rxtx, n_rx * n_tx, n_tx != 0u);
     let sc = dh_svit[r * dh_p.num_rb + rb];
     let h_base = m.h_off + rb * rxtx;
-    var sum_rx: array<vec2f, 32>;
-    for (var q = 0u; q < min(n_rx, 32u); q++)
-    {
-        sum_rx[q] = vec2f(0.0, 0.0);
-    }
+    var pow = 0.0;
     // Any rxtx: process the port product in DH_MAX_RXTX-wide slices so the
     // register accumulator stays bounded (wide-port groups re-read the delay
     // phasor per slice, which is cheap next to the LT stream).
@@ -3825,19 +3796,14 @@ fn deferred_spec_kernel(@builtin(global_invocation_id) gid: vec3<u32>,
             dh_out[h_base + s0 + i] = acc[i] * sc;
             if (dh_p.psd_mode != 0u)
             {
-                // Layout i_global = rx + nRx*tx: per-rx row sums (unscaled;
-                // svit^2 and 1/nTx applied once below).
-                sum_rx[(s0 + i) % n_rx] += acc[i];
+                // Without precoding the transmit ports add without a common
+                // phase (unscaled; svit^2 and 1/nTx applied once below).
+                pow += dot(acc[i], acc[i]);
             }
         }
     }
     if (dh_p.psd_mode != 0u)
     {
-        var pow = 0.0;
-        for (var q = 0u; q < min(n_rx, 32u); q++)
-        {
-            pow += sum_rx[q].x * sum_rx[q].x + sum_rx[q].y * sum_rx[q].y;
-        }
         let inv_n_tx = f32(n_rx) / f32(rxtx);
         dh_psd[r * dh_p.num_rb + rb] = pow * inv_n_tx * sc * sc;
     }
@@ -3848,8 +3814,7 @@ fn deferred_spec_kernel(@builtin(global_invocation_id) gid: vec3<u32>,
 // rb): the per-cluster phasors are built once into workgroup memory, each
 // thread owns port products i = lid + 64k so the stores are contiguous, and
 // the PSD row sums are reduced in workgroup memory. Every output sums the
-// clusters, and every row sum the transmit ports, in the same order as the
-// per-thread kernel. Requests need rxtx <= DHW_MAX_RXTX and at most 64
+// clusters in the same order as the per-thread kernel. Requests need rxtx <= DHW_MAX_RXTX and at most 64
 // clusters; the host keeps deferred_spec_kernel for anything larger.
 const DHW_MAX_RXTX: u32 = 1024u;
 
@@ -3903,15 +3868,16 @@ fn deferred_spec_wg_kernel(@builtin(workgroup_id) wid: vec3<u32>,
         return;
     }
     workgroupBarrier();
-    // Layout i = rx + nRx*tx: row sums over the transmit ports, unscaled.
+    // Without precoding the transmit ports add without a common phase:
+    // per-receive-port sums of |H|^2, unscaled.
     if (lid < min(n_rx, 32u))
     {
-        var row = vec2f(0.0, 0.0);
+        var row = 0.0;
         for (var i = lid; i < rxtx; i += n_rx)
         {
-            row += dhw_acc[i];
+            row += dot(dhw_acc[i], dhw_acc[i]);
         }
-        dhw_pow[lid] = row.x * row.x + row.y * row.y;
+        dhw_pow[lid] = row;
     }
     workgroupBarrier();
     if (lid == 0u)
