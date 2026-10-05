@@ -4063,9 +4063,10 @@ const PS_MAX_CLUS: u32 = 24u;
 const PS_MAX_UE: u32 = 32u;
 
 @compute @workgroup_size(64)
-fn pair_sweep_kernel(@builtin(global_invocation_id) gid: vec3<u32>)
+fn pair_sweep_kernel(@builtin(global_invocation_id) gid: vec3<u32>,
+                     @builtin(num_workgroups) nwg: vec3<u32>)
 {
-    let idx = gid.x;
+    let idx = gid.x + gid.y * nwg.x * 64u;
     let total = ps_par.n_pairs * ps_par.n_tx * ps_par.n_rx;
     if (idx >= total)
     {

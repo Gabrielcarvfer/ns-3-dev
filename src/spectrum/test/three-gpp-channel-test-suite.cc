@@ -5811,6 +5811,90 @@ ThreeGppGpuOnDemandHostMatrixTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * A beam pair sweep with more candidate pairs than one dispatch dimension
+ * holds (65535 workgroups of 64) is evaluated in full. Per-port transmit
+ * weights multiply the candidates by the number of ports, which made the
+ * sweep of a dense layout exceed that limit and fail the device.
+ */
+class ThreeGppGpuLargeBeamSweepTest : public TestCase
+{
+  public:
+    ThreeGppGpuLargeBeamSweepTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuLargeBeamSweepTest::ThreeGppGpuLargeBeamSweepTest()
+    : TestCase("A beam sweep larger than one dispatch dimension is evaluated in full")
+{
+}
+
+void
+ThreeGppGpuLargeBeamSweepTest::DoRun()
+{
+    auto channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    channel->SetAttribute("Frequency", DoubleValue(4e9));
+
+    // Single-element links with one cluster at zero delay: the swept power of
+    // a pair is |h * tx * rx|^2 on every resource block.
+    const uint32_t nPairs = 4;
+    const uint32_t nTx = 1100;
+    const uint32_t nRx = 1000;
+    std::vector<MatrixBasedChannelModel::Complex3DVector> chans;
+    std::vector<std::vector<double>> delays;
+    for (uint32_t p = 0; p < nPairs; ++p)
+    {
+        MatrixBasedChannelModel::Complex3DVector h(1, 1, 1);
+        h(0, 0, 0) = std::complex<double>(1.0 + p, 0.0);
+        chans.push_back(h);
+        delays.push_back({0.0});
+    }
+    std::vector<PhasedArrayModel::ComplexVector> txW(nTx, PhasedArrayModel::ComplexVector(1));
+    std::vector<PhasedArrayModel::ComplexVector> rxW(nRx, PhasedArrayModel::ComplexVector(1));
+    for (uint32_t i = 0; i < nTx; ++i)
+    {
+        txW[i][0] = std::complex<double>(1.0 + 1e-3 * i, 0.0);
+    }
+    for (uint32_t i = 0; i < nRx; ++i)
+    {
+        rxW[i][0] = std::complex<double>(1.0 + 1e-3 * i, 0.0);
+    }
+    Bands bands;
+    for (uint32_t rb = 0; rb < 2; ++rb)
+    {
+        BandInfo bi;
+        bi.fl = 4e9 + rb * 180e3;
+        bi.fc = bi.fl + 90e3;
+        bi.fh = bi.fl + 180e3;
+        bands.push_back(bi);
+    }
+    auto psd = Create<SpectrumValue>(Create<SpectrumModel>(bands));
+    (*psd) = 1.0;
+
+    const auto powers = channel->ComputeBeamPairSweep(chans, delays, txW, rxW, psd, 1, {});
+    NS_TEST_ASSERT_MSG_EQ(powers.size(), size_t(nPairs) * nTx * nRx, "the sweep returned no grid");
+    for (const uint32_t p : {0u, nPairs - 1})
+    {
+        for (const uint32_t t : {0u, nTx - 1})
+        {
+            for (const uint32_t r : {0u, nRx - 1})
+            {
+                const double g = (1.0 + p) * (1.0 + 1e-3 * t) * (1.0 + 1e-3 * r);
+                const double want = 2.0 * g * g; // two resource blocks
+                const double got = powers[(size_t(p) * nTx + t) * nRx + r];
+                NS_TEST_EXPECT_MSG_EQ_TOL(got,
+                                          want,
+                                          1e-4 * want,
+                                          "pair " << p << ", tx " << t << ", rx " << r);
+            }
+        }
+    }
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * The beam-pair sweep fed from the device matches the sweep of the same
  * matrices read back to the host, and reads nothing back itself: the element
  * matrices of a resident channel are regenerated and swept on the device.
@@ -10471,6 +10555,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuMatrixRegistrationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuOnDemandHostMatrixTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuDeviceBeamSweepTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuLargeBeamSweepTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuWaveSplitTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuPrecodedCovarianceTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSubWaveTest(), TestCase::Duration::QUICK);

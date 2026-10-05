@@ -4650,8 +4650,12 @@ SlsChanWgpu::pairSweepImpl(uint32_t nPairs,
     ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
     pass.setPipeline(psPipeline_);
     pass.setBindGroup(0, bg, 0, nullptr);
+    // Spread over two dimensions: a sweep with per-port transmit weights
+    // exceeds the 65535 workgroups of one dimension.
     const uint32_t total = nPairs * nTx * nRx;
-    pass.dispatchWorkgroups((total + 63) / 64, 1, 1);
+    const uint32_t groups = (total + 63) / 64;
+    const uint32_t gx = std::min<uint32_t>(groups, 65535u);
+    pass.dispatchWorkgroups(gx, (groups + gx - 1) / gx, 1);
     pass.end();
     enc.copyBufferToBuffer(psOutBuf_, 0, psStagingBuf_, 0, outBytes);
     wgpu::CommandBuffer cmd = enc.finish(wgpu::Default);
