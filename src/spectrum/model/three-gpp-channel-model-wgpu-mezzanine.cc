@@ -5028,6 +5028,44 @@ ThreeGppChannelModelWgpuMezzanine::RunLspPipeline(RefreshWorkspace& ws)
         std::fill(std::begin(corrO2i), std::end(corrO2i), 0.0f);
     }
     gpu->setCrnSiteCount(ws.sparse ? std::max<uint32_t>(ws.nCrnSites, 1u) : 0u);
+    // With inter-UE spatial consistency the CPU model draws the large-scale
+    // parameters of a site's links from fields keyed by the channel condition
+    // model, which gives co-located cells one key (SiteConsistentLargeScale):
+    // their links to a terminal then share the parameters. Give such cells one
+    // device field as well. Independent draws (consistency off) share nothing.
+    {
+        std::vector<uint32_t> fieldOf;
+        if (m_channelConditionModel->IsInterUeSpatialConsistencyEnabled())
+        {
+            const uint32_t nLogical = ws.sparse ? ws.nCrnSites : ws.nSite;
+            fieldOf.assign(nLogical, 0u);
+            std::vector<bool> seen(nLogical, false);
+            std::unordered_map<uint32_t, uint32_t> fieldOfKey;
+            for (const auto& ctx : runtimeLinks)
+            {
+                const uint32_t logical = ws.sparse ? ws.slots[ctx.lspReadIdx].crn : ctx.cid;
+                if (logical >= nLogical || seen[logical] || !ctx.sMob)
+                {
+                    continue;
+                }
+                seen[logical] = true;
+                const uint32_t key = m_channelConditionModel->GetSiteFieldKey(ctx.sMob);
+                fieldOf[logical] =
+                    fieldOfKey.try_emplace(key, static_cast<uint32_t>(fieldOfKey.size()))
+                        .first->second;
+            }
+            // A site no link reached keeps a field of its own.
+            for (uint32_t l = 0; l < nLogical; ++l)
+            {
+                if (!seen[l])
+                {
+                    fieldOf[l] = static_cast<uint32_t>(fieldOfKey.size());
+                    fieldOfKey.emplace(0x80000000u | l, fieldOf[l]);
+                }
+            }
+        }
+        gpu->setCrnFieldMap(std::move(fieldOf));
+    }
     mezPrintMem("pre-CRN");
     {
         SLS_PHASE_SCOPE("Mez::GenerateCRN");

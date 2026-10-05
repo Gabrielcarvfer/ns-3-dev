@@ -4,6 +4,7 @@
 
 #ifndef THREE_GPP_CHANNEL_MODEL_WGPU_H
 #define THREE_GPP_CHANNEL_MODEL_WGPU_H
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <complex>
@@ -525,6 +526,20 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
     void setCrnSiteCount(uint32_t n)
     {
         crnSiteCount_ = n;
+    }
+
+    /**
+     * Let sites share random fields: fieldOf[site] is the field of each
+     * random-field site (the index the link kernel looks up), so that the cells
+     * of one physical site draw their large-scale parameters together, as the
+     * CPU model does when the channel condition model gives them one site key.
+     * An empty map gives every site its own field.
+     *
+     * @param fieldOf field of each random-field site
+     */
+    void setCrnFieldMap(std::vector<uint32_t> fieldOf)
+    {
+        crnFieldOf_ = std::move(fieldOf);
     }
 
     // Override the system-level config that calLinkParam would otherwise
@@ -1437,10 +1452,17 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
         return sparseSlots_ ? static_cast<uint32_t>(slotTableCount_) : nSite * nUT;
     }
 
-    /// @return number of correlated random fields generateCRN draws
+    /// @return number of random-field sites the link kernel looks up
     uint32_t crnSites() const
     {
         return crnSiteCount_ ? crnSiteCount_ : nSite_;
+    }
+
+    /// @return number of random fields generateCRN draws (see setCrnFieldMap)
+    uint32_t crnFields() const
+    {
+        return crnFieldOf_.empty() ? crnSites()
+                                   : *std::max_element(crnFieldOf_.begin(), crnFieldOf_.end()) + 1;
     }
 
     void waitIdle();
@@ -1467,10 +1489,11 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
     wgpu::ComputePipeline crnNormPipeline_;
 
     wgpu::Buffer cellParamsBuf_, utParamsBuf_;
-    wgpu::Buffer slotTableBuf_;  //!< link table, see setSlotTable
-    uint64_t slotTableCount_{0}; //!< entries in slotTableBuf_ (0: one dummy entry)
-    bool sparseSlots_{false};    //!< the table replaces the dense grid
-    uint32_t crnSiteCount_{0};   //!< see setCrnSiteCount
+    wgpu::Buffer slotTableBuf_;        //!< link table, see setSlotTable
+    uint64_t slotTableCount_{0};       //!< entries in slotTableBuf_ (0: one dummy entry)
+    bool sparseSlots_{false};          //!< the table replaces the dense grid
+    uint32_t crnSiteCount_{0};         //!< see setCrnSiteCount
+    std::vector<uint32_t> crnFieldOf_; //!< see setCrnFieldMap
     wgpu::Buffer sysConfigBuf_, simConfigBuf_, cmnLinkBuf_;
     wgpu::Buffer linkParamsBuf_, rngStatesBuf_, crnTempBuf_;
     // Combined CRN data + offsets buffer. The old 3+3 split blew past

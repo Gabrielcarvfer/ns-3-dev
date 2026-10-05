@@ -7284,6 +7284,98 @@ struct SparseTableFixture
 /**
  * @ingroup spectrum-tests
  *
+ * With inter-UE spatial consistency, the CPU model draws the large-scale
+ * parameters of a site's links from fields keyed by the channel condition
+ * model, which gives co-located sectors one key (SiteConsistentLargeScale), so
+ * a terminal's links to the sectors of one site carry the same parameters. The
+ * device drew one field per sector, which made them independent.
+ */
+class ThreeGppGpuSharedSiteFieldTest : public TestCase
+{
+  public:
+    ThreeGppGpuSharedSiteFieldTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuSharedSiteFieldTest::ThreeGppGpuSharedSiteFieldTest()
+    : TestCase("Co-sited sectors draw a terminal's large-scale parameters from one field")
+{
+}
+
+void
+ThreeGppGpuSharedSiteFieldTest::DoRun()
+{
+    SparseTableFixture f(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+        "LinkO2iConditionToAntennaHeight",
+        BooleanValue(true),
+        "InterUeSpatialConsistency",
+        BooleanValue(true),
+        "SiteConsistentLargeScale",
+        BooleanValue(true)));
+    f.channel->m_gridAll = false;
+
+    // Two sectors of one site: the same position, different bearings.
+    std::vector<Ptr<MobilityModel>> sectors;
+    std::vector<Ptr<PhasedArrayModel>> sectorAnts;
+    for (double bearing : {0.0, 2.0 * M_PI / 3.0})
+    {
+        auto mob = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), false);
+        mob->SetPosition(Vector(0.0, 0.0, 25.0));
+        sectors.push_back(mob);
+        auto ant = SparseTableFixture::MakeAntenna(2, 2);
+        ant->SetAttribute("BearingAngle", DoubleValue(bearing));
+        sectorAnts.push_back(ant);
+    }
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (uint32_t u = 0; u < 6; ++u)
+    {
+        const double a = 2.0 * M_PI * u / 6;
+        auto term = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), true);
+        term->SetPosition(
+            Vector((50.0 + 25.0 * u) * std::cos(a), (50.0 + 25.0 * u) * std::sin(a), 1.5));
+        auto termAnt = SparseTableFixture::MakeAntenna(1, 2);
+        for (uint32_t c = 0; c < sectors.size(); ++c)
+        {
+            specs.push_back({sectors[c], term, sectorAnts[c], termAnt});
+        }
+    }
+
+    uint32_t compared = 0;
+    uint32_t different = 0;
+    Simulator::Schedule(MilliSeconds(10), [&]() { f.channel->PrepareLinks(specs); });
+    Simulator::Schedule(MilliSeconds(10) + MicroSeconds(1), [&]() {
+        f.Evaluate(specs);
+        f.channel->EnsureBatchFresh();
+        for (size_t l = 0; l + 1 < specs.size(); l += 2)
+        {
+            auto p0 = f.Params(specs[l]);
+            auto p1 = f.Params(specs[l + 1]);
+            if (!p0 || !p1 || p0->m_reducedClusterNumber == 0 || p1->m_reducedClusterNumber == 0)
+            {
+                continue;
+            }
+            ++compared;
+            const auto close = [](double a, double b) {
+                return std::abs(a - b) <= 1e-4 * std::max(std::abs(a), std::abs(b));
+            };
+            different += !(close(p0->m_DS, p1->m_DS) && close(p0->m_ASD, p1->m_ASD) &&
+                           close(p0->m_ASA, p1->m_ASA) && close(p0->m_ZSD, p1->m_ZSD) &&
+                           close(p0->m_ZSA, p1->m_ZSA));
+        }
+    });
+    Simulator::Stop(MilliSeconds(20));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_EQ(compared, 6, "the device did not fill both sectors' links");
+    NS_TEST_EXPECT_MSG_EQ(different, 0, "co-sited sectors drew different large-scale parameters");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * A terminal that starts transmitting, or joins, adds links to the sparse link
  * table without moving the links already on it, so links whose endpoints did
  * not move keep their realization. On the dense site x terminal grid the new
@@ -9680,6 +9772,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuGridResizeTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuHostUpdateShapeTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSubClusterDelayTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuSharedSiteFieldTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSparseTableTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMovingTransmitterTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuHostMatrixWithoutHookTest(), TestCase::Duration::QUICK);

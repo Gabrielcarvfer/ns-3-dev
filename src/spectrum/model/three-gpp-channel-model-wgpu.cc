@@ -1145,7 +1145,10 @@ SlsChanWgpu::generateCRN(float maxX,
                          const float corrNlos[7],
                          const float corrO2i[7])
 {
+    // Logical random-field sites (the index the link kernel looks up) and the
+    // fields actually drawn: co-located cells may share one field.
     const uint32_t nCrn = crnSites();
+    const uint32_t nField = crnFields();
     SLS_LOG("[DEBUG] generateCRN: nSite=%u, maxX=%.1f, minX=%.1f, maxY=%.1f, minY=%.1f\n",
             nCrn,
             maxX,
@@ -1178,6 +1181,11 @@ SlsChanWgpu::generateCRN(float maxX,
         for (int i = 0; i < 7; ++i)
         {
             mix(static_cast<uint32_t>(qf(corrO2i[i])));
+        }
+        mix(crnFieldOf_.size());
+        for (const uint32_t f : crnFieldOf_)
+        {
+            mix(f);
         }
     }
     // Bounds cache. A change smaller than half a grid step doesn't shift the
@@ -1254,7 +1262,7 @@ SlsChanWgpu::generateCRN(float maxX,
         // Total CRN payload is LOS(8) + NLOS(7) + O2I(7) = 22 floats/pixel/site.
         // The downstream "combined upload" guard rejects this whole thing if
         // it's bigger than the cap, so size for the combined total here.
-        const double bufScalar = double(nCrn) * 22.0 * 4.0;
+        const double bufScalar = double(nField) * 22.0 * 4.0;
         const double maxPixels = double(effectiveCapEarly) / bufScalar * 0.95;
         for (int iter = 0; iter < 10; ++iter)
         {
@@ -1295,9 +1303,9 @@ SlsChanWgpu::generateCRN(float maxX,
     nY_ = nY;
 
     const uint64_t gridSz = uint64_t(nX) * nY;
-    const uint64_t losBufSz = uint64_t(nCrn) * 8 * gridSz * sizeof(float);
-    const uint64_t nlosBufSz = uint64_t(nCrn) * 7 * gridSz * sizeof(float);
-    const uint64_t o2iBufSz = uint64_t(nCrn) * 7 * gridSz * sizeof(float);
+    const uint64_t losBufSz = uint64_t(nField) * 8 * gridSz * sizeof(float);
+    const uint64_t nlosBufSz = uint64_t(nField) * 7 * gridSz * sizeof(float);
+    const uint64_t o2iBufSz = uint64_t(nField) * 7 * gridSz * sizeof(float);
     SLS_LOG("[DEBUG] generateCRN: losBufSz=%llu, nlosBufSz=%llu, o2iBufSz=%llu\n",
             (unsigned long long)losBufSz,
             (unsigned long long)nlosBufSz,
@@ -1685,8 +1693,8 @@ SlsChanWgpu::generateCRN(float maxX,
     crnLastNX_ = nX;
     crnLastNY_ = nY;
 
-    // LOS: nCrn * 8 channels
-    for (uint32_t s = 0; s < nCrn; s++)
+    // LOS: nField * 8 channels
+    for (uint32_t s = 0; s < nField; s++)
     {
         for (uint32_t ch = 0; ch < 8; ch++)
         {
@@ -1701,8 +1709,8 @@ SlsChanWgpu::generateCRN(float maxX,
         }
     }
 
-    // NLOS: nCrn * 7 channels
-    for (uint32_t s = 0; s < nCrn; s++)
+    // NLOS: nField * 7 channels
+    for (uint32_t s = 0; s < nField; s++)
     {
         for (uint32_t ch = 0; ch < 7; ch++)
         {
@@ -1718,8 +1726,8 @@ SlsChanWgpu::generateCRN(float maxX,
         }
     }
 
-    // O2I: nCrn * 7 channels
-    for (uint32_t s = 0; s < nCrn; s++)
+    // O2I: nField * 7 channels
+    for (uint32_t s = 0; s < nField; s++)
     {
         for (uint32_t ch = 0; ch < 7; ch++)
         {
@@ -1740,28 +1748,33 @@ SlsChanWgpu::generateCRN(float maxX,
     waitIdle();
     slsMemProbe("crn-after-waitIdle");
 
-    // (Re)build crnOffsetsBuf_ whenever the grid dimensions changed.
-    if (needRebuild || gridChanged)
+    // (Re)build crnOffsetsBuf_ at every new draw: besides the grid dimensions
+    // it carries the field of each site, which may have changed.
     {
         const uint32_t gs = uint32_t(nX) * uint32_t(nY);
-        const uint32_t losElems = nCrn * 8u * gs;
-        const uint32_t nlosElems = nCrn * 7u * gs;
+        const uint32_t losElems = nField * 8u * gs;
+        const uint32_t nlosElems = nField * 7u * gs;
         const uint32_t losOffsetCount = nCrn * 8u;
         const uint32_t nlosOffsetCount = nCrn * 7u;
         const uint32_t o2iOffsetCount = nCrn * 7u;
         const uint32_t totalOffsets = losOffsetCount + nlosOffsetCount + o2iOffsetCount;
         std::vector<uint32_t> combinedOffsets(totalOffsets);
+        // Each logical site points at the channels of its field.
+        auto fieldOf = [this](uint32_t site) {
+            return crnFieldOf_.empty() ? site : crnFieldOf_[site];
+        };
         for (uint32_t i = 0; i < losOffsetCount; ++i)
         {
-            combinedOffsets[i] = i * gs;
+            combinedOffsets[i] = (fieldOf(i / 8u) * 8u + i % 8u) * gs;
         }
         for (uint32_t i = 0; i < nlosOffsetCount; ++i)
         {
-            combinedOffsets[losOffsetCount + i] = losElems + i * gs;
+            combinedOffsets[losOffsetCount + i] = losElems + (fieldOf(i / 7u) * 7u + i % 7u) * gs;
         }
         for (uint32_t i = 0; i < o2iOffsetCount; ++i)
         {
-            combinedOffsets[losOffsetCount + nlosOffsetCount + i] = losElems + nlosElems + i * gs;
+            combinedOffsets[losOffsetCount + nlosOffsetCount + i] =
+                losElems + nlosElems + (fieldOf(i / 7u) * 7u + i % 7u) * gs;
         }
         dropBuffer(crnOffsetsBuf_);
         crnOffsetsBuf_ = makeBuffer(totalOffsets * sizeof(uint32_t),
@@ -1978,7 +1991,7 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
     }
     const uint64_t slotTableSz = (slotTableCount_ ? slotTableCount_ : 1ULL) * sizeof(SlotDescGpu);
     const uint64_t combinedCrnSz =
-        uint64_t(crnSites()) * 22ULL * uint64_t(nX_) * nY_ * sizeof(float);
+        uint64_t(crnFields()) * 22ULL * uint64_t(nX_) * nY_ * sizeof(float);
     const uint64_t combinedOffSz = uint64_t(crnSites()) * 22ULL * sizeof(uint32_t);
     E(0, 6, uniBuf, sizeof(uniData));
     E(1, 7, cellParamsBuf_, cellParamsSz);
