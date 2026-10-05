@@ -1494,6 +1494,8 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
     bool sparseSlots_{false};          //!< the table replaces the dense grid
     uint32_t crnSiteCount_{0};         //!< see setCrnSiteCount
     std::vector<uint32_t> crnFieldOf_; //!< see setCrnFieldMap
+    /// Slack (m) around the deployment over which the random fields are drawn.
+    static constexpr float kCrnSlackMeters = 25.0f;
     wgpu::Buffer sysConfigBuf_, simConfigBuf_, cmnLinkBuf_;
     wgpu::Buffer linkParamsBuf_, rngStatesBuf_, crnTempBuf_;
     // Combined CRN data + offsets buffer. The old 3+3 split blew past

@@ -1203,15 +1203,24 @@ SlsChanWgpu::generateCRN(float maxX,
     // is < 0.5 pixels.
     {
         const float crnTol = crnStep_ * 0.5f;
+        // A field is a realization: drawing it again redraws the large-scale
+        // parameters of every link. Keep it while it covers the deployment
+        // (the lookup uses the bounds it was drawn for, see calLinkParam).
         if (crnCacheValid_ && nCrn == crnCacheNSite_ && corrKey == crnCacheCorrKey_ &&
-            std::abs(maxX - crnCacheMaxX_) <= crnTol && std::abs(minX - crnCacheMinX_) <= crnTol &&
-            std::abs(maxY - crnCacheMaxY_) <= crnTol && std::abs(minY - crnCacheMinY_) <= crnTol)
+            maxX <= crnCacheMaxX_ + crnTol && minX >= crnCacheMinX_ - crnTol &&
+            maxY <= crnCacheMaxY_ + crnTol && minY >= crnCacheMinY_ - crnTol)
         {
             SLS_LOG("[DEBUG] generateCRN: cache hit (sub-step motion); skipping GPU dispatch\n");
             return;
         }
     }
 
+    // Draw over a slack around the deployment, so that terminals moving out
+    // of it do not force a new realization at every refresh.
+    maxX += kCrnSlackMeters;
+    minX -= kCrnSlackMeters;
+    maxY += kCrnSlackMeters;
+    minY -= kCrnSlackMeters;
     crnCacheMaxX_ = maxX;
     crnCacheMinX_ = minX;
     crnCacheMaxY_ = maxY;
@@ -1816,6 +1825,14 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
 
     // The kernel takes the random-field sections from nSite; a sparse table
     // runs as one row of nSlots slots and names each slot's site itself.
+    // The random fields are looked up over the bounds they were drawn for.
+    if (crnCacheValid_)
+    {
+        maxX = crnCacheMaxX_;
+        minX = crnCacheMinX_;
+        maxY = crnCacheMaxY_;
+        minY = crnCacheMinY_;
+    }
     LinkParamUniforms uniData{maxX,
                               minX,
                               maxY,

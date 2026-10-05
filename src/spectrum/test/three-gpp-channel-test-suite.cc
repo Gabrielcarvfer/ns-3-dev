@@ -7376,6 +7376,100 @@ ThreeGppGpuSharedSiteFieldTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * A spatially consistent random field is a realization: it is kept while it
+ * covers the deployment, so a terminal walking out of the bounds does not
+ * redraw the large-scale parameters of every other link. The device drew a new
+ * field whenever the bounds moved by half a grid step.
+ */
+class ThreeGppGpuStableFieldTest : public TestCase
+{
+  public:
+    ThreeGppGpuStableFieldTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuStableFieldTest::ThreeGppGpuStableFieldTest()
+    : TestCase("A terminal leaving the bounds does not redraw the random fields")
+{
+}
+
+void
+ThreeGppGpuStableFieldTest::DoRun()
+{
+    SparseTableFixture f(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+        "LinkO2iConditionToAntennaHeight",
+        BooleanValue(true),
+        "InterUeSpatialConsistency",
+        BooleanValue(true)));
+    f.channel->m_gridAll = false;
+
+    auto site = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), false);
+    site->SetPosition(Vector(0.0, 0.0, 25.0));
+    auto siteAnt = SparseTableFixture::MakeAntenna(2, 2);
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    Ptr<MobilityModel> mover;
+    for (uint32_t u = 0; u < 5; ++u)
+    {
+        const double a = 2.0 * M_PI * u / 5;
+        auto term = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), true);
+        mover = term;
+        term->SetPosition(Vector(60.0 * std::cos(a), 60.0 * std::sin(a), 1.5));
+        specs.push_back({site, term, siteAnt, SparseTableFixture::MakeAntenna(1, 2)});
+    }
+    // The last terminal walks 12 m out of the deployment between the refreshes.
+
+    std::vector<double> before;
+    std::vector<double> after;
+    Time lastGen = Seconds(-1);
+    Simulator::Schedule(MilliSeconds(10), [&]() { f.channel->PrepareLinks(specs); });
+    for (uint32_t ms = 10; ms <= 250; ms += 10)
+    {
+        Simulator::Schedule(MilliSeconds(ms) + MicroSeconds(1), [&]() {
+            f.Evaluate(specs);
+            f.channel->EnsureBatchFresh();
+            if (f.channel->m_rayGridGen == lastGen)
+            {
+                return;
+            }
+            lastGen = f.channel->m_rayGridGen;
+            std::vector<double> ds;
+            for (size_t l = 0; l + 1 < specs.size(); ++l)
+            {
+                auto p = f.Params(specs[l]);
+                ds.push_back(p ? p->m_DS : -1.0);
+            }
+            if (before.empty())
+            {
+                before = ds;
+                const Vector pos = mover->GetPosition();
+                mover->SetPosition(Vector(pos.x * 1.2, pos.y * 1.2, pos.z));
+            }
+            else if (after.empty())
+            {
+                after = ds;
+            }
+        });
+    }
+    Simulator::Stop(MilliSeconds(260));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_EQ(after.empty(), false, "no refresh ran after the terminal moved");
+    for (size_t l = 0; l < before.size(); ++l)
+    {
+        NS_TEST_EXPECT_MSG_GT(before[l], 0.0, "no delay spread for link " << l);
+        NS_TEST_EXPECT_MSG_EQ_TOL(after[l],
+                                  before[l],
+                                  1e-6 * before[l],
+                                  "the delay spread of unmoved link " << l << " was redrawn");
+    }
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * A terminal that starts transmitting, or joins, adds links to the sparse link
  * table without moving the links already on it, so links whose endpoints did
  * not move keep their realization. On the dense site x terminal grid the new
@@ -9773,6 +9867,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuHostUpdateShapeTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSubClusterDelayTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSharedSiteFieldTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuStableFieldTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSparseTableTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMovingTransmitterTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuHostMatrixWithoutHookTest(), TestCase::Duration::QUICK);

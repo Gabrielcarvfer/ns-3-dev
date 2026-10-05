@@ -29,6 +29,7 @@ class ThreeGppGpuHostUpdateShapeTest;    // reads the parameter tables
 class ThreeGppGpuSubClusterDelayTest;    // reads the parameter tables
 class ThreeGppGpuSparseTableTest;        // switches the sparse link table on
 class ThreeGppGpuSharedSiteFieldTest;    // switches the sparse link table off
+class ThreeGppGpuStableFieldTest;        // reads the grid stamp
 struct SparseTableFixture;               // switches the sparse link table on
 class ThreeGppGpuMovingTransmitterTest;  // switches the sparse link table on
 
@@ -1811,6 +1812,7 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     friend class ::ThreeGppGpuSubClusterDelayTest;
     friend class ::ThreeGppGpuSparseTableTest;
     friend class ::ThreeGppGpuSharedSiteFieldTest;
+    friend class ::ThreeGppGpuStableFieldTest;
     friend struct ::SparseTableFixture;
     friend class ::ThreeGppGpuMovingTransmitterTest;
 
