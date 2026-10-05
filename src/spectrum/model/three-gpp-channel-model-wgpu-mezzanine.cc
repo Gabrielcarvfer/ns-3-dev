@@ -3551,6 +3551,8 @@ struct ThreeGppChannelModelWgpuMezzanine::RefreshWorkspace
     /// Static fast-path verdict (RunStaticFastPaths): true on Path B,
     /// i.e. skip the CRN/LSP/clusterRay/ReadParams/Populate stages.
     bool skipLspCluster{false};
+    /// Procedure A state per grid slot this refresh: 0 drawn, 1 drifted, 2 static.
+    std::vector<uint32_t> scSkipMask;
 
     /// Uncached-batch (REM / attachment) mode. When true the consumer reads
     /// the per-link power straight out of m_specPowFlat, so PopulateChannelMaps
@@ -5501,6 +5503,7 @@ ThreeGppChannelModelWgpuMezzanine::RunClusterPipeline(RefreshWorkspace& ws)
         }
     }
     gpu->uploadClusterSkipMask(scSkipMask);
+    ws.scSkipMask = std::move(scSkipMask);
 
     // Run calClusterRay once for the full grid (antenna-independent).
     {
@@ -6816,6 +6819,12 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
                 params->m_dis2D = std::sqrt(dx * dx + dy * dy);
                 params->m_dis3D = std::sqrt(dx * dx + dy * dy + dz * dz);
             }
+            // A drifted or static link keeps the LOS phase distance of its draw,
+            // as the device does.
+            if (ctx.lspReadIdx >= ws.scSkipMask.size() || ws.scSkipMask[ctx.lspReadIdx] == 0u)
+            {
+                params->m_losPhaseDistance3D = lk.d3d;
+            }
 
             params->m_txSpeed = aMobOrdered->GetVelocity();
             params->m_rxSpeed = bMobOrdered->GetVelocity();
@@ -6971,11 +6980,14 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
                 if (ds > 0.0)
                 {
                     const double rTau = tbl->m_rTau;
+                    // The powers were drawn from the delays before the LOS scaling.
+                    const double cTau =
+                        params->HasLosRay() ? LosDelayScaling(params->m_K_factor) : 1.0;
                     for (uint32_t c = 0; c < cp.nCluster; ++c)
                     {
                         const double p = params->m_clusterPower[c];
                         const double base =
-                            std::exp(-params->m_delay[c] * (rTau - 1.0) / rTau / ds);
+                            std::exp(-params->m_delay[c] * cTau * (rTau - 1.0) / rTau / ds);
                         if (p > 0.0 && base > 0.0)
                         {
                             params->m_clusterShadowing[c] = -10.0 * std::log10(p / base);
@@ -9627,6 +9639,7 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
                            &params->m_lastPositionFirst,
                            &params->m_lastPositionSecond,
                            &params->m_lastRelativePosition2D);
+        params->m_losPhaseDistance3D = params->m_dis3D;
 
         params->m_txSpeed = aMobOrdered->GetVelocity();
         params->m_rxSpeed = bMobOrdered->GetVelocity();

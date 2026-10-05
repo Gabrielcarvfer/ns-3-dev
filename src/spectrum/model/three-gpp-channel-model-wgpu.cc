@@ -2174,11 +2174,11 @@ SlsChanWgpu::calClusterRay(uint32_t nSite, uint32_t nUT, float nowSec)
         ssDispatchBuf_ = makeBuffer(sizeof(du), WGPUBufferUsage_Uniform | WGPUBufferUsage_Storage);
     }
     queue_.writeBuffer(ssDispatchBuf_, 0, &du, sizeof(du));
-    // Procedure-A state, one 256 B record per grid slot. Grow-on-demand with
-    // zero fill (valid = 0): a grown grid renumbers nothing here (indices are
+    // Procedure-A state, one 264 B DriftState record per grid slot. Grow-on-demand
+    // with zero fill (valid = 0): a grown grid renumbers nothing here (indices are
     // stable per node), but any record beyond the old size starts invalid.
     {
-        const uint64_t stateSz = uint64_t(nSlots) * 256u;
+        const uint64_t stateSz = uint64_t(nSlots) * 264u;
         growLinkBuffer(driftStateBuf_, stateSz, WGPUBufferUsage_Storage, nullptr);
     }
 

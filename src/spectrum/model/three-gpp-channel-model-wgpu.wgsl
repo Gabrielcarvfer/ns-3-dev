@@ -1168,7 +1168,7 @@ struct DispatchUniforms {
 }
 
 // -- group 1: cal_cluster_ray_kernel --------------------------------------
-@group(1) @binding(0) var<storage, read>       cray_buf_link    : array<LinkParams>;
+@group(1) @binding(0) var<storage, read_write> cray_buf_link    : array<LinkParams>;
 @group(1) @binding(1) var<storage, read>       cray_buf_ut      : array<SspUtParam>;
 @group(1) @binding(2) var<storage, read>       cray_buf_cmn     : SsCmnParams;
 @group(1) @binding(3) var<storage, read_write> cray_buf_cluster : array<ClusterParams>;
@@ -1225,6 +1225,8 @@ struct DriftState {
     valid   : u32,
     DS      : f32, // delay spread (ns) the realization was drawn with (fixed for the link's life, as on the CPU)
     rTau    : f32, // delay scaling factor of the scenario table
+    d3d     : f32, // 3D distance the LOS ray phase was drawn at (m); the Doppler term carries the motion since
+    cTau    : f32, // LOS delay scaling (7.5-3) the delays carry; 1 without a LOS ray
 }
 @group(1) @binding(9)  var<storage, read_write> cray_state : array<DriftState>;
 struct DriftUniforms {
@@ -1668,9 +1670,10 @@ fn cal_cluster_ray_kernel(
     // on indoor LOS), exactly as ns-3's AdjustClusterDelaysForLosCondition.
     // It was missing: LOS links carried 2.4x shorter cluster delays than the
     // CPU at K = 9 dB (chanparam-20260920, tauMax/DS 2.6 vs 6.4).
+    var c_tau = 1.0;
     if has_los_ray {
-        let kdb   = 10.0 * log10(max(lk.K, 1e-10));
-        let c_tau = 0.7705 - 0.0433 * kdb + 2e-4 * kdb * kdb + 17e-6 * kdb * kdb * kdb;
+        let kdb = 10.0 * log10(max(lk.K, 1e-10));
+        c_tau   = 0.7705 - 0.0433 * kdb + 2e-4 * kdb * kdb + 17e-6 * kdb * kdb * kdb;
         for (var n = 0u; n < n_cluster; n++) { delays[n] = delays[n] / c_tau; }
     }
     // Find two strongest
@@ -1867,6 +1870,8 @@ fn cal_cluster_ray_kernel(
     cray_state[link_idx].valid   = 1u;
     cray_state[link_idx].DS      = lk.DS;
     cray_state[link_idx].rTau    = r_tau;
+    cray_state[link_idx].d3d     = lk.d3d;
+    cray_state[link_idx].cTau    = c_tau;
 
     // Persist RNG state
     cray_buf_rng[link_idx] = rng;
@@ -1990,11 +1995,12 @@ fn drift_cluster_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
         nZoa[n] = zoa[n] + ((cZoa * cAoa * vpTx.x + cZoa * sAoa * vpTx.y) / den * dt) * RAD2DEG;
     }
 
-    // (7.5-5/6) powers from the drifted normalised delays, original shadowing
+    // (7.5-5/6) powers from the drifted normalised delays, unscaled for a LOS
+    // ray as at the draw
     var pw : array<f32, 20>;
     var psum = 0.0;
     for (var n = 0u; n < nc; n++) {
-        let d_s = (tau[n] - minTau) * 1e-9;
+        let d_s = (tau[n] - minTau) * 1e-9 * cray_state[link].cTau;
         pw[n] = exp(-d_s * (r_tau - 1.0) / (r_tau * DS_s)) * pow(10.0, -cray_state[link].zeta[n] / 10.0);
         psum += pw[n];
     }
@@ -2025,6 +2031,9 @@ fn drift_cluster_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     cray_buf_cluster[link].strongest2[0] = s0;
     cray_buf_cluster[link].strongest2[1] = s1;
     cray_state[link].genTime = nowSec;
+    // The link parameters were re-evaluated at the current distance; the LOS
+    // ray keeps the phase it was drawn with.
+    cray_buf_link[link].d3d = cray_state[link].d3d;
 }
 
 // Ray shift for every preserved link from the on-device deltas (rays move

@@ -32,6 +32,7 @@ class ThreeGppGpuSharedSiteFieldTest;    // switches the sparse link table off
 class ThreeGppGpuStableFieldTest;        // reads the grid stamp
 struct SparseTableFixture;               // switches the sparse link table on
 class ThreeGppGpuMovingTransmitterTest;  // switches the sparse link table on
+class ThreeGppGpuLosDriftTest;           // drifts a LOS link against the host
 
 namespace ns3
 {
@@ -1815,6 +1816,7 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     friend class ::ThreeGppGpuStableFieldTest;
     friend struct ::SparseTableFixture;
     friend class ::ThreeGppGpuMovingTransmitterTest;
+    friend class ::ThreeGppGpuLosDriftTest;
 
     /// Recycled deferred-H target matrices. Every request used to
     /// Create<Complex3DVector> (54 KB zero-init valarray) -- measured as the

@@ -7348,10 +7348,13 @@ ThreeGppRayShiftTest::DoRun()
  * A Procedure A update (TR 38.901 Sec. 7.6.3.2) evolves the received spectrum
  * as the motion since the previous update does, without a jump of its own.
  * The Doppler term already rotates every cluster by the phase of that motion,
- * so the updated cluster delays may not turn it again: they phase the
- * sub-bands by their offset from the carrier. Turning them at the carrier
- * frequency made each update a jump worth the Doppler rotation of the whole
- * period.
+ * so neither the updated cluster delays nor the updated LOS distance may turn
+ * it again: the delays phase the sub-bands by their offset from the carrier,
+ * and the LOS ray keeps the distance it was drawn at. The cluster powers of a
+ * LOS link are drawn from the delays before their LOS scaling (7.5-4), at the
+ * draw and at every update. Turning the LOS ray at the carrier frequency made
+ * each update a jump worth the Doppler rotation of the whole period, and the
+ * scaled delays moved the LOS cluster powers at the first update.
  */
 class ThreeGppUpdateContinuityTest : public TestCase
 {
@@ -8020,6 +8023,140 @@ ThreeGppGpuMovingTransmitterTest::DoRun()
                           0.1 * change,
                           "the device drift differs from the host update (largest host change "
                               << change * 1e9 << " ns)");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * A device drift of a LOS link evolves it as the host procedure A does: the
+ * cluster powers come from the delays without the LOS scaling (7.5-4), as at
+ * the draw, and the LOS ray keeps the phase of the distance it was drawn at,
+ * the Doppler term carrying the motion since. The device recomputed the powers
+ * from the scaled delays and the LOS phase from the current distance.
+ */
+class ThreeGppGpuLosDriftTest : public TestCase
+{
+  public:
+    ThreeGppGpuLosDriftTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuLosDriftTest::ThreeGppGpuLosDriftTest()
+    : TestCase("The device drift of a LOS link keeps the powers and the LOS phase of the host")
+{
+}
+
+void
+ThreeGppGpuLosDriftTest::DoRun()
+{
+    SparseTableFixture f(CreateObject<AlwaysLosChannelConditionModel>());
+    auto site = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), false);
+    site->SetPosition(Vector(0.0, 0.0, 25.0));
+    auto walking = CreateObject<ConstantVelocityMobilityModel>();
+    walking->SetPosition(Vector(60.0, 40.0, 1.5));
+    walking->SetVelocity(Vector(0.8333, 0.0, 0.0));
+    auto term = SparseTableFixture::Attach(walking, true);
+    auto siteAnt = SparseTableFixture::MakeAntenna(2, 2);
+    auto termAnt = SparseTableFixture::MakeAntenna(1, 2);
+    const std::vector<MatrixBasedChannelModel::LinkSpec> specs{{site, term, siteAnt, termAnt}};
+
+    Time lastGen = Seconds(-1);
+    Ptr<ThreeGppChannelModel::ThreeGppChannelParams> previous;
+    std::vector<double> hostPower;
+    std::vector<double> devicePower;
+    double coherence = -1.0;
+    Simulator::Schedule(MilliSeconds(10), [&]() { f.channel->PrepareLinks(specs); });
+    for (uint32_t ms = 10; ms <= 250; ms += 10)
+    {
+        Simulator::Schedule(MilliSeconds(ms) + MicroSeconds(1), [&]() {
+            f.Evaluate(specs);
+            f.channel->EnsureBatchFresh();
+            f.Evaluate(specs);
+            auto params = f.Params(specs.front());
+            if (!params || f.channel->m_rayGridGen == lastGen)
+            {
+                return;
+            }
+            lastGen = f.channel->m_rayGridGen;
+            if (previous && devicePower.empty())
+            {
+                f.channel->UpdateChannelParameters(
+                    previous,
+                    f.channel->m_channelConditionModel->GetChannelCondition(site, term),
+                    site,
+                    term);
+                hostPower = previous->m_clusterPower;
+                devicePower = params->m_clusterPower;
+
+                f.channel->MaterializeHostMatrices(
+                    {MatrixBasedChannelModel::GetKey(siteAnt->GetId(), termAnt->GetId())});
+                auto device = f.channel->GetChannel(site, term, siteAnt, termAnt);
+                auto replay = CreateObject<CpuChannelReplay>();
+                replay->SetAttribute("Frequency", DoubleValue(4e9));
+                replay->SetAttribute("Scenario", StringValue("UMa"));
+                auto table = replay->GetThreeGppTable(
+                    site,
+                    term,
+                    f.channel->m_channelConditionModel->GetChannelCondition(site, term));
+                auto copy = Create<ThreeGppChannelModel::ThreeGppChannelParams>(*params);
+                copy->m_numRaysPerCluster = uint8_t(params->m_rayAodRadian[0].size());
+                auto rebuilt = replay->GetNewChannel(copy, table, site, term, siteAnt, termAnt);
+                const auto& dv = device->m_channel.GetValues();
+                const auto& rv = rebuilt->m_channel.GetValues();
+                double pa = 0.0;
+                double pb = 0.0;
+                std::complex<double> dot{0.0, 0.0};
+                for (size_t e = 0; e < dv.size() && e < rv.size(); ++e)
+                {
+                    pa += std::norm(dv[e]);
+                    pb += std::norm(rv[e]);
+                    dot += dv[e] * std::conj(rv[e]);
+                }
+                coherence = (pa > 0.0 && pb > 0.0 && dv.size() == rv.size())
+                                ? std::abs(dot) / std::sqrt(pa * pb)
+                                : 0.0;
+            }
+            previous = Create<ThreeGppChannelModel::ThreeGppChannelParams>(*params);
+        });
+    }
+    Simulator::Stop(MilliSeconds(260));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_EQ(devicePower.empty(), false, "no drifting refresh ran");
+    NS_TEST_ASSERT_MSG_EQ(devicePower.size(),
+                          hostPower.size(),
+                          "the drift changed the number of clusters");
+    // The per-cluster shadowing walks on separate random streams, by about
+    // 0.2 dB per cluster over the step.
+    double worstDb = 0.0;
+    double meanDb = 0.0;
+    uint32_t compared = 0;
+    for (size_t c = 0; c < hostPower.size(); ++c)
+    {
+        if (hostPower[c] > 1e-4)
+        {
+            const double db = std::abs(10.0 * std::log10(devicePower[c] / hostPower[c]));
+            worstDb = std::max(worstDb, db);
+            meanDb += db;
+            ++compared;
+        }
+    }
+    NS_TEST_ASSERT_MSG_GT(compared, 0u, "no cluster to compare");
+    meanDb /= compared;
+    NS_TEST_EXPECT_MSG_LT(meanDb,
+                          0.5,
+                          "the device drifted the cluster powers "
+                              << meanDb << " dB away from the host update");
+    NS_TEST_EXPECT_MSG_LT(worstDb,
+                          2.0,
+                          "the device drifted a cluster power " << worstDb
+                                                                << " dB away from the host update");
+    NS_TEST_EXPECT_MSG_GT(coherence,
+                          0.999,
+                          "the drifted device matrix and the rebuild of its parameters differ");
 }
 
 /**
@@ -10218,6 +10355,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuStableFieldTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSparseTableTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMovingTransmitterTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuLosDriftTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuHostMatrixWithoutHookTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMatrixRegistrationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuOnDemandHostMatrixTest(), TestCase::Duration::QUICK);
@@ -10258,6 +10396,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
         TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppRayShiftTest(true), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppRayShiftTest(false), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppUpdateContinuityTest(true), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppUpdateContinuityTest(false), TestCase::Duration::QUICK);
 
     AddTestCase(new ThreeGppChannelMatrixComputationTest(2, 2, 1, 1), TestCase::Duration::QUICK);
