@@ -33,10 +33,10 @@
 #include "ns3/uinteger.h"
 
 #include <algorithm>
-#include <fstream>
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <random>
 #include <utility>
@@ -3126,7 +3126,6 @@ ThreeGppChannelModel::RunGpuLspBatch(const std::vector<uint64_t>& dirty)
     NS_LOG_FUNCTION(this << dirty.size());
     NS_ASSERT(!dirty.empty());
 
-
     // Lazy-create the GPU pipeline on first use. The constructor talks to
     // the WGPU runtime (adapter + device), which is non-trivial work we
     // only want to pay once. If the device isn't available (no GPU, no
@@ -3328,11 +3327,11 @@ ThreeGppChannelModel::RunGpuLspBatch(const std::vector<uint64_t>& dirty)
         forceLosOutdoor = 0.0f;
     }
     gpu->setSystemLevelConfig(gpuScenario,
-                                /*enablePropagationDelay=*/1,
-                                /*o2iBldg=*/0,
-                                /*o2iCar=*/0,
-                                /*forceLosIndoor=*/forceLosOutdoor,
-                                forceLosOutdoor);
+                              /*enablePropagationDelay=*/1,
+                              /*o2iBldg=*/0,
+                              /*o2iCar=*/0,
+                              /*forceLosIndoor=*/forceLosOutdoor,
+                              forceLosOutdoor);
     gpu->setCenterFrequencyHz(static_cast<float>(m_frequency));
 
     // Step 3 -- upload topology + dispatch the large-scale pipeline.
@@ -3350,18 +3349,18 @@ ThreeGppChannelModel::RunGpuLspBatch(const std::vector<uint64_t>& dirty)
     gpu->generateCRN(fMaxX, fMinX, fMaxY, fMinY, corrLos, corrNlos, corrO2i);
 
     gpu->calLinkParam(nSite,
-                        nUT,
-                        /*nSectorPerSite=*/1,
-                        fMaxX,
-                        fMinX,
-                        fMaxY,
-                        fMinY,
-                        /*updatePL=*/true,
-                        /*updateAllLSPs=*/true,
-                        /*updateLos=*/true,
-                        /*updateOptionalPL=*/false,
-                        gpu->nX(),
-                        gpu->nY());
+                      nUT,
+                      /*nSectorPerSite=*/1,
+                      fMaxX,
+                      fMinX,
+                      fMaxY,
+                      fMinY,
+                      /*updatePL=*/true,
+                      /*updateAllLSPs=*/true,
+                      /*updateLos=*/true,
+                      /*updateOptionalPL=*/false,
+                      gpu->nX(),
+                      gpu->nY());
 
     // Step 4 -- read back and slice.
     const std::vector<LinkParams> lps = gpu->readLinkParams(nSite, nUT);
@@ -3431,6 +3430,7 @@ ThreeGppChannelModel::RunGpuLspBatch(const std::vector<uint64_t>& dirty)
                                         << paramsUpdated << " existing param block(s)");
 #endif
 }
+
 void
 ThreeGppChannelModel::GenerateClusterDelays(const double DS,
                                             Ptr<const ParamsTable> table3gpp,
@@ -5032,10 +5032,10 @@ ThreeGppChannelModel::UpdateChannelParameters(Ptr<ThreeGppChannelParams> channel
     ShiftRayAnglesToUpdatedClusterMeans(table3gpp,
                                         channelParams,
                                         previousAngles,
-                                        &channelParams->m_rayAoaRadian,
                                         &channelParams->m_rayAodRadian,
-                                        &channelParams->m_rayZoaRadian,
-                                        &channelParams->m_rayZodRadian);
+                                        &channelParams->m_rayAoaRadian,
+                                        &channelParams->m_rayZodRadian,
+                                        &channelParams->m_rayZoaRadian);
 
     FindStrongestClusters(channelParams,
                           table3gpp,
@@ -5052,13 +5052,10 @@ ThreeGppChannelModel::UpdateChannelParameters(Ptr<ThreeGppChannelParams> channel
 
     channelParams->m_generatedTime = Simulator::Now(); // Update timing information
 
-
     NS_LOG_DEBUG("Updated channel parameters for consistency (Procedure A): "
                  << "Clusters: " << channelParams->m_reducedClusterNumber
                  << ", DS: " << channelParams->m_DS << ", K-factor: " << channelParams->m_K_factor);
 }
-
-
 
 Ptr<MatrixBasedChannelModel::ChannelMatrix>
 ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelParams,
@@ -5198,7 +5195,6 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
             const std::complex<double> ph2 = std::polar(1.0, initialPhase[2]) * sqrtInvK;
             const std::complex<double> ph3 = std::polar(1.0, initialPhase[3]);
 
-
             const double rxAoa = rayAoaRadian[nIndex][mIndex];
             const double rxZoa = rayZoaRadian[nIndex][mIndex];
             const double txAod = rayAodRadian[nIndex][mIndex];
@@ -5276,7 +5272,6 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
     // halves, that the (u, s, m) loops below read by index.
     std::vector<double> txRotRe(sSize * nRays);
     std::vector<double> txRotIm(sSize * nRays);
-
 
     // Cluster-power normalisation factor: clusterPower changes per
     // cluster but is constant across (u,s,m). Hoist sqrt out of the
@@ -5430,7 +5425,6 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
         }
     };
 
-
     // The following for loops computes the channel coefficients.
     // Keeps track of how many sub-clusters have been added up to now.
     uint8_t numSubClustersAdded = 0;
@@ -5451,7 +5445,6 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
         {
             fillTxRotationPerElement(nmBase);
         }
-
 
         for (size_t uIndex = 0; uIndex < uSize; uIndex++)
         {
@@ -5474,7 +5467,6 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
                     const std::complex<double> pre = raysPreComp[pS][polU](nIndex, mIndex) * rxRot;
                     rxPreRe[pS][mIndex] = pre.real();
                     rxPreIm[pS][mIndex] = pre.imag();
-
                 }
             }
 
@@ -5560,7 +5552,6 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
                         std::complex<double>(sub2Re * scale, sub2Im * scale);
                     hUsn(uIndex, sIndex, nClusters + numSubClustersAdded + 1) =
                         std::complex<double>(sub3Re * scale, sub3Im * scale);
-
                 }
             }
         }
@@ -5613,7 +5604,6 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
         // power, so it enters the amplitude through a square root, as the
         // cluster powers do through sqrt(Pn/M) in (7.5-28).
         losScale /= std::sqrt(std::pow(10.0, channelParams->m_attenuation_dB[0] / 10.0));
-
 
         // Field patterns depend only on the angle and the panel
         // polarisation, NOT on the element index. Cache one (Phi,
@@ -5676,7 +5666,6 @@ ThreeGppChannelModel::GetNewChannel(Ptr<const ThreeGppChannelParams> channelPara
             for (size_t i = 0; i < elemsPerPage; ++i)
             {
                 page[i] *= nlosScale;
-
             }
         }
     }
@@ -5752,15 +5741,16 @@ ThreeGppChannelModel::ShiftRayAnglesToUpdatedClusterMeans(
 
     for (size_t n = 0; n < channelParams->m_reducedClusterNumber; ++n)
     {
-        // Compute per-cluster deltas (degrees) and convert to radians
-        const double dAoaRad = DegreesToRadians(prevClusterAngles[AOA_INDEX][n] -
-                                                channelParams->m_angle[AOA_INDEX][n]);
-        const double dAodRad = DegreesToRadians(prevClusterAngles[AOD_INDEX][n] -
-                                                channelParams->m_angle[AOD_INDEX][n]);
-        const double dZoaRad = DegreesToRadians(prevClusterAngles[ZOA_INDEX][n] -
-                                                channelParams->m_angle[ZOA_INDEX][n]);
-        const double dZodRad = DegreesToRadians(prevClusterAngles[ZOD_INDEX][n] -
-                                                channelParams->m_angle[ZOD_INDEX][n]);
+        // Per-cluster displacement of the means (updated minus previous, degrees),
+        // in radians: the rays move with their cluster.
+        const double dAoaRad = DegreesToRadians(channelParams->m_angle[AOA_INDEX][n] -
+                                                prevClusterAngles[AOA_INDEX][n]);
+        const double dAodRad = DegreesToRadians(channelParams->m_angle[AOD_INDEX][n] -
+                                                prevClusterAngles[AOD_INDEX][n]);
+        const double dZoaRad = DegreesToRadians(channelParams->m_angle[ZOA_INDEX][n] -
+                                                prevClusterAngles[ZOA_INDEX][n]);
+        const double dZodRad = DegreesToRadians(channelParams->m_angle[ZOD_INDEX][n] -
+                                                prevClusterAngles[ZOD_INDEX][n]);
 
         // Apply deltas to each ray, preserving coupling and offsets
         for (size_t m = 0; m < table3gpp->m_raysPerCluster; ++m)
@@ -6104,7 +6094,8 @@ ThreeGppChannelModel::LogParamRow(const char* gen,
           << st(ZOA_INDEX) << ',' << mxp << ',' << p->m_ASD << ',' << p->m_ASA << ',' << p->m_ZSD
           << ',' << p->m_ZSA << ',' << (pw.empty() ? -1.0 : pw[0]) << ',' << sp << ','
           << (dl.size() > 1 ? dl[1] * 1e9 : -1.0) << ','
-          << (dl.empty() ? -1.0 : *std::max_element(dl.begin(), dl.end()) * 1e9) << ','
+          << (dl.empty() ? -1.0 : *std::max_element(dl.begin(), dl.end()) * 1e9)
+          << ','
           // Geometry that feeds mu_lgZSD, the one large-scale parameter whose
           // mean depends on the link rather than on the scenario alone.
           << p->m_dis2D << ',' << p->m_dis3D << ',' << p->m_lastPositionFirst.z << ','
