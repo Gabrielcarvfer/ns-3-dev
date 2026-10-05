@@ -6024,7 +6024,13 @@ ThreeGppChannelModelWgpuMezzanine::PrepareBucket(RefreshWorkspace& ws, BucketWor
     const bool deviceOnly = HResidentEnabled() && m_ltRayOn && !m_hostMatrixAlways;
     if (ws.forceMatReadback || (!ws.liteUncached && !wideBucket && !deviceOnly))
     {
-        matFlat.resize(size_t(nBucketLinks) * bw.perLinkMatLen);
+        // Grow only: every value read is first written by the readback, and a
+        // vector that grows back after shrinking zero-fills the difference.
+        const size_t need = size_t(nBucketLinks) * bw.perLinkMatLen;
+        if (matFlat.size() < need)
+        {
+            matFlat.resize(need);
+        }
     }
     longTermFlat.clear();
     if (ltCanDispatch)
