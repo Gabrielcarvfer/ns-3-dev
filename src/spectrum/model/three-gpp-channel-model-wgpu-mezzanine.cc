@@ -1694,8 +1694,23 @@ ThreeGppChannelModelWgpuMezzanine::TryDeferSpectrumChannelMatrix(
     }
     // The kernel builds the delay phasors from the shared RB frequencies; in
     // bypass mode nothing else captures them, so do it here (idempotent).
-    const_cast<ThreeGppChannelModelWgpuMezzanine*>(this)->CaptureRbFreqs(psd);
-    if (m_batchRbFreqs.size() < numRb)
+    // The table follows the layout of the current wave. A terminal whose PHY
+    // is not configured yet receives on a default narrow model at t=0; if that
+    // delivery captured the table for good, every full-band delivery after it
+    // would be refused, and a narrower PSD served from a wider table would get
+    // the wrong delay phases.
+    auto self = const_cast<ThreeGppChannelModelWgpuMezzanine*>(this);
+    if (!m_batchRbFreqs.empty() && !RbLayoutMatches(psd))
+    {
+        if (!m_deferredSpecQueue.empty())
+        {
+            return nullptr; // the pending wave is built on the captured layout
+        }
+        self->m_batchRbFreqs.clear();
+        self->m_batchRbFreqsD.clear();
+    }
+    self->CaptureRbFreqs(psd);
+    if (m_batchRbFreqs.size() != numRb)
     {
         return nullptr; // cannot serve without RB freqs -> synchronous path
     }
@@ -10538,6 +10553,26 @@ ThreeGppChannelModelWgpuMezzanine::CaptureRbFreqs(Ptr<const SpectrumValue> psd)
         m_batchRbFreqsD = std::move(freqsD);
         m_batchRbFreqsHash = HashFloatVector(m_batchRbFreqs);
     }
+}
+
+bool
+ThreeGppChannelModelWgpuMezzanine::RbLayoutMatches(Ptr<const SpectrumValue> psd) const
+{
+    const size_t numRb =
+        static_cast<size_t>(std::distance(psd->ConstBandsBegin(), psd->ConstBandsEnd()));
+    if (numRb != m_batchRbFreqsD.size())
+    {
+        return false;
+    }
+    size_t i = 0;
+    for (auto it = psd->ConstBandsBegin(); it != psd->ConstBandsEnd(); ++it, ++i)
+    {
+        if (it->fc - m_frequency != m_batchRbFreqsD[i])
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 void

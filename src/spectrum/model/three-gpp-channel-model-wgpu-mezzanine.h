@@ -475,6 +475,14 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     // TryGenSpecCpuMiss calls (Opt C).
     void CaptureRbFreqs(Ptr<const SpectrumValue> psd);
 
+    /**
+     * Check whether a PSD has the band layout of the captured RB frequency table.
+     *
+     * @param psd The PSD to compare.
+     * @return True if the table holds exactly the band centres of the PSD.
+     */
+    bool RbLayoutMatches(Ptr<const SpectrumValue> psd) const;
+
     // Bypass GPU batch dispatch for a phase of the simulation where GPU
     // pre-computation would create stale cache entries (e.g. maxRSRP initial
     // UE attachment uses temporary single-port antenna copies that differ from

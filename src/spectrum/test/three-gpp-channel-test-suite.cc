@@ -4755,6 +4755,165 @@ ThreeGppGpuDeliveredPowerTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * A receiver on a narrow spectrum model must not keep full-band deliveries off
+ * the device.
+ *
+ * The device builds the delay phasors of a wave from one table of RB
+ * frequencies, taken from a delivered PSD. A terminal whose PHY is not
+ * configured yet listens on a default narrow model, so the first delivery of a
+ * simulation can be a few RBs wide. If that table were kept for good, every
+ * full-band delivery after it would be declined and evaluated synchronously on
+ * the host, which is correct but slow.
+ */
+/**
+ * @ingroup spectrum-tests
+ *
+ * The device back-end, counting the deliveries it takes on and those it declines.
+ */
+class DeferCountingMezzanine : public ThreeGppChannelModelWgpuMezzanine
+{
+  public:
+    Ptr<Complex3DVector> TryDeferSpectrumChannelMatrix(
+        const std::vector<std::complex<double>>& longTermT,
+        const std::vector<double>& clusterDelays,
+        const std::vector<std::complex<double>>& doppler,
+        const std::vector<double>& sqrtVit,
+        uint32_t numRb,
+        uint8_t numRxPorts,
+        uint8_t numTxPorts,
+        Ptr<SpectrumValue> psd,
+        uint64_t ltPairKey,
+        uint64_t ltBeamsKey,
+        Time ltGeneratedTime,
+        uint32_t ltLenOverride) const override
+    {
+        auto h = ThreeGppChannelModelWgpuMezzanine::TryDeferSpectrumChannelMatrix(longTermT,
+                                                                                  clusterDelays,
+                                                                                  doppler,
+                                                                                  sqrtVit,
+                                                                                  numRb,
+                                                                                  numRxPorts,
+                                                                                  numTxPorts,
+                                                                                  psd,
+                                                                                  ltPairKey,
+                                                                                  ltBeamsKey,
+                                                                                  ltGeneratedTime,
+                                                                                  ltLenOverride);
+        (h ? m_deferred : m_declined)[numRb]++;
+        return h;
+    }
+
+    mutable std::map<uint32_t, uint32_t> m_deferred; //!< deferred requests per RB count
+    mutable std::map<uint32_t, uint32_t> m_declined; //!< declined requests per RB count
+};
+
+class ThreeGppGpuRbLayoutTest : public TestCase
+{
+  public:
+    ThreeGppGpuRbLayoutTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuRbLayoutTest::ThreeGppGpuRbLayoutTest()
+    : TestCase("A narrow first delivery does not keep full-band deliveries off the device")
+{
+}
+
+void
+ThreeGppGpuRbLayoutTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto mez = CreateObject<DeferCountingMezzanine>();
+    auto siteAnt = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(2),
+                                                                  "NumColumns",
+                                                                  UintegerValue(2));
+    auto termAnt = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(1),
+                                                                  "NumColumns",
+                                                                  UintegerValue(1));
+    PhasedArrayModel::ComplexVector w(siteAnt->GetNumElems());
+    for (size_t e = 0; e < w.GetSize(); ++e)
+    {
+        w[e] = 0.5;
+    }
+    siteAnt->SetBeamformingVector(w);
+    PhasedArrayModel::ComplexVector one(1);
+    one[0] = 1.0;
+    termAnt->SetBeamformingVector(one);
+
+    auto siteMob = CreateObject<ConstantPositionMobilityModel>();
+    auto termMob = CreateObject<ConstantPositionMobilityModel>();
+    siteMob->SetPosition(Vector(0.0, 0.0, 25.0));
+    termMob->SetPosition(Vector(80.0, 30.0, 1.5));
+    auto siteNode = CreateObject<Node>();
+    auto termNode = CreateObject<Node>();
+    siteNode->AggregateObject(siteMob);
+    termNode->AggregateObject(termMob);
+
+    auto splm = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    splm->SetChannelModel(mez);
+    splm->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    splm->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    splm->SetChannelModelAttribute("ChannelConditionModel",
+                                   PointerValue(CreateObject<ThreeGppUmaChannelConditionModel>()));
+
+    SpectrumValue5MhzFactory sf;
+    auto txPsd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+    Bands narrowBands(txPsd->ConstBandsBegin() + 10, txPsd->ConstBandsBegin() + 15);
+    auto narrowModel = Create<SpectrumModel>(narrowBands);
+    mez->PrepareLinks({{siteMob, termMob, siteAnt, termAnt}});
+
+    auto channel = CreateObject<MultiModelSpectrumChannel>();
+    channel->SetPropagationDelayModel(CreateObject<ConstantSpeedPropagationDelayModel>());
+    channel->AddPhasedArraySpectrumPropagationLossModel(splm);
+
+    auto sitePhy = CreateObject<DeliveredSignalPhy>();
+    sitePhy->m_mobility = siteMob;
+    sitePhy->m_antenna = siteAnt;
+    sitePhy->m_model = txPsd->GetSpectrumModel();
+    // Both terminal receivers are the same terminal, so the link is the same
+    // and only the band layout differs.
+    auto narrowPhy = CreateObject<DeliveredSignalPhy>();
+    narrowPhy->m_mobility = termMob;
+    narrowPhy->m_antenna = termAnt;
+    narrowPhy->m_model = narrowModel;
+    auto fullPhy = CreateObject<DeliveredSignalPhy>();
+    fullPhy->m_mobility = termMob;
+    fullPhy->m_antenna = termAnt;
+    fullPhy->m_model = txPsd->GetSpectrumModel();
+    channel->AddRx(sitePhy);
+    channel->AddRx(narrowPhy);
+
+    auto send = [&]() {
+        auto p = Create<SpectrumSignalParameters>();
+        p->psd = txPsd->Copy();
+        p->duration = MilliSeconds(1);
+        p->txPhy = sitePhy;
+        channel->StartTx(p);
+    };
+    Simulator::Schedule(MilliSeconds(5), send);
+    Simulator::Schedule(MilliSeconds(6), [&]() { channel->AddRx(fullPhy); });
+    Simulator::Schedule(MilliSeconds(10), send);
+    Simulator::Stop(MilliSeconds(20));
+    Simulator::Run();
+
+    const uint32_t nFull = txPsd->GetValuesN();
+    NS_TEST_ASSERT_MSG_NE(narrowPhy->m_rx, nullptr, "nothing reached the narrow receiver");
+    NS_TEST_ASSERT_MSG_NE(fullPhy->m_rx, nullptr, "nothing reached the full-band receiver");
+    NS_TEST_EXPECT_MSG_GT(mez->m_deferred[5], 0, "the narrow delivery was not left to the device");
+    NS_TEST_EXPECT_MSG_EQ(mez->m_deferred[nFull],
+                          1,
+                          "the full-band delivery after a narrow one was not left to the device");
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * With arrays partitioned into ports, the power delivered through the channel
  * must be the power the CPU derives from the same realization, in both
  * directions.
@@ -10543,6 +10702,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuElementPatternTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuReverseLinkTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuDeliveredPowerTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuRbLayoutTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuPortMappingTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMultiCellTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuWraparoundTest(), TestCase::Duration::QUICK);
