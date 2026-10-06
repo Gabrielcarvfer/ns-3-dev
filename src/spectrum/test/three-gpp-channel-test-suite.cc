@@ -7415,6 +7415,8 @@ ThreeGppGpuSubClusterDelayTest::DoRun()
     NS_TEST_EXPECT_MSG_EQ(misplaced, 0, "parameter sets with misplaced sub-cluster delays");
 }
 
+#endif // NS3_3GPP_GPU
+
 /**
  * @ingroup spectrum-tests
  *
@@ -7876,6 +7878,8 @@ ThreeGppUpdateContinuityTest::DoRun()
                               << updateStep / plainStep
                               << " times the change of a step without one");
 }
+
+#ifdef NS3_3GPP_GPU
 
 /**
  * @ingroup spectrum-tests
