@@ -483,6 +483,13 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
      */
     bool RbLayoutMatches(Ptr<const SpectrumValue> psd) const;
 
+    /**
+     * Get the largest storage buffer binding the back-end sizes its dispatches to.
+     *
+     * @return the binding size limit in bytes, or 0 without a device
+     */
+    uint64_t GetMaxStorageBindingSize() const;
+
     // Bypass GPU batch dispatch for a phase of the simulation where GPU
     // pre-computation would create stale cache entries (e.g. maxRSRP initial
     // UE attachment uses temporary single-port antenna copies that differ from

@@ -579,7 +579,10 @@ SlsChanWgpu::SlsChanWgpu()
     auto result = createDevice();
     instance_ = std::move(result.instance);
     device_ = std::move(result.device);
-    m_maxGpuBuffer_ = result.maxStorageBufferBindingSize;
+    // Dawn passes binding sizes to the shader robustness checks as 32-bit values on
+    // some back-ends (Metal), so a binding of 4 GiB or more is clamped to its size
+    // modulo 2^32 and indices past it read the wrong elements. No binding may reach it.
+    m_maxGpuBuffer_ = std::min<uint64_t>(result.maxStorageBufferBindingSize, (1ULL << 32) - 4);
     SLS_LOG("[DEBUG] Constructor: GPU max buffer size = %llu bytes (%.1f GB)\n",
             (unsigned long long)m_maxGpuBuffer_,
             (double)m_maxGpuBuffer_ / (1024.0 * 1024.0 * 1024.0));

@@ -10555,6 +10555,12 @@ ThreeGppChannelModelWgpuMezzanine::CaptureRbFreqs(Ptr<const SpectrumValue> psd)
     }
 }
 
+uint64_t
+ThreeGppChannelModelWgpuMezzanine::GetMaxStorageBindingSize() const
+{
+    return m_wgpuChannel ? m_wgpuChannel->getMaxStorageBufferBindingSize() : 0;
+}
+
 bool
 ThreeGppChannelModelWgpuMezzanine::RbLayoutMatches(Ptr<const SpectrumValue> psd) const
 {

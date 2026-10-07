@@ -4755,6 +4755,39 @@ ThreeGppGpuDeliveredPowerTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * No storage buffer binding may reach 4 GiB.
+ *
+ * Dawn hands binding sizes to the shader robustness checks as 32-bit values on
+ * some back-ends (Metal): a binding of 4 GiB or more is clamped to its size
+ * modulo 2^32, and every index past that reads the wrong element. The device
+ * reports a far larger limit there (on an Apple M4 the channel matrices of a
+ * 128x128 array over a partial REM chunk came to 4.9 GB and most of the chunk
+ * came out wrong), so the back-end has to size its dispatches below 4 GiB
+ * whatever the adapter allows.
+ */
+class ThreeGppGpuStorageBindingCapTest : public TestCase
+{
+  public:
+    ThreeGppGpuStorageBindingCapTest()
+        : TestCase("The device sizes its storage buffer bindings below 4 GiB")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        auto mez = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+        const uint64_t cap = mez->GetMaxStorageBindingSize();
+        NS_TEST_ASSERT_MSG_GT(cap, 0, "the device reports no storage binding limit");
+        NS_TEST_ASSERT_MSG_LT(cap,
+                              uint64_t{1} << 32,
+                              "a storage binding of " << cap << " bytes reaches 4 GiB");
+    }
+};
+
+/**
+ * @ingroup spectrum-tests
+ *
  * A receiver on a narrow spectrum model must not keep full-band deliveries off
  * the device.
  *
@@ -10707,6 +10740,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuReverseLinkTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuDeliveredPowerTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuRbLayoutTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuStorageBindingCapTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuPortMappingTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMultiCellTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuWraparoundTest(), TestCase::Duration::QUICK);
