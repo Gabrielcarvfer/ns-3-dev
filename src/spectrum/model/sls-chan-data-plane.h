@@ -7,6 +7,7 @@
 #ifndef SLS_CHAN_DATA_PLANE_H
 #define SLS_CHAN_DATA_PLANE_H
 
+#include <algorithm>
 #include <array>
 #include <complex>
 #include <cstdint>
@@ -481,6 +482,138 @@ class SlsChanDataPlane
                                                 const std::vector<std::complex<float>>& dopFlat)
     {
         return {};
+    }
+
+    /**
+     * Beam sweep with the antenna ports resolved: the power of a (tx beam, rx
+     * beam) pair is summed over every (rx port, tx port) pair, incoherently,
+     * each port contributing only through its own elements:
+     *   sum_{up,sp} sum_rb |sum_c (sum_{u in up} rxW_u sum_{s in sp} H_c[u,s] txW_s) dop_c
+     * ds_c(rb)|^2 This default expands every beam into one masked vector per port and calls
+     * pairSweep (or pairSweepDeviceH), summing the port blocks.
+     *
+     * @param nPairs links
+     * @param nTx tx beams
+     * @param nRx rx beams
+     * @param numRb resource blocks
+     * @param sElems tx elements
+     * @param uElems rx elements
+     * @param sPortOf tx port of every tx element
+     * @param uPortOf rx port of every rx element
+     * @param meta per pair: {H offset, delay offset, clusters, 0}
+     * @param hFlat element channels to upload, or nullptr for those the matrix
+     *        kernel left on the device (as pairSweepDeviceH)
+     * @param delayFlat per cluster: {fractional f0 delay phase, delay}
+     * @param rbfRel RB centre frequencies relative to the first
+     * @param txwFlat tx beams, nTx x sElems
+     * @param rxwFlat rx beams, nRx x uElems
+     * @param dopFlat per-cluster Doppler phasors, parallel to the delays
+     * @return powers [(p*nTx + bt)*nRx + br], empty on failure
+     */
+    virtual std::vector<float> pairSweepPorts(uint32_t nPairs,
+                                              uint32_t nTx,
+                                              uint32_t nRx,
+                                              uint32_t numRb,
+                                              uint32_t sElems,
+                                              uint32_t uElems,
+                                              const std::vector<uint32_t>& sPortOf,
+                                              const std::vector<uint32_t>& uPortOf,
+                                              const std::vector<std::array<uint32_t, 4>>& meta,
+                                              const std::vector<std::complex<float>>* hFlat,
+                                              const std::vector<float>& delayFlat,
+                                              const std::vector<float>& rbfRel,
+                                              const std::vector<std::complex<float>>& txwFlat,
+                                              const std::vector<std::complex<float>>& rxwFlat,
+                                              const std::vector<std::complex<float>>& dopFlat)
+    {
+        if (sPortOf.size() != sElems || uPortOf.size() != uElems ||
+            txwFlat.size() != size_t(nTx) * sElems || rxwFlat.size() != size_t(nRx) * uElems)
+        {
+            return {};
+        }
+        uint32_t sPorts = 0;
+        uint32_t uPorts = 0;
+        for (const uint32_t p : sPortOf)
+        {
+            sPorts = std::max(sPorts, p + 1);
+        }
+        for (const uint32_t p : uPortOf)
+        {
+            uPorts = std::max(uPorts, p + 1);
+        }
+        std::vector<std::complex<float>> txm(size_t(nTx) * sPorts * sElems);
+        for (uint32_t bt = 0; bt < nTx; ++bt)
+        {
+            for (uint32_t e = 0; e < sElems; ++e)
+            {
+                txm[(size_t(bt) * sPorts + sPortOf[e]) * sElems + e] =
+                    txwFlat[size_t(bt) * sElems + e];
+            }
+        }
+        std::vector<std::complex<float>> rxm(size_t(nRx) * uPorts * uElems);
+        for (uint32_t br = 0; br < nRx; ++br)
+        {
+            for (uint32_t e = 0; e < uElems; ++e)
+            {
+                rxm[(size_t(br) * uPorts + uPortOf[e]) * uElems + e] =
+                    rxwFlat[size_t(br) * uElems + e];
+            }
+        }
+        const uint32_t nTxM = nTx * sPorts;
+        const uint32_t nRxM = nRx * uPorts;
+        const std::vector<float> masked = hFlat ? pairSweep(nPairs,
+                                                            nTxM,
+                                                            nRxM,
+                                                            numRb,
+                                                            sElems,
+                                                            uElems,
+                                                            1,
+                                                            meta,
+                                                            *hFlat,
+                                                            delayFlat,
+                                                            rbfRel,
+                                                            txm,
+                                                            rxm,
+                                                            dopFlat)
+                                                : pairSweepDeviceH(nPairs,
+                                                                   nTxM,
+                                                                   nRxM,
+                                                                   numRb,
+                                                                   sElems,
+                                                                   uElems,
+                                                                   1,
+                                                                   meta,
+                                                                   delayFlat,
+                                                                   rbfRel,
+                                                                   txm,
+                                                                   rxm,
+                                                                   dopFlat);
+        if (masked.size() != size_t(nPairs) * nTxM * nRxM)
+        {
+            return {};
+        }
+        std::vector<float> out(size_t(nPairs) * nTx * nRx, 0.0f);
+        for (uint32_t p = 0; p < nPairs; ++p)
+        {
+            for (uint32_t bt = 0; bt < nTx; ++bt)
+            {
+                for (uint32_t br = 0; br < nRx; ++br)
+                {
+                    double acc = 0.0;
+                    for (uint32_t sp = 0; sp < sPorts; ++sp)
+                    {
+                        const float* row =
+                            masked.data() + (size_t(p) * nTxM + bt * sPorts + sp) * nRxM;
+                        for (uint32_t up = 0; up < uPorts; ++up)
+                        {
+                            acc += row[br * uPorts + up];
+                        }
+                    }
+                    out[(size_t(p) * nTx + bt) * nRx + br] = static_cast<float>(acc);
+                }
+            }
+        }
+        return out;
     }
 
   private:

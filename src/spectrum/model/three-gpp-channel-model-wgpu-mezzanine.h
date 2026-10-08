@@ -606,6 +606,11 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
      * @param doppler per-pair per-cluster Doppler phasors (same order as delays);
      *                empty => no Doppler (ones). Applied to each cluster's
      *                long-term term, matching CalcBeamformingGain.
+     * @param sPortOf with uPortOf, the port of every tx element: the beams are
+     *        then full and the powers summed over every (rx port, tx port)
+     *        pair (see SlsChanDataPlane::pairSweepPorts); nullptr for masked
+     *        beams and uPorts
+     * @param uPortOf the port of every rx element, with sPortOf
      * @return (pair, txBeam, rxBeam)-major powers; empty on failure
      */
     std::vector<float> ComputeBeamPairSweep(
@@ -615,7 +620,9 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
         const std::vector<PhasedArrayModel::ComplexVector>& rxW,
         Ptr<const SpectrumValue> txPsd,
         uint32_t uPorts,
-        const std::vector<PhasedArrayModel::ComplexVector>& doppler) const;
+        const std::vector<PhasedArrayModel::ComplexVector>& doppler,
+        const std::vector<uint32_t>* sPortOf = nullptr,
+        const std::vector<uint32_t>* uPortOf = nullptr) const;
 
     /**
      * ComputeBeamPairSweep fed from the device: the element matrices of the
@@ -632,6 +639,8 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
      * @param served out: per link, whether the device swept it; a link it did
      *        not (one the device grid does not hold in the sweep's orientation)
      *        is left at zero for the caller to sweep from the host
+     * @param sPortOf the port of every tx element, as in ComputeBeamPairSweep
+     * @param uPortOf the port of every rx element, as in ComputeBeamPairSweep
      * @return powers as ComputeBeamPairSweep, or empty when the device served
      *         no link
      */
@@ -643,7 +652,9 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
         Ptr<const SpectrumValue> txPsd,
         uint32_t uPorts,
         const std::vector<PhasedArrayModel::ComplexVector>& doppler,
-        std::vector<bool>& served) const;
+        std::vector<bool>& served,
+        const std::vector<uint32_t>* sPortOf = nullptr,
+        const std::vector<uint32_t>* uPortOf = nullptr) const;
 
     std::vector<float> ComputeBeamSweepMultiTxPort0PerRb(
         const std::vector<UncachedBatchLink>& links,

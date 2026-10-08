@@ -6087,6 +6087,200 @@ ThreeGppGpuLargeBeamSweepTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * The beam-pair sweep with the antenna ports resolved on the device equals the
+ * sweep of one masked beam per port with the port powers summed.
+ *
+ * The device sweep takes full beams and the port of every element, and sums the
+ * powers of every (rx port, tx port) pair in one pass, coherently within a port
+ * and incoherently across ports. The reference expands every beam into one
+ * vector per port, zero outside it, and adds the swept powers. Covered: ports
+ * spanning several rows of the array, interleaved (dual-polarized) rx ports,
+ * several clusters and resource blocks, and more port pairs than one pass of
+ * the kernel holds.
+ */
+class ThreeGppGpuPortSweepTest : public TestCase
+{
+  public:
+    ThreeGppGpuPortSweepTest()
+        : TestCase("The port-resolved beam sweep equals the sum of the per-port masked sweeps")
+    {
+    }
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Sweep one port layout both ways and compare.
+     * @param sPortOf the port of every tx element
+     * @param uPortOf the port of every rx element
+     * @param label name used in the failure messages
+     */
+    void Check(const std::vector<uint32_t>& sPortOf,
+               const std::vector<uint32_t>& uPortOf,
+               const std::string& label);
+};
+
+void
+ThreeGppGpuPortSweepTest::Check(const std::vector<uint32_t>& sPortOf,
+                                const std::vector<uint32_t>& uPortOf,
+                                const std::string& label)
+{
+    auto channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    channel->SetAttribute("Frequency", DoubleValue(4e9));
+    auto rng = CreateObject<NormalRandomVariable>();
+    rng->SetStream(11);
+    const uint32_t sE = sPortOf.size();
+    const uint32_t uE = uPortOf.size();
+    uint32_t sPorts = 0;
+    uint32_t uPorts = 0;
+    for (const uint32_t p : sPortOf)
+    {
+        sPorts = std::max(sPorts, p + 1);
+    }
+    for (const uint32_t p : uPortOf)
+    {
+        uPorts = std::max(uPorts, p + 1);
+    }
+    const uint32_t nPairs = 3;
+    const uint32_t nClus = 5;
+    const uint32_t nTx = 7;
+    const uint32_t nRx = 3;
+    auto cplx = [&]() { return std::complex<double>(rng->GetValue(), rng->GetValue()); };
+    std::vector<MatrixBasedChannelModel::Complex3DVector> chans;
+    std::vector<std::vector<double>> delays;
+    std::vector<PhasedArrayModel::ComplexVector> dops;
+    for (uint32_t p = 0; p < nPairs; ++p)
+    {
+        MatrixBasedChannelModel::Complex3DVector h(uE, sE, nClus);
+        PhasedArrayModel::ComplexVector dop(nClus);
+        std::vector<double> d;
+        for (uint32_t c = 0; c < nClus; ++c)
+        {
+            for (uint32_t u = 0; u < uE; ++u)
+            {
+                for (uint32_t e = 0; e < sE; ++e)
+                {
+                    h(u, e, c) = cplx();
+                }
+            }
+            d.push_back(1e-7 * (c + 1) + 3e-9 * p);
+            dop[c] = std::polar(1.0, 0.7 * c + 0.3 * p);
+        }
+        chans.push_back(h);
+        delays.push_back(d);
+        dops.push_back(dop);
+    }
+    std::vector<PhasedArrayModel::ComplexVector> txW(nTx, PhasedArrayModel::ComplexVector(sE));
+    std::vector<PhasedArrayModel::ComplexVector> rxW(nRx, PhasedArrayModel::ComplexVector(uE));
+    for (auto& w : txW)
+    {
+        for (uint32_t e = 0; e < sE; ++e)
+        {
+            w[e] = cplx();
+        }
+    }
+    for (auto& w : rxW)
+    {
+        for (uint32_t e = 0; e < uE; ++e)
+        {
+            w[e] = cplx();
+        }
+    }
+    std::vector<PhasedArrayModel::ComplexVector> txM;
+    for (const auto& w : txW)
+    {
+        for (uint32_t sp = 0; sp < sPorts; ++sp)
+        {
+            PhasedArrayModel::ComplexVector m(sE);
+            for (uint32_t e = 0; e < sE; ++e)
+            {
+                m[e] = sPortOf[e] == sp ? w[e] : std::complex<double>(0.0, 0.0);
+            }
+            txM.push_back(m);
+        }
+    }
+    std::vector<PhasedArrayModel::ComplexVector> rxM;
+    for (const auto& w : rxW)
+    {
+        for (uint32_t up = 0; up < uPorts; ++up)
+        {
+            PhasedArrayModel::ComplexVector m(uE);
+            for (uint32_t e = 0; e < uE; ++e)
+            {
+                m[e] = uPortOf[e] == up ? w[e] : std::complex<double>(0.0, 0.0);
+            }
+            rxM.push_back(m);
+        }
+    }
+    Bands bands;
+    for (uint32_t rb = 0; rb < 6; ++rb)
+    {
+        BandInfo bi;
+        bi.fl = 4e9 + rb * 360e3;
+        bi.fc = bi.fl + 180e3;
+        bi.fh = bi.fl + 360e3;
+        bands.push_back(bi);
+    }
+    auto psd = Create<SpectrumValue>(Create<SpectrumModel>(bands));
+    (*psd) = 1.0;
+
+    const auto got =
+        channel->ComputeBeamPairSweep(chans, delays, txW, rxW, psd, 1, dops, &sPortOf, &uPortOf);
+    const auto masked = channel->ComputeBeamPairSweep(chans, delays, txM, rxM, psd, 1, dops);
+    NS_TEST_ASSERT_MSG_EQ(got.size(), size_t(nPairs) * nTx * nRx, label << ": no port sweep");
+    NS_TEST_ASSERT_MSG_EQ(masked.size(),
+                          size_t(nPairs) * nTx * sPorts * nRx * uPorts,
+                          label << ": no masked sweep");
+    for (uint32_t p = 0; p < nPairs; ++p)
+    {
+        for (uint32_t bt = 0; bt < nTx; ++bt)
+        {
+            for (uint32_t br = 0; br < nRx; ++br)
+            {
+                double want = 0.0;
+                for (uint32_t sp = 0; sp < sPorts; ++sp)
+                {
+                    for (uint32_t up = 0; up < uPorts; ++up)
+                    {
+                        want += masked[((size_t(p) * nTx + bt) * sPorts + sp) * nRx * uPorts +
+                                       br * uPorts + up];
+                    }
+                }
+                const double v = got[(size_t(p) * nTx + bt) * nRx + br];
+                NS_TEST_EXPECT_MSG_EQ_TOL(v,
+                                          want,
+                                          1e-4 * want,
+                                          label << ": pair " << p << ", tx " << bt << ", rx "
+                                                << br);
+            }
+        }
+    }
+}
+
+void
+ThreeGppGpuPortSweepTest::DoRun()
+{
+    // 4x4 tx array, two ports of 4 rows x 2 columns each; 4 rx elements as two
+    // interleaved (cross-polarized) ports.
+    std::vector<uint32_t> sTwo(16);
+    for (uint32_t e = 0; e < 16; ++e)
+    {
+        sTwo[e] = (e % 4) / 2;
+    }
+    Check(sTwo, {0, 1, 0, 1}, "2 x 2 ports");
+    // Four tx ports (one column each) against two rx ports: 8 port pairs, more
+    // than one pass of the kernel holds.
+    std::vector<uint32_t> sFour(16);
+    for (uint32_t e = 0; e < 16; ++e)
+    {
+        sFour[e] = e % 4;
+    }
+    Check(sFour, {0, 1, 0, 1}, "4 x 2 ports");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * The beam-pair sweep fed from the device matches the sweep of the same
  * matrices read back to the host, and reads nothing back itself: the element
  * matrices of a resident channel are regenerated and swept on the device.
@@ -10760,6 +10954,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuOnDemandHostMatrixTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuDeviceBeamSweepTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuLargeBeamSweepTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuPortSweepTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuWaveSplitTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuPrecodedCovarianceTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSubWaveTest(), TestCase::Duration::QUICK);

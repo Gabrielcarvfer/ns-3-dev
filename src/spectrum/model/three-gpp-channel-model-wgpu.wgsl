@@ -4134,6 +4134,112 @@ fn pair_sweep_kernel(@builtin(global_invocation_id) gid: vec3<u32>,
     ps_out[(pr * ps_par.n_tx + bt) * ps_par.n_rx + br] = p;
 }
 
+// ======================== pair-sweep, ports resolved ======================
+// pair_sweep_kernel with the antenna ports resolved inside one thread: the
+// beams are full (every port's elements), ps_port names the port of every tx
+// element (first s_elems entries) and rx element (next u_elems), and the power
+// of a (tx beam, rx beam) pair is summed over every (rx port, tx port) pair:
+//   sum_{up,sp} sum_rb |sum_c (sum_{u in up} rxW_u sum_{s in sp} H_c[u,s] txW_s) dop_c ds_c(rb)|^2
+// One pass over the elements fills the long terms of up to PSP_CHUNK port
+// pairs, which then share every delay phasor of the RB loop; more port pairs
+// take further passes. ps_par.u_ports is the rx port count, ps_par.pad1 the tx.
+@group(0) @binding(119) var<storage, read> ps_port: array<u32>;
+
+const PSP_CHUNK: u32 = 4u;
+
+@compute @workgroup_size(64)
+fn pair_sweep_ports_kernel(@builtin(global_invocation_id) gid: vec3<u32>,
+                           @builtin(num_workgroups) nwg: vec3<u32>)
+{
+    let idx = gid.x + gid.y * nwg.x * 64u;
+    let total = ps_par.n_pairs * ps_par.n_tx * ps_par.n_rx;
+    if (idx >= total)
+    {
+        return;
+    }
+    let br = idx % ps_par.n_rx;
+    let bt = (idx / ps_par.n_rx) % ps_par.n_tx;
+    let pr = idx / (ps_par.n_rx * ps_par.n_tx);
+    let m = ps_meta[pr];
+    let n_clus = min(m.z, PS_MAX_CLUS);
+    let uE = ps_par.u_elems;
+    let sE = ps_par.s_elems;
+    let sP = max(ps_par.pad1, 1u);
+    let nPP = max(ps_par.u_ports, 1u) * sP;
+    var p = 0.0;
+    for (var ppBase = 0u; ppBase < nPP; ppBase += PSP_CHUNK)
+    {
+        let nK = min(PSP_CHUNK, nPP - ppBase);
+        var lt = array<vec2f, 96>(); // PSP_CHUNK * PS_MAX_CLUS
+        for (var c = 0u; c < n_clus; c++)
+        {
+            let hb = m.x + c * uE * sE;
+            var acc = array<vec2f, 4>();
+            for (var u = 0u; u < uE; u++)
+            {
+                let rw = ps_rxw[br * uE + u];
+                if (rw.x == 0.0 && rw.y == 0.0)
+                {
+                    continue;
+                }
+                let upBase = ps_port[sE + u] * sP;
+                if (upBase + sP <= ppBase || upBase >= ppBase + nK)
+                {
+                    continue; // no port pair of this rx element in the chunk
+                }
+                var hbt = array<vec2f, 4>();
+                for (var e = 0u; e < sE; e++)
+                {
+                    let tw = ps_txw[bt * sE + e];
+                    if (tw.x == 0.0 && tw.y == 0.0)
+                    {
+                        continue;
+                    }
+                    let pp = upBase + ps_port[e];
+                    if (pp < ppBase || pp >= ppBase + nK)
+                    {
+                        continue;
+                    }
+                    let h = ps_h[hb + u + uE * e];
+                    hbt[pp - ppBase] += vec2f(h.x * tw.x - h.y * tw.y, h.x * tw.y + h.y * tw.x);
+                }
+                for (var k = 0u; k < nK; k++)
+                {
+                    let t = hbt[k];
+                    acc[k] += vec2f(t.x * rw.x - t.y * rw.y, t.x * rw.y + t.y * rw.x);
+                }
+            }
+            let dp = ps_dop[m.y + c];
+            for (var k = 0u; k < nK; k++)
+            {
+                let a = acc[k];
+                lt[k * PS_MAX_CLUS + c] = vec2f(a.x * dp.x - a.y * dp.y, a.x * dp.y + a.y * dp.x);
+            }
+        }
+        for (var rb = 0u; rb < ps_par.num_rb; rb++)
+        {
+            var a = array<vec2f, 4>();
+            for (var c = 0u; c < n_clus; c++)
+            {
+                let dl = ps_delay[m.y + c];
+                let cyc = dl.x + ps_rbf[rb] * dl.y;
+                let ph = -6.283185307179586 * (cyc - round(cyc)); // [-pi, pi], see cexp_cyc
+                let ds = vec2f(cos(ph), sin(ph));
+                for (var k = 0u; k < nK; k++)
+                {
+                    let l = lt[k * PS_MAX_CLUS + c];
+                    a[k] += vec2f(l.x * ds.x - l.y * ds.y, l.x * ds.y + l.y * ds.x);
+                }
+            }
+            for (var k = 0u; k < nK; k++)
+            {
+                p += a[k].x * a[k].x + a[k].y * a[k].y;
+            }
+        }
+    }
+    ps_out[(pr * ps_par.n_tx + bt) * ps_par.n_rx + br] = p;
+}
+
 // ============================ lt-gen ====================================
 // GPU long-term generation on LT-directory miss: contracts the per-port
 // beam templates against the RESIDENT element channel and writes the LT

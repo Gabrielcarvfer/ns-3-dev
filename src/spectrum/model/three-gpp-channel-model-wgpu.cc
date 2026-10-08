@@ -4540,6 +4540,57 @@ SlsChanWgpu::pairSweepDeviceH(uint32_t nPairs,
 }
 
 std::vector<float>
+SlsChanWgpu::pairSweepPorts(uint32_t nPairs,
+                            uint32_t nTx,
+                            uint32_t nRx,
+                            uint32_t numRb,
+                            uint32_t sElems,
+                            uint32_t uElems,
+                            const std::vector<uint32_t>& sPortOf,
+                            const std::vector<uint32_t>& uPortOf,
+                            const std::vector<std::array<uint32_t, 4>>& meta,
+                            const std::vector<std::complex<float>>* hFlat,
+                            const std::vector<float>& delayFlat,
+                            const std::vector<float>& rbfRel,
+                            const std::vector<std::complex<float>>& txwFlat,
+                            const std::vector<std::complex<float>>& rxwFlat,
+                            const std::vector<std::complex<float>>& dopFlat)
+{
+    if (sPortOf.size() != sElems || uPortOf.size() != uElems || (!hFlat && !channelMatrixBuf_))
+    {
+        return {};
+    }
+    uint32_t sPorts = 0;
+    uint32_t uPorts = 0;
+    for (const uint32_t p : sPortOf)
+    {
+        sPorts = std::max(sPorts, p + 1);
+    }
+    for (const uint32_t p : uPortOf)
+    {
+        uPorts = std::max(uPorts, p + 1);
+    }
+    std::vector<uint32_t> portMap(sPortOf);
+    portMap.insert(portMap.end(), uPortOf.begin(), uPortOf.end());
+    return pairSweepImpl(nPairs,
+                         nTx,
+                         nRx,
+                         numRb,
+                         sElems,
+                         uElems,
+                         uPorts,
+                         meta,
+                         hFlat,
+                         delayFlat,
+                         rbfRel,
+                         txwFlat,
+                         rxwFlat,
+                         dopFlat,
+                         &portMap,
+                         sPorts);
+}
+
+std::vector<float>
 SlsChanWgpu::pairSweepImpl(uint32_t nPairs,
                            uint32_t nTx,
                            uint32_t nRx,
@@ -4553,16 +4604,19 @@ SlsChanWgpu::pairSweepImpl(uint32_t nPairs,
                            const std::vector<float>& rbfRel,
                            const std::vector<std::complex<float>>& txwFlat,
                            const std::vector<std::complex<float>>& rxwFlat,
-                           const std::vector<std::complex<float>>& dopFlat)
+                           const std::vector<std::complex<float>>& dopFlat,
+                           const std::vector<uint32_t>* portMap,
+                           uint32_t sPorts)
 {
     if (!device_ || nPairs == 0 || nTx == 0 || nRx == 0 || numRb == 0)
     {
         return {};
     }
-    if (!psPipeline_)
+    wgpu::ComputePipeline& pipeline = portMap ? psPortsPipeline_ : psPipeline_;
+    if (!pipeline)
     {
-        psPipeline_ = makePipeline("pair_sweep_kernel");
-        if (!psPipeline_)
+        pipeline = makePipeline(portMap ? "pair_sweep_ports_kernel" : "pair_sweep_kernel");
+        if (!pipeline)
         {
             return {};
         }
@@ -4579,7 +4633,7 @@ SlsChanWgpu::pairSweepImpl(uint32_t nPairs,
     struct PsPar
     {
         uint32_t nPairs, nTx, nRx, numRb, sElems, uElems, uPorts, pad1;
-    } par{nPairs, nTx, nRx, numRb, sElems, uElems, uPorts, 0};
+    } par{nPairs, nTx, nRx, numRb, sElems, uElems, uPorts, portMap ? sPorts : 0};
 
     const uint64_t outBytes = uint64_t(nPairs) * nTx * nRx * sizeof(float);
     if (!ensureB(psParBuf_, sizeof(par), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst) ||
@@ -4599,6 +4653,9 @@ SlsChanWgpu::pairSweepImpl(uint32_t nPairs,
         !ensureB(psDopBuf_,
                  dopFlat.size() * 8,
                  WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst) ||
+        (portMap && !ensureB(psPortBuf_,
+                             portMap->size() * 4,
+                             WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst)) ||
         !ensureB(psOutBuf_, outBytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc) ||
         !ensureB(psStagingBuf_, outBytes, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst))
     {
@@ -4615,6 +4672,10 @@ SlsChanWgpu::pairSweepImpl(uint32_t nPairs,
     queue_.writeBuffer(psTxwBuf_, 0, txwFlat.data(), txwFlat.size() * 8);
     queue_.writeBuffer(psRxwBuf_, 0, rxwFlat.data(), rxwFlat.size() * 8);
     queue_.writeBuffer(psDopBuf_, 0, dopFlat.data(), dopFlat.size() * 8);
+    if (portMap)
+    {
+        queue_.writeBuffer(psPortBuf_, 0, portMap->data(), portMap->size() * 4);
+    }
 
     std::array<WGPUBindGroupEntry, 10> entries{};
     auto E = [&](size_t i, uint32_t binding, wgpu::Buffer& b, uint64_t sz) {
@@ -4639,11 +4700,15 @@ SlsChanWgpu::pairSweepImpl(uint32_t nPairs,
     E(6, 116, psRxwBuf_, std::max<uint64_t>(rxwFlat.size() * 8, 256));
     E(7, 117, psOutBuf_, outBytes);
     E(8, 118, psDopBuf_, std::max<uint64_t>(dopFlat.size() * 8, 256));
+    if (portMap)
+    {
+        E(9, 119, psPortBuf_, std::max<uint64_t>(portMap->size() * 4, 256));
+    }
     WGPUBindGroupDescriptor bgd{};
-    wgpu::BindGroupLayout bgLayout10 = psPipeline_.getBindGroupLayout(0);
+    wgpu::BindGroupLayout bgLayout10 = pipeline.getBindGroupLayout(0);
     ScopedRelease<wgpu::BindGroupLayout> bgLayout10Release(bgLayout10);
     bgd.layout = bgLayout10;
-    bgd.entryCount = 9;
+    bgd.entryCount = portMap ? 10 : 9;
     bgd.entries = entries.data();
     wgpu::BindGroup bg = device_.createBindGroup(bgd);
     ScopedRelease<wgpu::BindGroup> bgRelease(bg);
@@ -4651,7 +4716,7 @@ SlsChanWgpu::pairSweepImpl(uint32_t nPairs,
     ScopedRelease<wgpu::CommandEncoder> encRelease(enc);
     auto pass = enc.beginComputePass(wgpu::Default);
     ScopedRelease<wgpu::ComputePassEncoder> passRelease(pass);
-    pass.setPipeline(psPipeline_);
+    pass.setPipeline(pipeline);
     pass.setBindGroup(0, bg, 0, nullptr);
     // Spread over two dimensions: a sweep with per-port transmit weights
     // exceeds the 65535 workgroups of one dimension.

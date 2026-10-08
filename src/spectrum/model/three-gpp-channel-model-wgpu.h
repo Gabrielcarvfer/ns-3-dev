@@ -1018,10 +1018,29 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
                                         const std::vector<std::complex<float>>& rxwFlat,
                                         const std::vector<std::complex<float>>& dopFlat) override;
 
+    std::vector<float> pairSweepPorts(uint32_t nPairs,
+                                      uint32_t nTx,
+                                      uint32_t nRx,
+                                      uint32_t numRb,
+                                      uint32_t sElems,
+                                      uint32_t uElems,
+                                      const std::vector<uint32_t>& sPortOf,
+                                      const std::vector<uint32_t>& uPortOf,
+                                      const std::vector<std::array<uint32_t, 4>>& meta,
+                                      const std::vector<std::complex<float>>* hFlat,
+                                      const std::vector<float>& delayFlat,
+                                      const std::vector<float>& rbfRel,
+                                      const std::vector<std::complex<float>>& txwFlat,
+                                      const std::vector<std::complex<float>>& rxwFlat,
+                                      const std::vector<std::complex<float>>& dopFlat) override;
+
   private:
     /**
-     * Shared body of pairSweep and pairSweepDeviceH.
+     * Shared body of pairSweep, pairSweepDeviceH and pairSweepPorts.
      * @param hFlat the matrices to upload, or nullptr for those in channelMatrixBuf_
+     * @param portMap element ports (tx, then rx) for pair_sweep_ports_kernel, or
+     *        nullptr for pair_sweep_kernel
+     * @param sPorts tx ports (with portMap)
      * @return powers, empty on failure
      */
     std::vector<float> pairSweepImpl(uint32_t nPairs,
@@ -1037,7 +1056,9 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
                                      const std::vector<float>& rbfRel,
                                      const std::vector<std::complex<float>>& txwFlat,
                                      const std::vector<std::complex<float>>& rxwFlat,
-                                     const std::vector<std::complex<float>>& dopFlat);
+                                     const std::vector<std::complex<float>>& dopFlat,
+                                     const std::vector<uint32_t>* portMap = nullptr,
+                                     uint32_t sPorts = 1);
 
   public:
     /**
@@ -1659,6 +1680,7 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
                          wgpu::Buffer chanBuf,
                          uint64_t chanBytes);
     wgpu::ComputePipeline psPipeline_;      ///< pair_sweep_kernel
+    wgpu::ComputePipeline psPortsPipeline_; ///< pair_sweep_ports_kernel
     wgpu::ComputePipeline lgPipeline_;      ///< lt_gen_kernel
     wgpu::Buffer lgParBuf_;                 ///< lt-gen uniforms
     wgpu::Buffer lgMetaBuf_;                ///< lt-gen request meta
@@ -1682,6 +1704,7 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
     wgpu::Buffer psOutBuf_;                 ///< pair-sweep output
     wgpu::Buffer psStagingBuf_;             ///< pair-sweep readback staging
     wgpu::Buffer psDopBuf_;                 ///< pair-sweep per-cluster Doppler phasors
+    wgpu::Buffer psPortBuf_;                ///< pair-sweep element ports (tx, then rx)
     // Persistent scratch for the covariance batches (packed + resident):
     // fresh makeBuffer per batch measured as the dominant per-batch cost.
     wgpu::Buffer covCfgBuf_;

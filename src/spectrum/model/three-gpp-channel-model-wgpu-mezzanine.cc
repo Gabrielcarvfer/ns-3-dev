@@ -10301,9 +10301,16 @@ ThreeGppChannelModelWgpuMezzanine::ComputeBeamPairSweep(
     const std::vector<PhasedArrayModel::ComplexVector>& rxW,
     Ptr<const SpectrumValue> txPsd,
     uint32_t uPorts,
-    const std::vector<PhasedArrayModel::ComplexVector>& doppler) const
+    const std::vector<PhasedArrayModel::ComplexVector>& doppler,
+    const std::vector<uint32_t>* sPortOf,
+    const std::vector<uint32_t>* uPortOf) const
 {
     SlsChanDataPlane* gpu = DataPlane();
+    const bool ports = sPortOf && uPortOf;
+    if (ports)
+    {
+        uPorts = 1;
+    }
     if (!gpu || chans.empty() || txW.empty() || rxW.empty() || !txPsd ||
         chans.size() != delays.size())
     {
@@ -10394,6 +10401,24 @@ ThreeGppChannelModelWgpuMezzanine::ComputeBeamPairSweep(
         {
             rxwFlat.emplace_back(float(w[e].real()), float(w[e].imag()));
         }
+    }
+    if (ports)
+    {
+        return gpu->pairSweepPorts(uint32_t(chans.size()),
+                                   uint32_t(txW.size()),
+                                   uint32_t(rxW.size()),
+                                   numRb,
+                                   sE,
+                                   uE,
+                                   *sPortOf,
+                                   *uPortOf,
+                                   meta,
+                                   &hFlat,
+                                   delayFlat,
+                                   rbfRel,
+                                   txwFlat,
+                                   rxwFlat,
+                                   dopFlat);
     }
     return gpu->pairSweep(uint32_t(chans.size()),
                           uint32_t(txW.size()),
@@ -12640,9 +12665,16 @@ ThreeGppChannelModelWgpuMezzanine::ComputeBeamPairSweepOnDevice(
     Ptr<const SpectrumValue> txPsd,
     uint32_t uPorts,
     const std::vector<PhasedArrayModel::ComplexVector>& doppler,
-    std::vector<bool>& served) const
+    std::vector<bool>& served,
+    const std::vector<uint32_t>* sPortOf,
+    const std::vector<uint32_t>* uPortOf) const
 {
     served.assign(linkKeys.size(), false);
+    const bool ports = sPortOf && uPortOf;
+    if (ports)
+    {
+        uPorts = 1;
+    }
     SlsChanDataPlane* plane = DataPlane();
     if (!plane || m_useAerialBackend || !m_wgpuChannel || linkKeys.empty() || txW.empty() ||
         rxW.empty() || !txPsd || delays.size() != linkKeys.size())
@@ -12775,19 +12807,34 @@ ThreeGppChannelModelWgpuMezzanine::ComputeBeamPairSweepOnDevice(
             }
             pOfPair.push_back(p);
         }
-        const auto out = plane->pairSweepDeviceH(chunkLen,
-                                                 nTx,
-                                                 nRx,
-                                                 numRb,
-                                                 sE,
-                                                 uE,
-                                                 uPorts,
-                                                 meta,
-                                                 delayFlat,
-                                                 rbfRel,
-                                                 txwFlat,
-                                                 rxwFlat,
-                                                 dopFlat);
+        const auto out = ports ? plane->pairSweepPorts(chunkLen,
+                                                       nTx,
+                                                       nRx,
+                                                       numRb,
+                                                       sE,
+                                                       uE,
+                                                       *sPortOf,
+                                                       *uPortOf,
+                                                       meta,
+                                                       nullptr,
+                                                       delayFlat,
+                                                       rbfRel,
+                                                       txwFlat,
+                                                       rxwFlat,
+                                                       dopFlat)
+                               : plane->pairSweepDeviceH(chunkLen,
+                                                         nTx,
+                                                         nRx,
+                                                         numRb,
+                                                         sE,
+                                                         uE,
+                                                         uPorts,
+                                                         meta,
+                                                         delayFlat,
+                                                         rbfRel,
+                                                         txwFlat,
+                                                         rxwFlat,
+                                                         dopFlat);
         if (out.size() != size_t(chunkLen) * nTx * nRx)
         {
             ok = false;
