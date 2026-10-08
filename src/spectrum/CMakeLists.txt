@@ -432,6 +432,11 @@ if(NS3_3GPP_GPU_ACTIVE)
                                                 -Wno-error=unused-but-set-variable
   )
   target_compile_definitions(${libspectrum} PRIVATE NS3_3GPP_GPU=1)
+  # Modules and programs that link spectrum detect the GPU channel model from
+  # this definition, so that toggling the back-end changes their compile line
+  # (and rebuilds them, ccache included). Only for source files: no public
+  # header may change its layout on it.
+  target_compile_definitions(${libspectrum} INTERFACE NS3_3GPP_GPU_CHANNEL_MODEL=1)
   # The test library guards its GPU-only cases on the same definition.
   if(TARGET spectrum-test)
     target_compile_definitions(spectrum-test PRIVATE NS3_3GPP_GPU=1)
