@@ -7344,6 +7344,14 @@ ThreeGppChannelModelWgpuMezzanine::PopulateChannelMaps(RefreshWorkspace& ws, Buc
                 {
                 }
             }
+            else if (wideBucket || deviceOnly)
+            {
+                // The values stay on the device: whatever the host array holds is
+                // an earlier realization (or zeros after a resize), so it must be
+                // read back before a host evaluation uses it. The generation time
+                // alone cannot tell them apart when the update period is zero.
+                m_matValuesFilled.erase(ctx.matrixKey);
+            }
 
             // Build per-link LongTerm from GPU output.
             {
