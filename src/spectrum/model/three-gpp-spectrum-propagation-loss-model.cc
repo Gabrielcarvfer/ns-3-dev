@@ -1234,49 +1234,6 @@ ThreeGppSpectrumPropagationLossModel::GenSpectrumChannelMatrix(
             const char* e = std::getenv("MEZ_PSD_AUDIT");
             return e && e[0] == '2';
         }();
-        if (!s_hookPsd || s_psdAudit2)
-        {
-            // u2 feeds only this CPU reduction; hooked evals skip both.
-            ensureDelaySincos();
-            const auto& srcDel = channelParams->m_cachedDelaySincos.GetValues();
-            u2.resize(numCluster * rxtx);
-            for (size_t c = 0; c < numCluster; ++c)
-            {
-                const std::complex<double>* row = longTermT.data() + c * rxtx;
-                for (size_t e = 0; e < rxtx; ++e)
-                {
-                    u2[c * rxtx + e] = row[e] * dopVec[c];
-                }
-            }
-            hAcc.assign(size_t(numRb) * rxtx, std::complex<double>(0.0, 0.0));
-            const double invN = 1.0 / static_cast<double>(numTxPorts);
-            // c-outer: srcDel[c * numRb + rb] is unit-stride in rb, and the
-            // accumulator tile stays hot; the rb-outer form strode srcDel by
-            // numRb per inner step (measured cache-hostile).
-            for (size_t c = 0; c < numCluster; ++c)
-            {
-                const std::complex<double>* dsRow = &srcDel[0] + c * numRb;
-                const std::complex<double>* u2Row = u2.data() + c * rxtx;
-                for (size_t e = 0; e < rxtx; ++e)
-                {
-                    const std::complex<double> u = u2Row[e];
-                    std::complex<double>* accRow = hAcc.data() + e * numRb;
-                    for (size_t rb = 0; rb < numRb; ++rb)
-                    {
-                        accRow[rb] += u * dsRow[rb];
-                    }
-                }
-            }
-            for (size_t rb = 0; rb < numRb; ++rb)
-            {
-                double acc = 0.0;
-                for (size_t e = 0; e < rxtx; ++e)
-                {
-                    acc += std::norm(hAcc[e * numRb + rb]);
-                }
-                psdOut[rb] = acc * invN * sqrtVit[rb] * sqrtVit[rb];
-            }
-        } // !s_hookPsd
         static const bool s_psdAudit3 = []() {
             const char* e = std::getenv("MEZ_PSD_AUDIT");
             return e && e[0] == '3';
@@ -1350,6 +1307,50 @@ ThreeGppSpectrumPropagationLossModel::GenSpectrumChannelMatrix(
                     (isReverse ? 0x9E3779B97F4A7C15ull : 0ull),
                 channelMatrix->m_generatedTime))
         {
+            if (!s_hookPsd || s_psdAudit2)
+            {
+                // Only a deferred evaluation reads this reduction: a declined one
+                // falls through to the full contraction below, which writes the PSD.
+                ensureDelaySincos();
+                const auto& srcDel = channelParams->m_cachedDelaySincos.GetValues();
+                u2.resize(numCluster * rxtx);
+                for (size_t c = 0; c < numCluster; ++c)
+                {
+                    const std::complex<double>* row = longTermT.data() + c * rxtx;
+                    for (size_t e = 0; e < rxtx; ++e)
+                    {
+                        u2[c * rxtx + e] = row[e] * dopVec[c];
+                    }
+                }
+                hAcc.assign(size_t(numRb) * rxtx, std::complex<double>(0.0, 0.0));
+                const double invN = 1.0 / static_cast<double>(numTxPorts);
+                // c-outer: srcDel[c * numRb + rb] is unit-stride in rb, and the
+                // accumulator tile stays hot; the rb-outer form strode srcDel by
+                // numRb per inner step (measured cache-hostile).
+                for (size_t c = 0; c < numCluster; ++c)
+                {
+                    const std::complex<double>* dsRow = &srcDel[0] + c * numRb;
+                    const std::complex<double>* u2Row = u2.data() + c * rxtx;
+                    for (size_t e = 0; e < rxtx; ++e)
+                    {
+                        const std::complex<double> u = u2Row[e];
+                        std::complex<double>* accRow = hAcc.data() + e * numRb;
+                        for (size_t rb = 0; rb < numRb; ++rb)
+                        {
+                            accRow[rb] += u * dsRow[rb];
+                        }
+                    }
+                }
+                for (size_t rb = 0; rb < numRb; ++rb)
+                {
+                    double acc = 0.0;
+                    for (size_t e = 0; e < rxtx; ++e)
+                    {
+                        acc += std::norm(hAcc[e * numRb + rb]);
+                    }
+                    psdOut[rb] = acc * invN * sqrtVit[rb] * sqrtVit[rb];
+                }
+            }
             if (!s_hookPsd || s_psdAudit2)
             {
                 std::copy(psdOut.begin(), psdOut.end(), &(*inPsd)[0]);

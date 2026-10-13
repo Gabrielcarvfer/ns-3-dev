@@ -3192,6 +3192,142 @@ ThreeGppUnprecodedMultiPortPsdTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * A host channel model that declines every deferred spectrum matrix and
+ * records whether the delay phasors of the link were already built when it was
+ * asked.
+ */
+class DecliningChannelModel : public ThreeGppChannelModel
+{
+  public:
+    Ptr<Complex3DVector> TryDeferSpectrumChannelMatrix(
+        const std::vector<std::complex<double>>& longTermT,
+        const std::vector<double>& clusterDelays,
+        const std::vector<std::complex<double>>& doppler,
+        const std::vector<double>& sqrtVit,
+        uint32_t numRb,
+        uint8_t numRxPorts,
+        uint8_t numTxPorts,
+        Ptr<SpectrumValue> psd,
+        uint64_t ltPairKey,
+        uint64_t ltBeamsKey,
+        Time ltGeneratedTime,
+        uint32_t ltLenOverride) const override
+    {
+        m_asked++;
+        if (GetParams(m_aMob, m_bMob)->m_cachedDelaySincos.GetNumRows() != 0)
+        {
+            m_phasorsBuiltBeforeAsked++;
+        }
+        return nullptr;
+    }
+
+    Ptr<const MobilityModel> m_aMob;               //!< one end of the link
+    Ptr<const MobilityModel> m_bMob;               //!< the other end of the link
+    mutable uint32_t m_asked{0};                   //!< deferrals asked for
+    mutable uint32_t m_phasorsBuiltBeforeAsked{0}; //!< of which with the phasors built
+};
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * Inside the channel's own delivery, a model that cannot defer the spectrum
+ * matrix must get the same PSD as outside it, without the host first reducing
+ * the PSD that only a deferred evaluation uses.
+ *
+ * The reduction straight to the PSD serves a back-end that fills the matrix
+ * later. A host model declines, and the full contraction that follows writes
+ * the PSD, so a reduction done before asking is thrown away; on a host-only
+ * run it was a third of the contraction time.
+ */
+class ThreeGppDeclinedDeferralTest : public TestCase
+{
+  public:
+    ThreeGppDeclinedDeferralTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppDeclinedDeferralTest::ThreeGppDeclinedDeferralTest()
+    : TestCase("A declined deferral gets the host PSD without a discarded reduction")
+{
+}
+
+void
+ThreeGppDeclinedDeferralTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto channelModel = CreateObject<DecliningChannelModel>();
+    auto lossModel = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    lossModel->SetChannelModel(channelModel);
+    lossModel->SetChannelModelAttribute("Frequency", DoubleValue(3.5e9));
+    lossModel->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    lossModel->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObject<NeverLosChannelConditionModel>()));
+
+    NodeContainer nodes(2);
+    auto siteMob = CreateObject<ConstantPositionMobilityModel>();
+    siteMob->SetPosition(Vector(0, 0, 25));
+    auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+    ueMob->SetPosition(Vector(100, 60, 1.5));
+    nodes.Get(0)->AggregateObject(siteMob);
+    nodes.Get(1)->AggregateObject(ueMob);
+    channelModel->m_aMob = siteMob;
+    channelModel->m_bMob = ueMob;
+    auto siteAnt = CreateObjectWithAttributes<UniformPlanarArray>("NumColumns",
+                                                                  UintegerValue(4),
+                                                                  "NumRows",
+                                                                  UintegerValue(2));
+    auto ueAnt = CreateObjectWithAttributes<UniformPlanarArray>("NumColumns",
+                                                                UintegerValue(1),
+                                                                "NumRows",
+                                                                UintegerValue(1));
+    siteAnt->SetBeamformingVector(
+        siteAnt->GetBeamformingVector(Angles(ueMob->GetPosition(), siteMob->GetPosition())));
+    ueAnt->SetBeamformingVector(
+        ueAnt->GetBeamformingVector(Angles(siteMob->GetPosition(), ueMob->GetPosition())));
+
+    SpectrumValue5MhzFactory sf;
+    auto txParams = Create<SpectrumSignalParameters>();
+    txParams->psd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+    auto rxPsd = [&]() {
+        return lossModel
+            ->DoCalcRxPowerSpectralDensity(txParams->Copy(),
+                                           siteMob,
+                                           ueMob,
+                                           siteAnt,
+                                           ueAnt,
+                                           siteAnt->GetBeamformingVector(),
+                                           ueAnt->GetBeamformingVector())
+            ->psd;
+    };
+
+    // As MultiModelSpectrumChannel sets them around its own deliveries.
+    ThreeGppSpectrumPropagationLossModel::SetChannelDeliveryContext(true);
+    ThreeGppSpectrumPropagationLossModel::SetExclusiveParamsContext(true);
+    auto delivered = rxPsd();
+    ThreeGppSpectrumPropagationLossModel::SetExclusiveParamsContext(false);
+    ThreeGppSpectrumPropagationLossModel::SetChannelDeliveryContext(false);
+    auto host = rxPsd();
+
+    NS_TEST_ASSERT_MSG_EQ(channelModel->m_asked, 1, "the delivery did not ask to defer");
+    NS_TEST_EXPECT_MSG_EQ(channelModel->m_phasorsBuiltBeforeAsked,
+                          0,
+                          "the PSD was reduced before a deferral the model declined");
+    for (uint32_t rb = 0; rb < host->GetValuesN(); ++rb)
+    {
+        NS_TEST_EXPECT_MSG_EQ((*delivered)[rb],
+                              (*host)[rb],
+                              "the delivered PSD differs from the host one at RB " << rb);
+    }
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * Test case for the channel reciprocity of the ThreeGppChannelModel class, as assumed for
  * instance by TDD systems. Checks that:
  * 1) querying the channel in the reverse direction reuses the same stored realization
@@ -11217,3 +11353,29 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
 
 /// Static variable for test initialization
 static ThreeGppChannelTestSuite myTestSuite;
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * Host evaluations inside the channel's own delivery, without the device knobs
+ * that the three-gpp-channel suite sets for its device route: the reduction
+ * straight to the PSD runs only when no PSD kernel takes it over.
+ */
+class ThreeGppHostDeliveryTestSuite : public TestSuite
+{
+  public:
+    ThreeGppHostDeliveryTestSuite()
+        : TestSuite("three-gpp-channel-host-delivery", Type::UNIT)
+    {
+        AddTestCase(new ThreeGppDeclinedDeferralTest(), TestCase::Duration::QUICK);
+    }
+
+  private:
+    void DoSetup() override
+    {
+        unsetenv("MEZ_PSD_KERNEL");
+    }
+};
+
+/// Static variable for test initialization
+static ThreeGppHostDeliveryTestSuite g_threeGppHostDeliveryTestSuite;
