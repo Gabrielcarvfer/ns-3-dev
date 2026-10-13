@@ -1300,6 +1300,38 @@ SlsChanWgpu::generateCRN(float maxX,
     }
 
     SLS_LOG("[DEBUG] generateCRN: maxCorrDist=%.1f step=%.1f\n", maxCorrDist, crnStep_);
+    // Each field is white noise through a separable exponential filter of
+    // 2*iD+1 taps per axis (convolve_crn_kernel), so neighbouring pixels
+    // correlate by sum(h_k h_k+1) / sum(h_k^2) along either axis.
+    auto neighbourRho = [this](float corrDist) {
+        const float corrPx = corrDist / std::max(crnStep_, 1.0f);
+        if (corrDist == 0.0f)
+        {
+            return 0.0f;
+        }
+        const int iD = static_cast<int>(3.0f * corrPx);
+        double num = 0.0;
+        double den = 0.0;
+        for (int k = -iD; k <= iD; ++k)
+        {
+            const double h = std::exp(-std::abs(k) / double(corrPx));
+            den += h * h;
+            if (k < iD)
+            {
+                num += h * std::exp(-std::abs(k + 1) / double(corrPx));
+            }
+        }
+        return static_cast<float>(num / den);
+    };
+    for (uint32_t i = 0; i < 8; ++i)
+    {
+        crnRho_[i] = neighbourRho(corrLos[i]);
+    }
+    for (uint32_t i = 0; i < 7; ++i)
+    {
+        crnRho_[8 + i] = neighbourRho(corrNlos[i]);
+        crnRho_[15 + i] = neighbourRho(corrO2i[i]);
+    }
     // All grid sizing is in PIXELS. corrDist (metres) maps to corrDist/step
     // pixels of correlation; D = 3*corr_px is the per-side filter pad; the
     // total grid is round(bound/step + 1 + 2*D) pixels per axis.
@@ -1813,16 +1845,6 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
 {
     assert(!isDead());
 
-    struct LinkParamUniforms
-    {
-        float maxX, minX, maxY, minY;
-        uint32_t nSite, nUT, nSectorPerSite;
-        uint32_t updatePL, updateAllLSPs, updateLos, updateOptionalPL;
-        int32_t nX, nY;
-        uint32_t nearestLsp;
-        uint32_t sparse;
-    };
-
     nSite_ = nSite;
     const uint32_t nSlots = slotCount(nSite, nUT);
 
@@ -1850,7 +1872,10 @@ SlsChanWgpu::calLinkParam(uint32_t nSite,
                               nX,
                               nY,
                               independentLsp_ ? 1u : 0u,
-                              sparseSlots_ ? 1u : 0u};
+                              sparseSlots_ ? 1u : 0u,
+                              0u,
+                              {}};
+    std::copy(crnRho_.begin(), crnRho_.end(), uniData.crnRho);
     wgpu::Buffer uniBuf = makeBuffer(sizeof(uniData), WGPUBufferUsage_Uniform, &uniData);
 
     // Cell buffer is one entry per (site, sector); WGSL kernel indexes it as

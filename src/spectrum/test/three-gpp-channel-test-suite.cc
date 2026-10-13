@@ -8557,6 +8557,73 @@ ThreeGppGpuSharedSiteFieldTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * The device samples its spatially consistent fields continuously.
+ *
+ * The fields are drawn on a grid of about 10 m. Reading the nearest grid point
+ * gave every terminal within one cell the same large-scale parameters, so a
+ * fine map showed blocks of the grid step that the CPU fields do not have.
+ * Terminals a metre apart must draw close but distinct parameters.
+ */
+class ThreeGppGpuContinuousFieldTest : public TestCase
+{
+  public:
+    ThreeGppGpuContinuousFieldTest()
+        : TestCase("Terminals within one grid cell draw distinct large-scale parameters")
+    {
+    }
+
+  private:
+    void DoRun() override;
+};
+
+void
+ThreeGppGpuContinuousFieldTest::DoRun()
+{
+    SparseTableFixture f(
+        CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>("InterUeSpatialConsistency",
+                                                                     BooleanValue(true)));
+    f.channel->m_gridAll = false;
+    auto site = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), false);
+    site->SetPosition(Vector(0.0, 0.0, 25.0));
+    auto siteAnt = SparseTableFixture::MakeAntenna(2, 2);
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (uint32_t u = 0; u <= 40; ++u)
+    {
+        auto term = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), true);
+        term->SetPosition(Vector(60.0 + u, 30.0, 1.5));
+        specs.push_back({site, term, siteAnt, SparseTableFixture::MakeAntenna(1, 2)});
+    }
+    std::vector<double> ds;
+    Simulator::Schedule(MilliSeconds(10), [&]() {
+        f.channel->PrepareLinks(specs);
+        f.Evaluate(specs);
+        f.channel->EnsureBatchFresh();
+        for (const auto& spec : specs)
+        {
+            auto p = f.Params(spec);
+            ds.push_back(p ? p->m_DS : -1.0);
+        }
+    });
+    Simulator::Stop(MilliSeconds(20));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_EQ(ds.size(), specs.size(), "the device did not fill the links");
+    uint32_t repeated = 0;
+    for (size_t l = 0; l < ds.size(); ++l)
+    {
+        NS_TEST_ASSERT_MSG_GT(ds[l], 0.0, "no delay spread for link " << l);
+        if (l > 0 && ds[l] == ds[l - 1])
+        {
+            ++repeated;
+        }
+    }
+    NS_TEST_EXPECT_MSG_EQ(repeated, 0, "terminals a metre apart drew the same delay spread");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * A spatially consistent random field is a realization: it is kept while it
  * covers the deployment, so a terminal walking out of the bounds does not
  * redraw the large-scale parameters of every other link. The device drew a new
@@ -11186,6 +11253,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuSubClusterDelayTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSharedSiteFieldTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuStableFieldTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuContinuousFieldTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSparseTableTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMovingTransmitterTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuLosDriftTest(), TestCase::Duration::QUICK);

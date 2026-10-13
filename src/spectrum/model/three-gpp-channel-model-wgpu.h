@@ -225,9 +225,13 @@ struct LinkParamUniforms
     int32_t nX, nY;
     uint32_t nearestLsp; ///< 1 = nearest-pixel CRN sampling (independent LSP draws)
     uint32_t sparse;     ///< 1 = the slots come from the link table (SlotDescGpu)
+    uint32_t pad0;       ///< aligns crnRho to 16 bytes, as WGSL does
+    /// Correlation of neighbouring pixels of each random field (LOS 0-7, NLOS
+    /// 8-14, O2I 15-21), which normalizes the bilinear sample.
+    float crnRho[24];
 };
 
-static_assert(sizeof(LinkParamUniforms) == 60, "LinkParamUniforms size mismatch with WGSL");
+static_assert(sizeof(LinkParamUniforms) == 160, "LinkParamUniforms size mismatch with WGSL");
 
 // Binding 9  -- sys_config (large-scale kernel)
 struct SystemLevelConfigGPU
@@ -1413,6 +1417,8 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
     // coarser step keeps the per-buffer footprint bounded for spec-sized
     // deployments. Default matches the CUDA reference (10 m).
     float crnStep_ = 10.0f;
+    /// Correlation of neighbouring pixels per random field, for the current step
+    std::array<float, 24> crnRho_{};
 
     // generateCRN cache: every per-tick call to generateCRN spends most of
     // its time inside the convolve_crn_kernel on a grid that, for any

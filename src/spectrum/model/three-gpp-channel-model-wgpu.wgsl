@@ -119,6 +119,9 @@ struct LinkParamUniforms {
                         // inter-UE consistency): bilinear mixing of 4 independent pixels
                         // would leave the marginal variance at ~0.44
     sparse: u32,        // 1 = the slots come from slot_desc (dispatch (1, ceil(nUT/256)))
+    // Correlation of neighbouring pixels per field (LOS 0-7, NLOS 8-14,
+    // O2I 15-21), packed four per vec4 (uniform arrays have a 16-byte stride).
+    crnRho: array<vec4<f32>, 6>,
 }
 
 // One slot of the link table (SlotDescGpu). ids = (site, ut, crn, seed): the
@@ -596,6 +599,29 @@ fn normalize_crn_kernel(@builtin(local_invocation_id) lid: vec3<u32>) {
 // link reads the correlated random fields.
 var<private> lsp_hash_seed: u32 = 0u;
 
+// Sample a random field at (gx, gy) pixels. The bilinear interpolant of four
+// correlated N(0,1) pixels has a variance below one between the pixels; it is
+// divided by its standard deviation, which separates per axis because the field
+// does, so the field is continuous and stays N(0,1) everywhere. Sampling the
+// nearest pixel instead left blocks of one pixel (about 10 m) in every map.
+fn crn_sample(base: u32, gx: f32, gy: f32, nx: i32, ny: i32, rhoIdx: u32) -> f32 {
+    if link_uni.nearestLsp == 1u {
+        return crn_data[base + u32(i32(round(gy)) * nx + i32(round(gx)))];
+    }
+    let rho = link_uni.crnRho[rhoIdx / 4u][rhoIdx % 4u];
+    let x0 = i32(floor(gx));       let y0 = i32(floor(gy));
+    let x1 = min(x0 + 1, nx - 1);  let y1 = min(y0 + 1, ny - 1);
+    let dx = gx - f32(x0);         let dy = gy - f32(y0);
+    let v00 = crn_data[base + u32(y0 * nx + x0)];
+    let v10 = crn_data[base + u32(y0 * nx + x1)];
+    let v01 = crn_data[base + u32(y1 * nx + x0)];
+    let v11 = crn_data[base + u32(y1 * nx + x1)];
+    let v = mix(mix(v00, v10, dx), mix(v01, v11, dx), dy);
+    let varX = (1.0 - dx) * (1.0 - dx) + dx * dx + 2.0 * dx * (1.0 - dx) * rho;
+    let varY = (1.0 - dy) * (1.0 - dy) + dy * dy + 2.0 * dy * (1.0 - dy) * rho;
+    return v / sqrt(varX * varY);
+}
+
 // Bilinear interpolation into the combined CRN buffer. `grid_idx` is
 // the index WITHIN that section's offsets table (0..nSite*8 for LOS,
 // 0..nSite*7 for NLOS/O2I); the section base added below maps it to
@@ -609,22 +635,7 @@ fn lsp_at_loc_los(grid_idx: u32, x: f32, y: f32, n_x: i32, n_y: i32) -> f32 {
     let norm_x = clamp((x - uni.minX) / (uni.maxX - uni.minX), 0.0, 1.0);
     let norm_y = clamp((y - uni.minY) / (uni.maxY - uni.minY), 0.0, 1.0);
     let gx = norm_x * f32(nx - 1);  let gy = norm_y * f32(ny - 1);
-    let x0 = i32(floor(gx));        let y0 = i32(floor(gy));
-    let x1 = min(x0 + 1, nx - 1);  let y1 = min(y0 + 1, ny - 1);
-    let dx = gx - f32(x0);          let dy = gy - f32(y0);
-    // Nearest-pixel sampling, always (2026-09-20): bilinear mixing of four
-    // pixels whose correlation is only exp(-step/corrDist) (step ~10 m on the
-    // capped grid, corrDist 12-50 m) cut the marginal LSP variance by ~15-30%
-    // (K 10-90 range 8.1 vs 9.5 dB against the CPU in the all-LOS regime; the
-    // independent-draw case lost 56%). The field is exactly N(0,1) per pixel,
-    // so the nearest pixel keeps the marginal exact and the spatial
-    // correlation at pixel resolution. (uni.nearestLsp is now redundant.)
-    return crn_data[base + u32(i32(round(gy)) * nx + i32(round(gx)))];
-    let v00 = crn_data[base + u32(y0*nx + x0)];
-    let v10 = crn_data[base + u32(y0*nx + x1)];
-    let v01 = crn_data[base + u32(y1*nx + x0)];
-    let v11 = crn_data[base + u32(y1*nx + x1)];
-    return mix(mix(v00, v10, dx), mix(v01, v11, dx), dy);
+    return crn_sample(base, gx, gy, nx, ny, grid_idx % 8u);
 }
 
 fn lsp_at_loc_nlos(grid_idx: u32, x: f32, y: f32, n_x: i32, n_y: i32) -> f32 {
@@ -636,20 +647,7 @@ fn lsp_at_loc_nlos(grid_idx: u32, x: f32, y: f32, n_x: i32, n_y: i32) -> f32 {
     let norm_x = clamp((x - uni.minX) / (uni.maxX - uni.minX), 0.0, 1.0);
     let norm_y = clamp((y - uni.minY) / (uni.maxY - uni.minY), 0.0, 1.0);
     let gx = norm_x * f32(nx - 1); let gy = norm_y * f32(ny - 1);
-    let x0 = i32(floor(gx)); let y0 = i32(floor(gy));
-    let x1 = min(x0+1, nx-1); let y1 = min(y0+1, ny-1);
-    let dx = gx - f32(x0); let dy = gy - f32(y0);
-    // Nearest-pixel sampling, always (2026-09-20): bilinear mixing of four
-    // pixels whose correlation is only exp(-step/corrDist) (step ~10 m on the
-    // capped grid, corrDist 12-50 m) cut the marginal LSP variance by ~15-30%
-    // (K 10-90 range 8.1 vs 9.5 dB against the CPU in the all-LOS regime; the
-    // independent-draw case lost 56%). The field is exactly N(0,1) per pixel,
-    // so the nearest pixel keeps the marginal exact and the spatial
-    // correlation at pixel resolution. (uni.nearestLsp is now redundant.)
-    return crn_data[base + u32(i32(round(gy)) * nx + i32(round(gx)))];
-    let v00 = crn_data[base + u32(y0*nx+x0)]; let v10 = crn_data[base + u32(y0*nx+x1)];
-    let v01 = crn_data[base + u32(y1*nx+x0)]; let v11 = crn_data[base + u32(y1*nx+x1)];
-    return mix(mix(v00, v10, dx), mix(v01, v11, dx), dy);
+    return crn_sample(base, gx, gy, nx, ny, 8u + grid_idx % 7u);
 }
 
 fn lsp_at_loc_o2i(grid_idx: u32, x: f32, y: f32, n_x: i32, n_y: i32) -> f32 {
@@ -661,20 +659,7 @@ fn lsp_at_loc_o2i(grid_idx: u32, x: f32, y: f32, n_x: i32, n_y: i32) -> f32 {
     let norm_x = clamp((x - uni.minX) / (uni.maxX - uni.minX), 0.0, 1.0);
     let norm_y = clamp((y - uni.minY) / (uni.maxY - uni.minY), 0.0, 1.0);
     let gx = norm_x * f32(nx - 1); let gy = norm_y * f32(ny - 1);
-    let x0 = i32(floor(gx)); let y0 = i32(floor(gy));
-    let x1 = min(x0+1, nx-1); let y1 = min(y0+1, ny-1);
-    let dx = gx - f32(x0); let dy = gy - f32(y0);
-    // Nearest-pixel sampling, always (2026-09-20): bilinear mixing of four
-    // pixels whose correlation is only exp(-step/corrDist) (step ~10 m on the
-    // capped grid, corrDist 12-50 m) cut the marginal LSP variance by ~15-30%
-    // (K 10-90 range 8.1 vs 9.5 dB against the CPU in the all-LOS regime; the
-    // independent-draw case lost 56%). The field is exactly N(0,1) per pixel,
-    // so the nearest pixel keeps the marginal exact and the spatial
-    // correlation at pixel resolution. (uni.nearestLsp is now redundant.)
-    return crn_data[base + u32(i32(round(gy)) * nx + i32(round(gx)))];
-    let v00 = crn_data[base + u32(y0*nx+x0)]; let v10 = crn_data[base + u32(y0*nx+x1)];
-    let v01 = crn_data[base + u32(y1*nx+x0)]; let v11 = crn_data[base + u32(y1*nx+x1)];
-    return mix(mix(v00, v10, dx), mix(v01, v11, dx), dy);
+    return crn_sample(base, gx, gy, nx, ny, 15u + grid_idx % 7u);
 }
 
 // -- calLinkParamKernel -----------------------------------------------------
