@@ -3805,7 +3805,7 @@ ThreeGppChannelModelWgpuMezzanine::BuildWorkspaceFromDescriptors(
         return insIt->second;
     };
 
-    auto appendPanelConfig = [&](PanelInfo& p) {
+    auto makeCfg = [](const PanelInfo& p) {
         AntPanelConfigGPU cfg{};
         cfg.nAnt = p.nAnt;
         cfg.antModel = p.antModel;
@@ -3819,8 +3819,6 @@ ThreeGppChannelModelWgpuMezzanine::BuildWorkspaceFromDescriptors(
         }
         cfg.antPolarAngles[0] = p.polarAnglesDeg[0];
         cfg.antPolarAngles[1] = p.polarAnglesDeg[1];
-        cfg.thetaOffset = static_cast<uint32_t>(antThetaFlat.size());
-        cfg.phiOffset = static_cast<uint32_t>(antPhiFlat.size());
         // Panel bearing (alpha) in degrees: the kernels rotate the azimuth
         // into the panel's local frame before the directional pattern
         // lookup. Without it all three sectors of a site evaluated the
@@ -3837,11 +3835,48 @@ ThreeGppChannelModelWgpuMezzanine::BuildWorkspaceFromDescriptors(
         // rendered with their own parameters instead of OUTDOOR's.
         cfg.gMax = p.gMax;
         cfg.aMaxCombined = p.aMaxCombined;
+        return cfg;
+    };
 
+    auto appendPanelConfig = [&](PanelInfo& p) {
+        AntPanelConfigGPU cfg = makeCfg(p);
+        cfg.thetaOffset = static_cast<uint32_t>(antThetaFlat.size());
+        cfg.phiOffset = static_cast<uint32_t>(antPhiFlat.size());
         p.panelIdx = static_cast<uint32_t>(antCfgs.size());
         antThetaFlat.insert(antThetaFlat.end(), p.thetaDeg.begin(), p.thetaDeg.end());
         antPhiFlat.insert(antPhiFlat.end(), p.phiDeg.begin(), p.phiDeg.end());
         antCfgs.push_back(cfg);
+    };
+
+    // A config is shared only by panels the kernels cannot tell apart: the
+    // element count alone also matches a 1x1 isotropic terminal against a 1x1
+    // directional site, which then took the site's pattern.
+    auto findPanelConfig = [&](const PanelInfo& p) -> int {
+        const AntPanelConfigGPU want = makeCfg(p);
+        for (size_t ci = 0; ci < antCfgs.size(); ++ci)
+        {
+            const AntPanelConfigGPU& c = antCfgs[ci];
+            if (c.nAnt != want.nAnt || c.antModel != want.antModel ||
+                !std::equal(std::begin(c.antSize), std::end(c.antSize), std::begin(want.antSize)) ||
+                !std::equal(std::begin(c.antSpacing),
+                            std::end(c.antSpacing),
+                            std::begin(want.antSpacing)) ||
+                !std::equal(std::begin(c.antPolarAngles),
+                            std::end(c.antPolarAngles),
+                            std::begin(want.antPolarAngles)) ||
+                std::abs(c.bearingDeg - want.bearingDeg) >= 0.01f ||
+                std::abs(c.downtiltDeg - want.downtiltDeg) >= 0.01f || c.gMax != want.gMax ||
+                c.aMaxCombined != want.aMaxCombined ||
+                !std::equal(p.thetaDeg.begin(),
+                            p.thetaDeg.end(),
+                            antThetaFlat.begin() + c.thetaOffset) ||
+                !std::equal(p.phiDeg.begin(), p.phiDeg.end(), antPhiFlat.begin() + c.phiOffset))
+            {
+                continue;
+            }
+            return static_cast<int>(ci);
+        }
+        return -1;
     };
 
     auto buildPanelInfo = [&](uint32_t antennaId, bool isBsSide) -> const PanelInfo& {
@@ -3947,22 +3982,10 @@ ThreeGppChannelModelWgpuMezzanine::BuildWorkspaceFromDescriptors(
             }
             else if (p.nAnt == globalBsAnt)
             {
-                // Same geometry as the reference, but panels may differ in
-                // BEARING (three sectors per site) -- and the bearing drives
-                // the directional-pattern rotation. Reuse a config only when
-                // both geometry and bearing match; otherwise append a new
-                // panel slot (same nAnt keeps it in the same bucket).
-                const float myBearing = p.panelOrientation[0] * 180.0f / static_cast<float>(M_PI);
-                int found = -1;
-                for (size_t ci = 0; ci < antCfgs.size(); ++ci)
-                {
-                    if (antCfgs[ci].nAnt == p.nAnt &&
-                        std::abs(antCfgs[ci].bearingDeg - myBearing) < 0.01f)
-                    {
-                        found = static_cast<int>(ci);
-                        break;
-                    }
-                }
+                // Same element count as the reference, but the sectors of a
+                // site differ in bearing; a new panel slot keeps the same nAnt,
+                // so it stays in the same bucket.
+                const int found = findPanelConfig(p);
                 if (found >= 0)
                 {
                     p.panelIdx = static_cast<uint32_t>(found);
@@ -3993,22 +4016,7 @@ ThreeGppChannelModelWgpuMezzanine::BuildWorkspaceFromDescriptors(
             }
             else
             {
-                // A receiving base station brings a sectored panel whose bearing
-                // and downtilt rotate its pattern, so share a config only with
-                // the same geometry and orientation.
-                const float myBearing = p.panelOrientation[0] * 180.0f / static_cast<float>(M_PI);
-                const float myTilt = p.panelOrientation[1] * 180.0f / static_cast<float>(M_PI);
-                int found = -1;
-                for (size_t ci = 0; ci < antCfgs.size(); ++ci)
-                {
-                    if (antCfgs[ci].nAnt == p.nAnt &&
-                        std::abs(antCfgs[ci].bearingDeg - myBearing) < 0.01f &&
-                        std::abs(antCfgs[ci].downtiltDeg - myTilt) < 0.01f)
-                    {
-                        found = static_cast<int>(ci);
-                        break;
-                    }
-                }
+                const int found = findPanelConfig(p);
                 if (found >= 0)
                 {
                     p.panelIdx = static_cast<uint32_t>(found);

@@ -3894,6 +3894,109 @@ ThreeGppGpuElementPatternTest::DoRun()
     CheckPattern("Indoor");
 }
 
+/**
+ * @ingroup spectrum-tests
+ *
+ * A terminal panel must keep its own element when it has the element count of
+ * a site panel.
+ *
+ * Panels of one batch share a device config when the kernels cannot tell
+ * them apart. Matching on the element count and the bearing alone gave every
+ * single-element isotropic terminal after the first the config of a
+ * single-element directional site, so the terminals took the site's pattern.
+ * A site facing +x then serves the terminals in front of it about as weakly as
+ * those behind it, the two patterns cancelling, where the isotropic terminals
+ * must see the site's front-to-back ratio.
+ */
+class ThreeGppGpuMixedElementTest : public TestCase
+{
+  public:
+    ThreeGppGpuMixedElementTest()
+        : TestCase("Isotropic terminals keep their element next to a directional site")
+    {
+    }
+
+  private:
+    void DoRun() override;
+};
+
+void
+ThreeGppGpuMixedElementTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto mez = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    mez->SetAttribute("Frequency", DoubleValue(4e9));
+    mez->SetAttribute("Scenario", StringValue("UMa"));
+    mez->SetAttribute("ChannelConditionModel",
+                      PointerValue(CreateObject<ThreeGppUmaChannelConditionModel>()));
+    PhasedArrayModel::ComplexVector one(1);
+    one[0] = 1.0;
+    auto site = CreateObject<Node>();
+    auto siteMob = CreateObject<ConstantPositionMobilityModel>();
+    siteMob->SetPosition(Vector(0, 0, 25));
+    site->AggregateObject(siteMob);
+    auto siteAnt = CreateObjectWithAttributes<UniformPlanarArray>(
+        "NumRows",
+        UintegerValue(1),
+        "NumColumns",
+        UintegerValue(1),
+        "AntennaElement",
+        PointerValue(CreateObject<ThreeGppAntennaModel>()));
+    siteAnt->SetBeamformingVector(one);
+
+    const int perSide = 40;
+    std::vector<ThreeGppChannelModelWgpuMezzanine::UncachedBatchLink> links;
+    for (int side : {1, -1})
+    {
+        for (int k = 0; k < perSide; ++k)
+        {
+            auto ue = CreateObject<Node>();
+            auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(side * 200.0, -195.0 + 10.0 * k, 1.5));
+            ue->AggregateObject(ueMob);
+            auto ueAnt = CreateObjectWithAttributes<UniformPlanarArray>(
+                "NumRows",
+                UintegerValue(1),
+                "NumColumns",
+                UintegerValue(1),
+                "AntennaElement",
+                PointerValue(CreateObject<IsotropicAntennaModel>()));
+            ueAnt->SetBeamformingVector(one);
+            links.push_back({siteMob, ueMob, siteAnt, ueAnt});
+        }
+    }
+    SpectrumValue5MhzFactory sf;
+    uint32_t numRb = 0;
+    const auto perRb =
+        mez->ComputeUncachedBatchPerRb(links, sf.CreateTxPowerSpectralDensity(0.1, 1), numRb);
+    if (perRb.empty())
+    {
+        Simulator::Destroy();
+        return; // no GPU back-end
+    }
+    double front = 0;
+    double back = 0;
+    for (size_t l = 0; l < links.size(); ++l)
+    {
+        for (uint32_t rb = 0; rb < numRb; ++rb)
+        {
+            (l < static_cast<size_t>(perSide) ? front : back) += perRb[l * numRb + rb];
+        }
+    }
+    // The channel gain is normalized: an isotropic terminal in front of the
+    // site sees the site element's gain, and a terminal taking the site's
+    // pattern loses it again to its own back lobe.
+    NS_TEST_EXPECT_MSG_GT(10 * std::log10(front / (perSide * numRb)),
+                          0.0,
+                          "the terminals in front of the site lost the site's element gain");
+    NS_TEST_EXPECT_MSG_GT(10 * std::log10(front / back),
+                          10.0,
+                          "the terminals in front of the site are not served better than those "
+                          "behind it");
+    Simulator::Destroy();
+}
+
 #endif // NS3_3GPP_GPU
 
 /**
@@ -11067,6 +11170,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppLongTermCacheRefillTest(), TestCase::Duration::QUICK);
 #ifdef NS3_3GPP_GPU
     AddTestCase(new ThreeGppGpuElementPatternTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuMixedElementTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuReverseLinkTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuDeliveredPowerTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuRbLayoutTest(), TestCase::Duration::QUICK);
