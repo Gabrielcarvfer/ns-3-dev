@@ -8781,6 +8781,80 @@ ThreeGppGpuSmallScaleFieldTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * A refresh that keeps every realization draws nothing on the device, however
+ * many slots of the grid no link uses.
+ *
+ * The device grid has a slot per site and terminal, and only some of them
+ * carry a link. The slots no link used were drawn afresh at every refresh;
+ * nothing reads them, and with the spatial fields each draw costs thousands of
+ * field samples, which made every refresh a third slower.
+ */
+class ThreeGppGpuUnusedSlotTest : public TestCase
+{
+  public:
+    ThreeGppGpuUnusedSlotTest()
+        : TestCase("A refresh does not draw the grid slots no link uses")
+    {
+    }
+
+  private:
+    void DoRun() override;
+};
+
+void
+ThreeGppGpuUnusedSlotTest::DoRun()
+{
+    SparseTableFixture f(
+        CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>("InterUeSpatialConsistency",
+                                                                     BooleanValue(true)));
+    f.channel->m_gridAll = true;
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    std::vector<Ptr<MobilityModel>> sites;
+    for (uint32_t s = 0; s < 2; ++s)
+    {
+        auto site =
+            SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), false);
+        site->SetPosition(Vector(400.0 * s, 0.0, 25.0));
+        sites.push_back(site);
+    }
+    auto siteAnt = SparseTableFixture::MakeAntenna(2, 2);
+    // Each terminal is linked to one site only, so half of the grid is unused.
+    for (uint32_t u = 0; u < 6; ++u)
+    {
+        auto term = SparseTableFixture::Attach(CreateObject<ConstantVelocityMobilityModel>(), true);
+        term->SetPosition(Vector(50.0 + 60.0 * u, 30.0, 1.5));
+        DynamicCast<ConstantVelocityMobilityModel>(term)->SetVelocity(Vector(1.0, 0.0, 0.0));
+        specs.push_back({sites[u % 2], term, siteAnt, SparseTableFixture::MakeAntenna(1, 2)});
+    }
+    std::vector<uint32_t> draws;
+    Time lastGen = Seconds(-1);
+    Simulator::Schedule(MilliSeconds(10), [&]() { f.channel->PrepareLinks(specs); });
+    for (uint32_t ms = 10; ms <= 350; ms += 10)
+    {
+        Simulator::Schedule(MilliSeconds(ms) + MicroSeconds(1), [&]() {
+            f.Evaluate(specs);
+            f.channel->EnsureBatchFresh();
+            if (f.channel->m_rayGridGen != lastGen)
+            {
+                lastGen = f.channel->m_rayGridGen;
+                draws.push_back(f.channel->m_lastClusterDraws);
+            }
+        });
+    }
+    Simulator::Stop(MilliSeconds(360));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_GT(draws.size(), 1, "no refresh ran after the first draw");
+    for (size_t r = 1; r < draws.size(); ++r)
+    {
+        NS_TEST_EXPECT_MSG_EQ(draws[r], 0, "refresh " << r << " drew slots afresh");
+    }
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * A spatially consistent random field is a realization: it is kept while it
  * covers the deployment, so a terminal walking out of the bounds does not
  * redraw the large-scale parameters of every other link. The device drew a new
@@ -11413,6 +11487,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuContinuousFieldTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuFieldExtentTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSmallScaleFieldTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuUnusedSlotTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSparseTableTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMovingTransmitterTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuLosDriftTest(), TestCase::Duration::QUICK);

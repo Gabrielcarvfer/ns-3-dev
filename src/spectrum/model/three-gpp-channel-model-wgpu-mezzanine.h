@@ -33,6 +33,7 @@ class ThreeGppGpuStableFieldTest;        // reads the grid stamp
 class ThreeGppGpuContinuousFieldTest;    // reads the drawn parameters
 class ThreeGppGpuFieldExtentTest;        // reads the drawn parameters
 class ThreeGppGpuSmallScaleFieldTest;    // reads the drawn parameters
+class ThreeGppGpuUnusedSlotTest;         // reads the draw count
 struct SparseTableFixture;               // switches the sparse link table on
 class ThreeGppGpuMovingTransmitterTest;  // switches the sparse link table on
 class ThreeGppGpuLosDriftTest;           // drifts a LOS link against the host
@@ -1117,6 +1118,8 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     /// MEZ_GRID_ALL: links from a transmitting terminal ride the device too,
     /// on a sparse link table (otherwise they take the host path).
     bool m_gridAll{false};
+    /// Slots the last refresh drew afresh on the device (neither kept nor unused)
+    uint32_t m_lastClusterDraws{0};
     /// Region the random fields cover at least (minX, maxX, minY, maxY), if set
     std::optional<std::array<double, 4>> m_fieldExtent;
     /// CUDA data plane (MEZ_BACKEND=aerial with MEZ_CUDA_PLANE=1, the
@@ -1865,6 +1868,7 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     friend class ::ThreeGppGpuContinuousFieldTest;
     friend class ::ThreeGppGpuFieldExtentTest;
     friend class ::ThreeGppGpuSmallScaleFieldTest;
+    friend class ::ThreeGppGpuUnusedSlotTest;
     friend struct ::SparseTableFixture;
     friend class ::ThreeGppGpuMovingTransmitterTest;
     friend class ::ThreeGppGpuLosDriftTest;

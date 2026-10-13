@@ -5553,6 +5553,28 @@ ThreeGppChannelModelWgpuMezzanine::RunClusterPipeline(RefreshWorkspace& ws)
                          scMoved);
         }
     }
+    // A slot no link uses is never read: leave it alone rather than drawing it
+    // afresh at every refresh, which with the spatial fields costs thousands
+    // of field samples per slot.
+    {
+        std::vector<bool> used(ws.nSlots, false);
+        for (const auto& ctx : runtimeLinks)
+        {
+            if (ctx.lspReadIdx < ws.nSlots)
+            {
+                used[ctx.lspReadIdx] = true;
+            }
+        }
+        for (uint32_t i = 0; i < ws.nSlots; ++i)
+        {
+            if (!used[i])
+            {
+                scSkipMask[i] = 3u;
+            }
+        }
+    }
+    m_lastClusterDraws =
+        static_cast<uint32_t>(std::count(scSkipMask.begin(), scSkipMask.end(), 0u));
     gpu->uploadClusterSkipMask(scSkipMask);
     ws.scSkipMask = std::move(scSkipMask);
 
