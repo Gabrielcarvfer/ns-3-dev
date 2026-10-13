@@ -159,6 +159,9 @@ struct alignas(16) UtParamSS
     float antPanelOrientation[3]; // [theta_tilt, phi_tilt, zeta_offset]
     float velocity[3];
     uint32_t _pad0;
+    float scX;      ///< terminal x (m), where the small-scale fields are sampled
+    float scY;      ///< terminal y (m)
+    uint32_t _pad1; ///< padding
 };
 
 static_assert(sizeof(UtParamSS) == 48, "UtParamSS must be 48 bytes to match WGSL stride");
@@ -635,6 +638,21 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
      * kernel samples the nearest CRN pixel instead of interpolating.
      * @param v true for independent draws
      */
+    /**
+     * Draw the cluster and ray variables of new realizations from spatially
+     * correlated fields sampled at the terminal (TR 38.901 Sec. 7.6.3.1),
+     * instead of a stream per link.
+     * @param on whether the fields are used
+     * @param corrLos correlation distance of LOS links (m)
+     * @param corrNlos correlation distance of NLOS links (m)
+     * @param corrO2i correlation distance of O2I links (m)
+     */
+    void setSmallScaleFields(bool on, float corrLos, float corrNlos, float corrO2i)
+    {
+        smallScaleFields_ = on;
+        smallScaleCorr_ = {corrLos, corrNlos, corrO2i};
+    }
+
     void setIndependentLsp(bool v)
     {
         independentLsp_ = v;
@@ -1739,6 +1757,8 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
     wgpu::Buffer dhSlabStagingBuf_;        ///< on-demand slab readback staging
     wgpu::Buffer dhProbeStagingBuf_;       ///< 256 B sentinel probe staging
     wgpu::Buffer dhLtCacheBuf_;            ///< persistent GPU long-term cache (M4)
+    bool smallScaleFields_{false};         ///< cluster/ray draws from spatial fields
+    std::array<float, 3> smallScaleCorr_{0, 0, 0}; ///< their LOS/NLOS/O2I correlation (m)
     bool independentLsp_{false};           ///< nearest-pixel CRN sampling flag
     wgpu::Buffer ltStagingBuf_;            ///< staging for the per-wave LT slot uploads
     uint64_t ltStagingCap_{0};             ///< bytes allocated for ltStagingBuf_

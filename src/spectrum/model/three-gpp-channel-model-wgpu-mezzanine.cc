@@ -4119,6 +4119,8 @@ ThreeGppChannelModelWgpuMezzanine::BuildWorkspaceFromDescriptors(
         utSs.velocity[1] = static_cast<float>(vel.y);
         utSs.velocity[2] = static_cast<float>(vel.z);
         utSs._pad0 = 0;
+        utSs.scX = static_cast<float>(ni.pos.x);
+        utSs.scY = static_cast<float>(ni.pos.y);
 
         UtRec rec;
         rec.nodeId = nodeId;
@@ -5067,6 +5069,11 @@ ThreeGppChannelModelWgpuMezzanine::RunLspPipeline(RefreshWorkspace& ws)
     // random fields. A zero correlation distance makes the CRN fill kernel skip
     // the smoothing, so every grid pixel (>= 1 m) carries an independent draw.
     gpu->setIndependentLsp(!m_channelConditionModel->IsInterUeSpatialConsistencyEnabled());
+    gpu->setSmallScaleFields(
+        m_channelConditionModel->IsInterUeSpatialConsistencyEnabled(),
+        static_cast<float>(GetClusterCorrelationDistance(ChannelCondition::LOS, false)),
+        static_cast<float>(GetClusterCorrelationDistance(ChannelCondition::NLOS, false)),
+        static_cast<float>(GetClusterCorrelationDistance(ChannelCondition::NLOS, true)));
     if (!m_channelConditionModel->IsInterUeSpatialConsistencyEnabled())
     {
         std::fill(std::begin(corrLos), std::end(corrLos), 0.0f);

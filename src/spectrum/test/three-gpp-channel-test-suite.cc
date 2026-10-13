@@ -8701,6 +8701,86 @@ ThreeGppGpuFieldExtentTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * With inter-UE spatial consistency the device draws the cluster and ray
+ * variables of nearby terminals from the same fields.
+ *
+ * TR 38.901 Sec. 7.6.3.1 correlates the cluster and ray variables of a site's
+ * links over a few tens of metres, as the CPU model does. The device drew them
+ * from a random stream per link, so terminals a metre apart got independent
+ * clusters and a fine map looked grainy where the CPU map was smooth.
+ */
+class ThreeGppGpuSmallScaleFieldTest : public TestCase
+{
+  public:
+    ThreeGppGpuSmallScaleFieldTest()
+        : TestCase("Terminals a metre apart draw nearly the same clusters")
+    {
+    }
+
+  private:
+    void DoRun() override;
+};
+
+void
+ThreeGppGpuSmallScaleFieldTest::DoRun()
+{
+    SparseTableFixture f(
+        CreateObjectWithAttributes<NeverLosChannelConditionModel>("InterUeSpatialConsistency",
+                                                                  BooleanValue(true)));
+    f.channel->m_gridAll = false;
+    auto site = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), false);
+    site->SetPosition(Vector(0.0, 0.0, 25.0));
+    auto siteAnt = SparseTableFixture::MakeAntenna(2, 2);
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (const Vector& pos :
+         {Vector(100.0, 50.0, 1.5), Vector(101.0, 50.0, 1.5), Vector(-200.0, -150.0, 1.5)})
+    {
+        auto term = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), true);
+        term->SetPosition(pos);
+        specs.push_back({site, term, siteAnt, SparseTableFixture::MakeAntenna(1, 2)});
+    }
+    std::vector<std::vector<double>> delays;
+    Simulator::Schedule(MilliSeconds(10), [&]() {
+        f.channel->PrepareLinks(specs);
+        f.Evaluate(specs);
+        f.channel->EnsureBatchFresh();
+        for (const auto& spec : specs)
+        {
+            auto p = f.Params(spec);
+            delays.push_back(p ? std::vector<double>(p->m_delay.begin(), p->m_delay.end())
+                               : std::vector<double>{});
+        }
+    });
+    Simulator::Stop(MilliSeconds(20));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_EQ(delays.size(), specs.size(), "the device did not fill the links");
+    // Mean gap between the cluster delays of two links, over their mean delay.
+    auto gap = [&](size_t a, size_t b) {
+        const size_t n = std::min(delays[a].size(), delays[b].size());
+        double diff = 0;
+        double scale = 0;
+        for (size_t c = 0; c < n; ++c)
+        {
+            diff += std::abs(delays[a][c] - delays[b][c]);
+            scale += 0.5 * (delays[a][c] + delays[b][c]);
+        }
+        return scale > 0 ? diff / scale : 1.0;
+    };
+    NS_TEST_ASSERT_MSG_GT(delays[0].size(), 1, "no clusters drawn");
+    const double nearGap = gap(0, 1);
+    const double farGap = gap(0, 2);
+    NS_TEST_EXPECT_MSG_LT(nearGap,
+                          0.1,
+                          "terminals a metre apart drew unrelated cluster delays (gap "
+                              << nearGap << ", far pair " << farGap << ")");
+    NS_TEST_EXPECT_MSG_GT(farGap, 0.2, "terminals 300 m apart drew the same cluster delays");
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * A spatially consistent random field is a realization: it is kept while it
  * covers the deployment, so a terminal walking out of the bounds does not
  * redraw the large-scale parameters of every other link. The device drew a new
@@ -11332,6 +11412,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuStableFieldTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuContinuousFieldTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuFieldExtentTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuSmallScaleFieldTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSparseTableTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMovingTransmitterTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuLosDriftTest(), TestCase::Duration::QUICK);

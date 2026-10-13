@@ -32,6 +32,7 @@ class ThreeGppGpuSharedSiteFieldTest;    // switches the sparse link table off
 class ThreeGppGpuStableFieldTest;        // reads the grid stamp
 class ThreeGppGpuContinuousFieldTest;    // reads the drawn parameters
 class ThreeGppGpuFieldExtentTest;        // reads the drawn parameters
+class ThreeGppGpuSmallScaleFieldTest;    // reads the drawn parameters
 struct SparseTableFixture;               // switches the sparse link table on
 class ThreeGppGpuMovingTransmitterTest;  // switches the sparse link table on
 class ThreeGppGpuLosDriftTest;           // drifts a LOS link against the host
@@ -1863,6 +1864,7 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     friend class ::ThreeGppGpuStableFieldTest;
     friend class ::ThreeGppGpuContinuousFieldTest;
     friend class ::ThreeGppGpuFieldExtentTest;
+    friend class ::ThreeGppGpuSmallScaleFieldTest;
     friend struct ::SparseTableFixture;
     friend class ::ThreeGppGpuMovingTransmitterTest;
     friend class ::ThreeGppGpuLosDriftTest;

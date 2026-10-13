@@ -2184,6 +2184,9 @@ SlsChanWgpu::calClusterRay(uint32_t nSite, uint32_t nUT, float nowSec)
         uint32_t nSite, nUT, nActiveLinks;
         float refTime, cfr_norm;
         uint32_t _p0, _p1, _p2;
+        uint32_t scActive, scSeed;
+        float scCorr[3];
+        uint32_t _p3, _p4, _p5;
     };
 
     // The last word tells the kernel to take each slot's terminal from the
@@ -2195,7 +2198,13 @@ SlsChanWgpu::calClusterRay(uint32_t nSite, uint32_t nUT, float nowSec)
                1.0f,
                0,
                0,
-               sparseSlots_ ? 1u : 0u};
+               sparseSlots_ ? 1u : 0u,
+               smallScaleFields_ ? 1u : 0u,
+               seed_,
+               {smallScaleCorr_[0], smallScaleCorr_[1], smallScaleCorr_[2]},
+               0,
+               0,
+               0};
     if (!ssDispatchBuf_)
     {
         dropBuffer(ssDispatchBuf_);

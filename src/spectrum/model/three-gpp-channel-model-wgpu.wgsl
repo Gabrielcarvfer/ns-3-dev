@@ -1061,8 +1061,8 @@ struct SspUtParam {
     antPanelOrientation : array<f32, 3>,
     velocity            : array<f32, 3>,
     _pad0               : u32,
-    _pad1               : u32,
-    _pad2               : u32,
+    scX                 : f32,            // terminal x (m), for the small-scale fields
+    scY                 : f32,            // terminal y (m)
     _pad3               : u32,
 }
 
@@ -1158,7 +1158,25 @@ struct DispatchUniforms {
 @group(1) @binding(2) var<storage, read>       cray_buf_cmn     : SsCmnParams;
 @group(1) @binding(3) var<storage, read_write> cray_buf_cluster : array<ClusterParams>;
 @group(1) @binding(4) var<storage, read_write> cray_buf_rng     : array<RngState>;
-@group(1) @binding(5) var<uniform>             cray_disp        : DispatchUniforms;
+// DispatchUniforms plus the small-scale fields of TR 38.901 Sec. 7.6.3.1,
+// read by cal_cluster_ray_kernel only.
+struct ClusterDispatchUniforms {
+    nSite        : u32,
+    nUT          : u32,
+    nActiveLinks : u32,
+    refTime      : f32,
+    cfr_norm     : f32,
+    cirNormDelayRegionBase : u32,
+    cirNtapsRegionBase     : u32,
+    sparseSlots  : u32,
+    scActive     : u32,           // 1 = cluster/ray draws from spatial fields
+    scSeed       : u32,           // run seed of the fields
+    scCorrLos    : f32,           // correlation distance (m), LOS
+    scCorrNlos   : f32,           // NLOS
+    scCorrO2i    : f32,           // O2I
+    _p3 : u32, _p4 : u32, _p5 : u32,
+}
+@group(1) @binding(5) var<uniform>             cray_disp        : ClusterDispatchUniforms;
 // Combined cluster-ray output buffer. Packs 6 logically-separate
 // f32 arrays (xpr, randomPhases, phi_nm_AoA/AoD, theta_nm_ZOA/ZOD)
 // into a single binding so the cal_cluster_ray_kernel fits Dawn-D3D12's
@@ -1291,13 +1309,117 @@ struct CirCmn {
 // ---------------------------------------------------------------------------
 
 
+// ---------------------------------------------------------------------------
+// Spatially consistent small-scale draws (TR 38.901 Sec. 7.6.3.1).
+//
+// With inter-UE spatial consistency the cluster and ray variables of a link
+// are drawn from per-site fields sampled at the terminal position, so nearby
+// terminals of a site see correlated realizations. Each draw of the cluster
+// kernel samples its own field, keyed by the site, the condition and the draw
+// index. A field is the CPU construction (SpatialGaussianField): five Gaussian
+// kernels over 6x6 windows of hashed N(0,1) cells, weighted to fit the
+// exponential correlation exp(-d / corrDist), so every sample is N(0,1). The
+// window weights depend only on the position and the correlation distance,
+// so they are computed once per link and reused by every draw.
+// ---------------------------------------------------------------------------
+const SC_SCALES = 5u;
+const SC_CELLS  = 6u;
+const SC_WIDTH  = array<f32, 5>(0.0153703, 0.0765684, 0.2429810, 0.6088690, 1.2953600);
+const SC_WEIGHT = array<f32, 5>(0.0362651, 0.1118550, 0.2667510, 0.3906800, 0.1944489);
+
+var<private> sc_active : u32;
+var<private> sc_key    : u32;
+var<private> sc_ctr    : u32;
+var<private> sc_ix     : array<i32, 5>;
+var<private> sc_iy     : array<i32, 5>;
+var<private> sc_gain   : array<f32, 5>;
+var<private> sc_wx     : array<f32, 30>;
+var<private> sc_wy     : array<f32, 30>;
+
+fn sc_hash(v: u32) -> u32 {
+    var x = v;
+    x ^= x >> 16u; x *= 0x7feb352du;
+    x ^= x >> 15u; x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+// N(0,1) cell from the standardized sum of four 16-bit chunks (Irwin-Hall).
+fn sc_cell(prefix: u32, ix: i32, iy: i32) -> f32 {
+    let h1 = sc_hash(prefix ^ sc_hash(bitcast<u32>(ix) ^ sc_hash(bitcast<u32>(iy) + 0x9e3779b9u)));
+    let h2 = sc_hash(h1 ^ 0x85ebca6bu);
+    let sum = f32(h1 & 0xffffu) + f32(h1 >> 16u) + f32(h2 & 0xffffu) + f32(h2 >> 16u);
+    return (sum - 131070.0) * (1.0 / 37837.2267);
+}
+
+fn sc_setup(x: f32, y: f32, corrDist: f32, key: u32) {
+    sc_active = 1u;
+    sc_key = key;
+    sc_ctr = 0u;
+    for (var s = 0u; s < SC_SCALES; s++) {
+        let width = SC_WIDTH[s] * corrDist;
+        sc_ix[s] = i32(floor(x / width)) - 2;
+        sc_iy[s] = i32(floor(y / width)) - 2;
+        let inv = 1.0 / (2.0 * width * width);
+        var sx = 0.0;
+        var sy = 0.0;
+        for (var k = 0u; k < SC_CELLS; k++) {
+            let dx = f32(sc_ix[s] + i32(k)) * width - x;
+            let dy = f32(sc_iy[s] + i32(k)) * width - y;
+            let wx = exp(-dx * dx * inv);
+            let wy = exp(-dy * dy * inv);
+            sc_wx[s * SC_CELLS + k] = wx;
+            sc_wy[s * SC_CELLS + k] = wy;
+            sx += wx * wx;
+            sy += wy * wy;
+        }
+        sc_gain[s] = sqrt(SC_WEIGHT[s] / (sx * sy));
+    }
+}
+
+fn sc_normal() -> f32 {
+    let draw = sc_hash(sc_key ^ sc_hash(sc_ctr + 0x632be5abu));
+    sc_ctr += 1u;
+    var acc = 0.0;
+    for (var s = 0u; s < SC_SCALES; s++) {
+        let prefix = sc_hash(draw ^ (0xa24baed4u * (s + 1u)));
+        var scaleAcc = 0.0;
+        for (var j = 0u; j < SC_CELLS; j++) {
+            var rowAcc = 0.0;
+            for (var i = 0u; i < SC_CELLS; i++) {
+                rowAcc += sc_wx[s * SC_CELLS + i] *
+                          sc_cell(prefix, sc_ix[s] + i32(i), sc_iy[s] + i32(j));
+            }
+            scaleAcc += sc_wy[s * SC_CELLS + j] * rowAcc;
+        }
+        acc += sc_gain[s] * scaleAcc;
+    }
+    return acc;
+}
+
+// Standard normal CDF (Abramowitz-Stegun 7.1.26, |error| < 1.5e-7): the
+// probability integral transform of a field sample is a correlated uniform.
+fn sc_phi(z: f32) -> f32 {
+    let x = abs(z) * 0.70710678;
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let erf = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t
+                      - 0.284496736) * t + 0.254829592) * t * exp(-x * x);
+    return 0.5 * (1.0 + select(-erf, erf, z >= 0.0));
+}
+
 fn rng_uniform(s: ptr<function, RngState>) -> f32 {
+    if sc_active == 1u {
+        return clamp(sc_phi(sc_normal()), 1e-7, 1.0 - 1e-7);
+    }
     // [0, 1)
     return f32(rng_next(s) >> 8u) * (1.0 / 16777216.0);
 }
 
 // Box-Muller normal sample (returns one normal, discards second)
 fn rng_normal(s: ptr<function, RngState>) -> f32 {
+    if sc_active == 1u {
+        return sc_normal();
+    }
     let u1 = max(rng_uniform(s), 1e-10);
     let u2 = rng_uniform(s);
     return sqrt(-2.0 * log(u1)) * cos(TWO_PI * u2);
@@ -1556,10 +1678,12 @@ fn cal_cluster_ray_kernel(
     if ue_idx >= cray_disp.nUT { return; }
 
     let link_idx = site_idx * cray_disp.nUT + ue_idx;
+    var field_site = site_idx;
     if cray_disp.sparseSlots != 0u {
         let ids = cray_slots[link_idx].ids;
         if ids.x == SLOT_DEAD { return; }
         ue_idx = ids.y;
+        field_site = ids.x;
     }
     // Spatial-consistency drift: preserve this link's realization (cluster
     // params, packed rays, RNG stream position) -- the host applies the
@@ -1577,6 +1701,12 @@ fn cal_cluster_ray_kernel(
 
     // per-thread RNG state
     var rng = cray_buf_rng[link_idx];
+    if cray_disp.scActive != 0u {
+        let corr = select(select(cray_disp.scCorrNlos, cray_disp.scCorrLos, lsp_idx == 0u),
+                          cray_disp.scCorrO2i, lsp_idx == 2u);
+        let key = sc_hash(cray_disp.scSeed ^ sc_hash(field_site * 3u + lsp_idx + 1u));
+        sc_setup(ut.scX, ut.scY, corr, key);
+    }
 
     // --------------- 1. Cluster delays & powers ---------------
     let r_tau     = cray_buf_cmn.r_tao[lsp_idx];
