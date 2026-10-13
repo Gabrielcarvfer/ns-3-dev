@@ -31,6 +31,7 @@ class ThreeGppGpuSparseTableTest;        // switches the sparse link table on
 class ThreeGppGpuSharedSiteFieldTest;    // switches the sparse link table off
 class ThreeGppGpuStableFieldTest;        // reads the grid stamp
 class ThreeGppGpuContinuousFieldTest;    // reads the drawn parameters
+class ThreeGppGpuFieldExtentTest;        // reads the drawn parameters
 struct SparseTableFixture;               // switches the sparse link table on
 class ThreeGppGpuMovingTransmitterTest;  // switches the sparse link table on
 class ThreeGppGpuLosDriftTest;           // drifts a LOS link against the host
@@ -549,6 +550,23 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     ///         or an empty vector if the GPU path is unavailable.
     std::vector<double> ComputeUncachedBatch(const std::vector<UncachedBatchLink>& links,
                                              Ptr<const SpectrumValue> txPsd);
+
+    /**
+     * Declare the region the links of later batches will come from, so that
+     * one spatially consistent field covers all of it.
+     *
+     * The device draws its random fields over the bounds of the links of a
+     * batch and keeps them while later batches stay inside. A caller that
+     * splits one deployment into batches over different areas, as a radio
+     * environment map does, would otherwise get an independent realization
+     * per batch, joined at the batch edges.
+     *
+     * @param minX lowest x of the region (m)
+     * @param maxX highest x of the region (m)
+     * @param minY lowest y of the region (m)
+     * @param maxY highest y of the region (m)
+     */
+    void SetRandomFieldExtent(double minX, double maxX, double minY, double maxY);
 
     // Per-RB variant of ComputeUncachedBatch.  Returns the beamformed power
     // sum_rx |sum_tx H[rx,tx,rb]|^2 for every (link, rb) pair as a flat,
@@ -1098,6 +1116,8 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     /// MEZ_GRID_ALL: links from a transmitting terminal ride the device too,
     /// on a sparse link table (otherwise they take the host path).
     bool m_gridAll{false};
+    /// Region the random fields cover at least (minX, maxX, minY, maxY), if set
+    std::optional<std::array<double, 4>> m_fieldExtent;
     /// CUDA data plane (MEZ_BACKEND=aerial with MEZ_CUDA_PLANE=1, the
     /// default): the per-slot contract, covariance batch and pair sweep run
     /// on the device cu3gppchan generates into, fed from its CIR blocks.
@@ -1842,6 +1862,7 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     friend class ::ThreeGppGpuSharedSiteFieldTest;
     friend class ::ThreeGppGpuStableFieldTest;
     friend class ::ThreeGppGpuContinuousFieldTest;
+    friend class ::ThreeGppGpuFieldExtentTest;
     friend struct ::SparseTableFixture;
     friend class ::ThreeGppGpuMovingTransmitterTest;
     friend class ::ThreeGppGpuLosDriftTest;

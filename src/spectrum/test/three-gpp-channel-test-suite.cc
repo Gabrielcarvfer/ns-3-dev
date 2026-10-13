@@ -8624,6 +8624,83 @@ ThreeGppGpuContinuousFieldTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * A declared field extent keeps one realization across batches over
+ * different areas.
+ *
+ * The device draws its random fields over the bounds of the links it is given
+ * and keeps them while later links stay inside. A radio environment map
+ * evaluates its points in batches over successive strips, so without the
+ * extent every batch drew its own field and the map was a patchwork of
+ * realizations with a seam at every batch edge.
+ */
+class ThreeGppGpuFieldExtentTest : public TestCase
+{
+  public:
+    ThreeGppGpuFieldExtentTest()
+        : TestCase("A declared extent keeps one random field across distant batches")
+    {
+    }
+
+  private:
+    void DoRun() override;
+};
+
+void
+ThreeGppGpuFieldExtentTest::DoRun()
+{
+    SparseTableFixture f(
+        CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>("InterUeSpatialConsistency",
+                                                                     BooleanValue(true)));
+    f.channel->m_gridAll = false;
+    f.channel->SetRandomFieldExtent(-100.0, 1100.0, -100.0, 100.0);
+    auto site = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), false);
+    site->SetPosition(Vector(0.0, 0.0, 25.0));
+    auto siteAnt = SparseTableFixture::MakeAntenna(2, 2);
+    std::vector<MatrixBasedChannelModel::LinkSpec> near;
+    for (uint32_t u = 0; u < 4; ++u)
+    {
+        auto term = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), true);
+        term->SetPosition(Vector(40.0 + 15.0 * u, 20.0, 1.5));
+        near.push_back({site, term, siteAnt, SparseTableFixture::MakeAntenna(1, 2)});
+    }
+    auto far = near;
+    auto farTerm = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), true);
+    farTerm->SetPosition(Vector(1000.0, 0.0, 1.5));
+    far.push_back({site, farTerm, siteAnt, SparseTableFixture::MakeAntenna(1, 2)});
+
+    std::vector<double> before;
+    std::vector<double> after;
+    auto record = [&](const std::vector<MatrixBasedChannelModel::LinkSpec>& specs,
+                      std::vector<double>& ds) {
+        f.channel->PrepareLinks(specs);
+        f.Evaluate(specs);
+        f.channel->EnsureBatchFresh();
+        for (size_t l = 0; l < near.size(); ++l)
+        {
+            auto p = f.Params(specs[l]);
+            ds.push_back(p ? p->m_DS : -1.0);
+        }
+    };
+    Simulator::Schedule(MilliSeconds(10), [&]() { record(near, before); });
+    Simulator::Schedule(MilliSeconds(20), [&]() { record(far, after); });
+    Simulator::Stop(MilliSeconds(30));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    NS_TEST_ASSERT_MSG_EQ(after.size(), near.size(), "the second batch did not run");
+    for (size_t l = 0; l < near.size(); ++l)
+    {
+        NS_TEST_EXPECT_MSG_GT(before[l], 0.0, "no delay spread for link " << l);
+        NS_TEST_EXPECT_MSG_EQ_TOL(after[l],
+                                  before[l],
+                                  1e-6 * before[l],
+                                  "a distant batch redrew the field of link " << l);
+    }
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * A spatially consistent random field is a realization: it is kept while it
  * covers the deployment, so a terminal walking out of the bounds does not
  * redraw the large-scale parameters of every other link. The device drew a new
@@ -11254,6 +11331,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuSharedSiteFieldTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuStableFieldTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuContinuousFieldTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuFieldExtentTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSparseTableTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuMovingTransmitterTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuLosDriftTest(), TestCase::Duration::QUICK);

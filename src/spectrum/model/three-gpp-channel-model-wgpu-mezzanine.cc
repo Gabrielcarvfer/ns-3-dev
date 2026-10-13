@@ -4512,6 +4512,14 @@ ThreeGppChannelModelWgpuMezzanine::BuildWorkspaceFromDescriptors(
         }
     }
 
+    if (m_fieldExtent)
+    {
+        const auto& [eMinX, eMaxX, eMinY, eMaxY] = *m_fieldExtent;
+        minX = std::min(minX, eMinX);
+        maxX = std::max(maxX, eMaxX);
+        minY = std::min(minY, eMinY);
+        maxY = std::max(maxY, eMaxY);
+    }
     // CRN grid bounds with a margin around the node positions seen above.
     const float margin = 50.f;
     ws.maxXf = std::isfinite(maxX) ? static_cast<float>(maxX + margin) : 1000.f;
@@ -10233,6 +10241,16 @@ ThreeGppChannelModelWgpuMezzanine::RunUncachedGpuBatch(const std::vector<LinkDes
 
     numRbOut = numRb;
     return result;
+}
+
+void
+ThreeGppChannelModelWgpuMezzanine::SetRandomFieldExtent(double minX,
+                                                        double maxX,
+                                                        double minY,
+                                                        double maxY)
+{
+    NS_LOG_FUNCTION(this << minX << maxX << minY << maxY);
+    m_fieldExtent = std::array<double, 4>{minX, maxX, minY, maxY};
 }
 
 std::vector<float>
