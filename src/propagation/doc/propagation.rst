@@ -1505,6 +1505,14 @@ To build the channel modeling framework described in TR 37.885,
 :cpp:class:`ThreeGppV2vHighwayChannelConditionModel` should be used, but users
 are allowed to test any other combination.
 
+For a link in the NLOSv condition, the blocker type and the realization of the
+additional vehicle blockage loss (TR 37.885 Sec. 6.2.1) are drawn the first
+time the link is evaluated in NLOSv and are kept for the lifetime of the model,
+including across changes of the channel condition; only the parameters of the
+loss follow the current distance and antenna heights of the link.
+This differs from the shadow fading of the same link, which is redrawn when
+its channel condition changes.
+
 .. _sec-3gpp-v2v-ff:
 
 Vehicular fast fading model
