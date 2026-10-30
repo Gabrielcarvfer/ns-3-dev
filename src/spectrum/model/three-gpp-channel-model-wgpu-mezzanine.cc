@@ -9399,6 +9399,262 @@ ThreeGppChannelModelWgpuMezzanine::UpdateChannel()
 }
 
 #ifdef NS3_CU3GPPCHAN
+std::vector<float>
+ThreeGppChannelModelWgpuMezzanine::AerialBeamPairSweepOnDevice(
+    const std::vector<uint64_t>& linkKeys,
+    const std::vector<std::vector<double>>& delays,
+    const std::vector<PhasedArrayModel::ComplexVector>& txW,
+    const std::vector<PhasedArrayModel::ComplexVector>& rxW,
+    Ptr<const SpectrumValue> txPsd,
+    uint32_t uPorts,
+    const std::vector<PhasedArrayModel::ComplexVector>& doppler,
+    std::vector<bool>& served,
+    const std::vector<uint32_t>* sPortOf,
+    const std::vector<uint32_t>* uPortOf) const
+{
+    auto* cuda = static_cast<SlsChanCuda*>(m_cudaPlane.get());
+    const bool ports = sPortOf && uPortOf;
+    if (!cuda || !m_lastAerialRegenTime.has_value() || linkKeys.empty() || txW.empty() ||
+        rxW.empty() || !txPsd || delays.size() != linkKeys.size())
+    {
+        return {};
+    }
+    const uint32_t sE = txW[0].GetSize();
+    const uint32_t uE = rxW[0].GetSize();
+    if (sE == 0 || uE == 0 || (!ports && (uPorts == 0 || (uE % uPorts) != 0)))
+    {
+        return {};
+    }
+
+    // The links of the current refresh, gathered on the device from the
+    // generator CIR with the site on the columns, as the host path sweeps them
+    std::vector<size_t> pOfPair;
+    std::vector<SlsChanDataPlane::ChanSlotSource> sources;
+    std::vector<std::array<uint32_t, 4>> meta;
+    std::vector<float> delayFlat;
+    std::vector<std::complex<float>> dopFlat;
+    const uint32_t numRb = txPsd->GetValuesN();
+    auto sbit = txPsd->ConstBandsBegin();
+    const double f0 = sbit->fc;
+    uint64_t hElems = 0;
+    for (size_t p = 0; p < linkKeys.size(); ++p)
+    {
+        const auto refIt = m_aerialLinkByPair.find(linkKeys[p]);
+        const auto matIt = m_channelMatrixMap.find(linkKeys[p]);
+        if (refIt == m_aerialLinkByPair.end() || matIt == m_channelMatrixMap.end() ||
+            matIt->second->m_generatedTime != *m_lastAerialRegenTime)
+        {
+            continue;
+        }
+        const AerialLinkRef& ref = refIt->second;
+        if (ref.uRows * ref.uCols * ref.uPols != uE || ref.sRows * ref.sCols * ref.sPols != sE)
+        {
+            continue;
+        }
+        const uint32_t nClus =
+            std::min<uint32_t>(std::min<size_t>(delays[p].size(), SlsChanWgpu::kMatMaxPages),
+                               ref.nTaps);
+        if (nClus == 0)
+        {
+            continue;
+        }
+        SlsChanDataPlane::ChanSlotSource src;
+        src.dstOffset = hElems * sizeof(std::complex<float>);
+        src.cell = ref.cell;
+        src.ut = ref.ut;
+        src.nTaps = nClus;
+        src.uE = uE;
+        src.sE = sE;
+        src.uRows = ref.uRows;
+        src.uCols = ref.uCols;
+        src.uPols = ref.uPols;
+        src.sRows = ref.sRows;
+        src.sCols = ref.sCols;
+        src.sPols = ref.sPols;
+        sources.push_back(src);
+        meta.push_back({uint32_t(hElems), uint32_t(delayFlat.size() / 2), nClus, 0});
+        hElems += uint64_t(nClus) * uE * sE;
+        for (uint32_t cl = 0; cl < nClus; ++cl)
+        {
+            const double d = delays[p][cl];
+            const double t = (f0 - m_frequency) * d;
+            delayFlat.push_back(float(t - std::floor(t)));
+            delayFlat.push_back(float(d));
+            const std::complex<double> dp = (p < doppler.size() && cl < doppler[p].GetSize())
+                                                ? doppler[p][cl]
+                                                : std::complex<double>(1.0, 0.0);
+            dopFlat.emplace_back(float(dp.real()), float(dp.imag()));
+        }
+        pOfPair.push_back(p);
+    }
+    if (pOfPair.empty())
+    {
+        return {};
+    }
+    SLS_PHASE_SCOPE("Mez::AerialBeamPairSweepOnDevice");
+
+    std::vector<float> rbfRel(numRb);
+    for (uint32_t rb = 0; rb < numRb; ++rb, ++sbit)
+    {
+        rbfRel[rb] = static_cast<float>(sbit->fc - f0);
+    }
+    std::vector<std::complex<float>> txwFlat;
+    for (const auto& w : txW)
+    {
+        if (w.GetSize() != sE)
+        {
+            return {};
+        }
+        for (uint32_t e = 0; e < sE; ++e)
+        {
+            txwFlat.emplace_back(float(w[e].real()), float(w[e].imag()));
+        }
+    }
+    std::vector<std::complex<float>> rxwFlat;
+    for (const auto& w : rxW)
+    {
+        if (w.GetSize() != uE)
+        {
+            return {};
+        }
+        for (uint32_t e = 0; e < uE; ++e)
+        {
+            rxwFlat.emplace_back(float(w[e].real()), float(w[e].imag()));
+        }
+    }
+    const uint32_t nTx = static_cast<uint32_t>(txW.size());
+    const uint32_t nRx = static_cast<uint32_t>(rxW.size());
+    const auto nPairs = static_cast<uint32_t>(pOfPair.size());
+    cuda->SetSweepSources(std::move(sources));
+    const std::vector<float> out = ports ? cuda->pairSweepPorts(nPairs,
+                                                                nTx,
+                                                                nRx,
+                                                                numRb,
+                                                                sE,
+                                                                uE,
+                                                                *sPortOf,
+                                                                *uPortOf,
+                                                                meta,
+                                                                nullptr,
+                                                                delayFlat,
+                                                                rbfRel,
+                                                                txwFlat,
+                                                                rxwFlat,
+                                                                dopFlat)
+                                         : cuda->pairSweepDeviceH(nPairs,
+                                                                  nTx,
+                                                                  nRx,
+                                                                  numRb,
+                                                                  sE,
+                                                                  uE,
+                                                                  uPorts,
+                                                                  meta,
+                                                                  delayFlat,
+                                                                  rbfRel,
+                                                                  txwFlat,
+                                                                  rxwFlat,
+                                                                  dopFlat);
+    cuda->SetSweepSources({});
+    if (out.size() != size_t(nPairs) * nTx * nRx)
+    {
+        return {};
+    }
+    std::vector<float> powers(linkKeys.size() * nTx * nRx, 0.0f);
+    for (size_t i = 0; i < pOfPair.size(); ++i)
+    {
+        std::copy_n(out.begin() + i * nTx * nRx,
+                    nTx * nRx,
+                    powers.begin() + pOfPair[i] * nTx * nRx);
+        served[pOfPair[i]] = true;
+    }
+    return powers;
+}
+
+double
+ThreeGppChannelModelWgpuMezzanine::FillAerialHostValues(uint64_t matrixKey) const
+{
+    const auto refIt = m_aerialLinkByPair.find(matrixKey);
+    const auto matIt = m_channelMatrixMap.find(matrixKey);
+    if (refIt == m_aerialLinkByPair.end() || matIt == m_channelMatrixMap.end() || !m_aerialChannel)
+    {
+        return 0.0;
+    }
+    const AerialLinkRef& ref = refIt->second;
+    auto aerial = std::static_pointer_cast<SlsChanAerial>(m_aerialChannel);
+    const std::complex<float>* cir = aerial->Cir(ref.cell, ref.ut);
+    const uint32_t nBsAnt = aerial->NBsAnt();
+    const uint32_t maxTaps = aerial->MaxTaps();
+    ChannelMatrix* matrix = PeekPointer(matIt->second);
+    const uint32_t uElems = matrix->m_channel.GetNumRows();
+    const uint32_t sElems = matrix->m_channel.GetNumCols();
+    const uint32_t pages = matrix->m_channel.GetNumPages();
+
+    // Element-index mapping. ns-3's UniformPlanarArray orders elements
+    // polarization-major (idx = p*R*C + r*C + c: the second polarization
+    // occupies the top half), while the Aerial panel orders them
+    // polarization-fastest (idx = (r*C + c)*P + p -- see the REM adapter's
+    // ArrayIndexFromPortIndex). The beamforming vectors the CPU spectrum
+    // stage applies use ns-3 indexing, so CIR element columns must be
+    // permuted when filling the ns-3 matrix. Identity for single-pol.
+    auto aerialElemIdx = [](uint32_t ns3Idx, uint32_t rows, uint32_t cols, uint32_t pols) {
+        const uint32_t plane = rows * cols;
+        const uint32_t pol = (pols > 1 && ns3Idx >= plane) ? 1u : 0u;
+        const uint32_t rem = ns3Idx - pol * plane;
+        return rem * pols + pol;
+    };
+
+    // Tap power, averaged over the element pairs
+    const auto parIt = m_channelParamsMap.find(ref.paramsKey);
+    if (parIt != m_channelParamsMap.end() && parIt->second)
+    {
+        auto& power = parIt->second->m_clusterPower;
+        power.assign(ref.nTaps, 0.0);
+        for (uint32_t t = 0; t < ref.nTaps; ++t)
+        {
+            double p = 0.0;
+            for (uint32_t u = 0; u < uElems; ++u)
+            {
+                for (uint32_t s = 0; s < sElems; ++s)
+                {
+                    const std::complex<float>& h =
+                        cir[(static_cast<size_t>(u) * nBsAnt + s) * maxTaps + t];
+                    p += std::norm(std::complex<double>(h.real(), h.imag()));
+                }
+            }
+            power[t] = p / (static_cast<double>(uElems) * sElems);
+        }
+    }
+
+    // Base pages carry the CIR taps; the appended sub-cluster pages
+    // are zero (their delay entries exist but contribute nothing, so
+    // total power is conserved in the base pages).
+    double linkPow = 0.0;
+    for (uint32_t pg = 0; pg < pages; ++pg)
+    {
+        for (uint32_t u = 0; u < uElems; ++u)
+        {
+            for (uint32_t s = 0; s < sElems; ++s)
+            {
+                std::complex<double> v{0.0, 0.0};
+                if (pg < ref.nTaps)
+                {
+                    const uint32_t ua = aerialElemIdx(u, ref.uRows, ref.uCols, ref.uPols);
+                    const uint32_t sa = aerialElemIdx(s, ref.sRows, ref.sCols, ref.sPols);
+                    const std::complex<float>& h =
+                        cir[(static_cast<size_t>(ua) * nBsAnt + sa) * maxTaps + pg];
+                    v = std::complex<double>(h.real(), h.imag());
+                    linkPow += std::norm(v);
+                }
+                matrix->m_channel(u, s, pg) = v;
+            }
+        }
+    }
+    // The values are on the host now, like those of a WGSL refresh.
+    const_cast<ThreeGppChannelModelWgpuMezzanine*>(this)->m_matValuesFilled[matrixKey] =
+        matrix->m_generatedTime;
+    return linkPow;
+}
+
 void
 ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
 {
@@ -9625,8 +9881,17 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
         const char* e = std::getenv("MEZ_UC_TIME");
         return e && e[0] == '1';
     }();
+    // The CUDA data plane reads the CIR on the device; the host copies its
+    // CPU consumers need are filled per link on demand (FillAerialHostValues).
+    // The first refresh fills them all: the initial association reads the
+    // element matrices directly.
+    static const bool s_aerialDiagEager = []() {
+        const char* e = std::getenv("MEZ_AERIAL_DIAG");
+        return e && e[0] == '1';
+    }();
+    const bool lazyValues = m_cudaPlane && !s_aerialDiagEager && m_lastAerialRegenTime.has_value();
     const auto tRun0 = std::chrono::steady_clock::now();
-    aerial->Run(Simulator::Now().GetSeconds());
+    aerial->Run(Simulator::Now().GetSeconds(), !lazyValues);
     const auto tRun1 = std::chrono::steady_clock::now();
     // The CUDA data plane gathers channel-ring slots from these blocks.
     if (m_cudaPlane)
@@ -9645,29 +9910,15 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
     //    with CIR taps standing in for clusters) ----------------------
     const Time now = Simulator::Now();
     const double sampleRate = aerial->SampleRateHz();
-    const uint32_t nBsAnt = aerial->NBsAnt();
-    const uint32_t maxTaps = aerial->MaxTaps();
     uint32_t filled = 0;
 
-    // Element-index mapping. ns-3's UniformPlanarArray orders elements
-    // polarization-major (idx = p*R*C + r*C + c: the second polarization
-    // occupies the top half), while the Aerial panel orders them
-    // polarization-fastest (idx = (r*C + c)*P + p -- see the REM adapter's
-    // ArrayIndexFromPortIndex). The beamforming vectors the CPU spectrum
-    // stage applies use ns-3 indexing, so CIR element columns must be
-    // permuted when filling the ns-3 matrix. Identity for single-pol.
+    // Panel shapes the link refs carry for FillAerialHostValues
     const uint32_t bsR = ws.antCfgs[0].antSize[2];
     const uint32_t bsC = ws.antCfgs[0].antSize[3];
     const uint32_t bsP = ws.antCfgs[0].antSize[4];
     const uint32_t ueR = ws.antCfgs[1].antSize[2];
     const uint32_t ueC = ws.antCfgs[1].antSize[3];
     const uint32_t ueP = ws.antCfgs[1].antSize[4];
-    auto aerialElemIdx = [](uint32_t ns3Idx, uint32_t rows, uint32_t cols, uint32_t pols) {
-        const uint32_t plane = rows * cols;
-        const uint32_t pol = (pols > 1 && ns3Idx >= plane) ? 1u : 0u;
-        const uint32_t rem = ns3Idx - pol * plane;
-        return rem * pols + pol;
-    };
 
     for (const auto& ctx : ws.runtimeLinks)
     {
@@ -9688,7 +9939,7 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
             continue;
         }
         const uint16_t* tapIdx = aerial->TapIdx(aCell, aUt);
-        const std::complex<float>* cir = aerial->Cir(aCell, aUt);
+        const std::complex<float>* cir = lazyValues ? nullptr : aerial->Cir(aCell, aUt);
         const SlsChanAerial::LinkLsp lsp = aerial->Lsp(aCell, aUt);
         const SlsChanAerial::TapAngles ang = aerial->Clusters(aCell, aUt);
 
@@ -9742,7 +9993,7 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
         params->m_cachedDelaySincos = ComplexMatrixArray();
         params->m_cachedRbWidth = 0.0;
 
-        params->m_clusterPower.resize(nTaps);
+        params->m_clusterPower.assign(nTaps, 0.0);
         params->m_angle.resize(4);
         for (int a = 0; a < 4; ++a)
         {
@@ -9756,17 +10007,6 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
             // first cluster (the CPU model's convention; PRX consumers expect
             // ~O(100 ns) values, not ~us absolute delays).
             params->m_delay[t] = static_cast<double>(tapIdx[t] - tapIdx[0]) / sampleRate;
-            double p = 0.0;
-            for (uint32_t u = 0; u < uElems; ++u)
-            {
-                for (uint32_t s = 0; s < sElems; ++s)
-                {
-                    const std::complex<float>& h =
-                        cir[(static_cast<size_t>(u) * nBsAnt + s) * maxTaps + t];
-                    p += std::norm(std::complex<double>(h.real(), h.imag()));
-                }
-            }
-            params->m_clusterPower[t] = p / (static_cast<double>(uElems) * sElems);
             // Per-tap angles ~ the library's cluster angles by index. Taps
             // are merged clusters so this is approximate; the angles only
             // feed the CPU Doppler term, which vanishes for the static
@@ -9875,6 +10115,7 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
             ref.sRows = bsR;
             ref.sCols = bsC;
             ref.sPols = bsP;
+            ref.paramsKey = ctx.paramsKey;
             m_aerialLinkByPair[ctx.matrixKey] = ref;
         }
 
@@ -9896,32 +10137,11 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
                                            ctx.uMob->GetObject<Node>()->GetId());
         matrix->m_antennaPair = std::make_pair(ctx.sAntId, ctx.uAntId);
 
-        // Base pages carry the CIR taps; the appended sub-cluster pages
-        // are zero (their delay entries exist but contribute nothing, so
-        // total power is conserved in the base pages).
         double linkPow = 0.0;
-        for (uint16_t pg = 0; pg < pages; ++pg)
+        if (cir)
         {
-            for (uint32_t u = 0; u < uElems; ++u)
-            {
-                for (uint32_t s = 0; s < sElems; ++s)
-                {
-                    std::complex<double> v{0.0, 0.0};
-                    if (pg < nTaps)
-                    {
-                        const uint32_t ua = aerialElemIdx(u, ueR, ueC, ueP);
-                        const uint32_t sa = aerialElemIdx(s, bsR, bsC, bsP);
-                        const std::complex<float>& h =
-                            cir[(static_cast<size_t>(ua) * nBsAnt + sa) * maxTaps + pg];
-                        v = std::complex<double>(h.real(), h.imag());
-                        linkPow += std::norm(v);
-                    }
-                    matrix->m_channel(u, s, pg) = v;
-                }
-            }
+            linkPow = FillAerialHostValues(ctx.matrixKey);
         }
-        // The values are on the host now, like those of a WGSL refresh.
-        m_matValuesFilled[ctx.matrixKey] = matrix->m_generatedTime;
         ++filled;
 
         // MEZ_AERIAL_DIAG=1: per-refresh mean per-element-pair channel power
@@ -12639,6 +12859,24 @@ ThreeGppChannelModelWgpuMezzanine::MaterializeHostMatrices(
             wanted.insert(key);
         }
     }
+#ifdef NS3_CU3GPPCHAN
+    if (m_useAerialBackend)
+    {
+        // The generator's links: their filter above compares the WGSL grid
+        // stamp, so they are selected again against the Aerial refresh.
+        for (const uint64_t key : matrixKeys)
+        {
+            const auto it = m_channelMatrixMap.find(key);
+            if (it != m_channelMatrixMap.end() && m_lastAerialRegenTime.has_value() &&
+                it->second->m_generatedTime == *m_lastAerialRegenTime &&
+                !HostMatrixMaterialised(it->second))
+            {
+                FillAerialHostValues(key);
+            }
+        }
+        return;
+    }
+#endif
     if (wanted.empty() || m_useAerialBackend || !m_wgpuChannel)
     {
         return;
@@ -12738,6 +12976,21 @@ ThreeGppChannelModelWgpuMezzanine::ComputeBeamPairSweepOnDevice(
     {
         uPorts = 1;
     }
+#ifdef NS3_CU3GPPCHAN
+    if (m_useAerialBackend)
+    {
+        return AerialBeamPairSweepOnDevice(linkKeys,
+                                           delays,
+                                           txW,
+                                           rxW,
+                                           txPsd,
+                                           uPorts,
+                                           doppler,
+                                           served,
+                                           sPortOf,
+                                           uPortOf);
+    }
+#endif
     SlsChanDataPlane* plane = DataPlane();
     if (!plane || m_useAerialBackend || !m_wgpuChannel || linkKeys.empty() || txW.empty() ||
         rxW.empty() || !txPsd || delays.size() != linkKeys.size())

@@ -122,6 +122,28 @@ class SlsChanCuda : public SlsChanDataPlane
                                  const std::vector<std::complex<float>>& rxwFlat,
                                  const std::vector<std::complex<float>>& dopFlat) override;
 
+    /**
+     * Name the generator links the next pairSweepDeviceH gathers: pair p's
+     * matrix comes from sources[p], at byte offset dstOffset of the sweep
+     * buffer (meta[p][0] in elements).
+     * @param sources one per pair
+     */
+    void SetSweepSources(std::vector<ChanSlotSource> sources);
+
+    std::vector<float> pairSweepDeviceH(uint32_t nPairs,
+                                        uint32_t nTx,
+                                        uint32_t nRx,
+                                        uint32_t numRb,
+                                        uint32_t sElems,
+                                        uint32_t uElems,
+                                        uint32_t uPorts,
+                                        const std::vector<std::array<uint32_t, 4>>& meta,
+                                        const std::vector<float>& delayFlat,
+                                        const std::vector<float>& rbfRel,
+                                        const std::vector<std::complex<float>>& txwFlat,
+                                        const std::vector<std::complex<float>>& rxwFlat,
+                                        const std::vector<std::complex<float>>& dopFlat) override;
+
   private:
     struct Impl; ///< CUDA state (kept out of the header: no CUDA types leak)
     std::unique_ptr<Impl> m_impl;

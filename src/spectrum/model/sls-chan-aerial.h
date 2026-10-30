@@ -134,8 +134,11 @@ class SlsChanAerial
     void SetLinkSiteLocations(const std::vector<float>& siteXy);
 
     /// Generate the channel for every (cell, ut) link at simulation time
-    /// timeSec and copy the CIR results to host mirrors.
-    void Run(double timeSec);
+    /// timeSec and copy the tap delays and counts to host mirrors.
+    /// @param timeSec simulation time, seconds
+    /// @param copyCir also copy every link's CIR coefficients; otherwise
+    ///        Cir() copies a link's coefficients the first time it is read
+    void Run(double timeSec, bool copyCir = true);
 
     // -- Post-Run per-link accessors ---------------------------------
     struct LinkLsp
@@ -156,6 +159,7 @@ class SlsChanAerial
     const uint16_t* TapIdx(uint32_t cell, uint32_t ut) const;
     /// nUeAnt*nBsAnt*MaxTaps() complex entries for this link, indexed
     /// ((u * NBsAnt()) + s) * MaxTaps() + t   (u=UE elem, s=BS elem).
+    /// Copies the link from the device when the last Run() did not.
     const std::complex<float>* Cir(uint32_t cell, uint32_t ut) const;
     /// Device address of this cell's CIR block (the buffer the library
     /// generates into; same per-link layout as Cir()). Lets a CUDA data

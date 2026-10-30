@@ -146,6 +146,7 @@ struct SlsChanAerial::Impl
     std::vector<uint8_t> lastLosOverride;
     std::vector<float> lastLinkSites; ///< last per-link site positions handed over
     std::vector<std::vector<std::complex<float>>> hostCoe;
+    std::vector<uint8_t> hostCoeFresh; ///< per link (cell*nUts+ut): mirror holds the last Run()
     std::vector<std::vector<uint16_t>> hostIdx;
     std::vector<std::vector<uint16_t>> hostNtaps;
     size_t coePerCell{0};
@@ -481,7 +482,7 @@ SlsChanAerial::SetLinkSiteLocations(const std::vector<float>& siteXy)
 }
 
 void
-SlsChanAerial::Run(double timeSec)
+SlsChanAerial::Run(double timeSec, bool copyCir)
 {
     Impl& im = *m_impl;
     NS_ABORT_MSG_IF(!im.model, "SlsChanAerial::Run before Configure");
@@ -501,14 +502,19 @@ SlsChanAerial::Run(double timeSec)
                   im.devIdx,
                   im.devNtaps);
 
+    im.hostCoeFresh.assign(static_cast<size_t>(im.nCells) * im.nUts, copyCir ? 1 : 0);
     for (uint32_t c = 0; c < im.nCells; ++c)
     {
-        cudaError_t st = cudaMemcpy(im.hostCoe[c].data(),
-                                    im.devCoe[c],
-                                    im.coePerCell * sizeof(cuComplex),
-                                    cudaMemcpyDeviceToHost);
-        NS_ABORT_MSG_IF(st != cudaSuccess,
-                        "SlsChanAerial CIR coeff D2H failed: " << cudaGetErrorString(st));
+        cudaError_t st = cudaSuccess;
+        if (copyCir)
+        {
+            st = cudaMemcpy(im.hostCoe[c].data(),
+                            im.devCoe[c],
+                            im.coePerCell * sizeof(cuComplex),
+                            cudaMemcpyDeviceToHost);
+            NS_ABORT_MSG_IF(st != cudaSuccess,
+                            "SlsChanAerial CIR coeff D2H failed: " << cudaGetErrorString(st));
+        }
         st = cudaMemcpy(im.hostIdx[c].data(),
                         im.devIdx[c],
                         im.idxPerCell * sizeof(uint16_t),
@@ -564,9 +570,21 @@ SlsChanAerial::TapIdx(uint32_t cell, uint32_t ut) const
 const std::complex<float>*
 SlsChanAerial::Cir(uint32_t cell, uint32_t ut) const
 {
-    const Impl& im = *m_impl;
+    Impl& im = *m_impl;
     // Layout per link: [nSnapshot=1][nUeAnt][nBsAnt][maxTaps]
-    const size_t base = static_cast<size_t>(ut) * im.nUeAnt * im.nBsAnt * im.maxTaps;
+    const size_t perLink = static_cast<size_t>(im.nUeAnt) * im.nBsAnt * im.maxTaps;
+    const size_t base = static_cast<size_t>(ut) * perLink;
+    const size_t link = static_cast<size_t>(cell) * im.nUts + ut;
+    if (link < im.hostCoeFresh.size() && !im.hostCoeFresh[link])
+    {
+        const cudaError_t st = cudaMemcpy(im.hostCoe[cell].data() + base,
+                                          im.devCoe[cell] + base,
+                                          perLink * sizeof(cuComplex),
+                                          cudaMemcpyDeviceToHost);
+        NS_ABORT_MSG_IF(st != cudaSuccess,
+                        "SlsChanAerial CIR link D2H failed: " << cudaGetErrorString(st));
+        im.hostCoeFresh[link] = 1;
+    }
     return im.hostCoe[cell].data() + base;
 }
 

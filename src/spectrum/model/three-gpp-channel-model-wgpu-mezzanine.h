@@ -231,6 +231,42 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     void MaterializeHostMatrices(const std::vector<uint64_t>& matrixKeys) const;
 
     /**
+     * Copy a generator link's CIR into its host matrix and tap powers. Under
+     * the CUDA data plane a refresh leaves them on the device only.
+     * @param matrixKey the antenna-pair key of the matrix
+     * @return the summed power of the matrix elements
+     */
+    double FillAerialHostValues(uint64_t matrixKey) const;
+
+    /**
+     * ComputeBeamPairSweepOnDevice for the generator links of the CUDA plane:
+     * their element channels are gathered on the device from the generator CIR.
+     * Same parameters and result as ComputeBeamPairSweepOnDevice.
+     * @param linkKeys antenna-pair keys of the links
+     * @param delays per-link cluster delays
+     * @param txW tx candidate weights
+     * @param rxW rx candidate weights
+     * @param txPsd tx PSD giving the resource blocks
+     * @param uPorts rx ports
+     * @param doppler per-link cluster Doppler phasors
+     * @param served set for the links the device swept
+     * @param sPortOf tx port of every tx element, or nullptr
+     * @param uPortOf rx port of every rx element, or nullptr
+     * @return powers [(p*nTx + bt)*nRx + br], empty when none was served
+     */
+    std::vector<float> AerialBeamPairSweepOnDevice(
+        const std::vector<uint64_t>& linkKeys,
+        const std::vector<std::vector<double>>& delays,
+        const std::vector<PhasedArrayModel::ComplexVector>& txW,
+        const std::vector<PhasedArrayModel::ComplexVector>& rxW,
+        Ptr<const SpectrumValue> txPsd,
+        uint32_t uPorts,
+        const std::vector<PhasedArrayModel::ComplexVector>& doppler,
+        std::vector<bool>& served,
+        const std::vector<uint32_t>* sPortOf,
+        const std::vector<uint32_t>* uPortOf) const;
+
+    /**
      * Why the ray long-term path would not take a request for this matrix and
      * antenna pair right now (diagnostic for the host-evaluation abort).
      * @param matrix the channel matrix
@@ -1142,6 +1178,7 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
         uint32_t sRows{0}; ///< BS panel rows
         uint32_t sCols{0}; ///< BS panel cols
         uint32_t sPols{0}; ///< BS polarizations
+        uint64_t paramsKey{0}; ///< key of the link's channel parameters
     };
 
     std::unordered_map<uint64_t, AerialLinkRef> m_aerialLinkByPair;

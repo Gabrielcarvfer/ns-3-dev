@@ -266,6 +266,10 @@ extern "C" __global__ void pair_sweep_kernel(u32 nPairs, u32 nTx, u32 nRx, u32 n
                 for (u32 e = 0; e < sE; e++)
                 {
                     const float2 tw = txw[bt * sE + e];
+                    if (tw.x == 0.f && tw.y == 0.f)
+                    {
+                        continue; // outside the swept transmit port
+                    }
                     const float2 hh = h[hb + u + uE * e];
                     const float2 q = cmul(hh, tw);
                     hbt.x += q.x; hbt.y += q.y;
@@ -292,6 +296,113 @@ extern "C" __global__ void pair_sweep_kernel(u32 nPairs, u32 nTx, u32 nRx, u32 n
         }
     }
     out[(pr * nTx + bt) * nRx + br] = p;
+}
+
+// pair_sweep_tx_kernel: pair_sweep_kernel with a block per (pair, group of txPerBlock tx
+// beams) and a thread per (tx beam of the group, rx beam). H * txW and the delay
+// phasors do not depend on the rx beam, so the block computes them once into shared
+// memory; each sum keeps the order of pair_sweep_kernel. Needs txPerBlock * nRx <=
+// blockDim.x, uE <= PS_MAX_UE and txPerBlock * PS_MAX_CLUS * uE float2 of dynamic shared.
+#define PS_MAX_UE 32u
+#define PS_RB_CHUNK 32u
+extern "C" __global__ void pair_sweep_tx_kernel(u32 nPairs, u32 nTx, u32 nRx, u32 numRb, u32 sE, u32 uE,
+                                                u32 uPortsIn, const uint4* meta, const float2* h,
+                                                const float2* delay, const float* rbf, const float2* txw,
+                                                const float2* rxw, const float2* dop, float* out,
+                                                u32 txPerBlock)
+{
+    extern __shared__ float2 sHbt[]; // [txLocal][c][u]
+    __shared__ float2 sDs[PS_RB_CHUNK * PS_MAX_CLUS];
+    const u32 nGroups = (nTx + txPerBlock - 1u) / txPerBlock;
+    const u32 pr = blockIdx.x / nGroups;
+    const u32 btBase = (blockIdx.x % nGroups) * txPerBlock;
+    const u32 tl = threadIdx.x / nRx;
+    const u32 br = threadIdx.x % nRx;
+    const u32 bt = btBase + tl;
+    const bool active = tl < txPerBlock && bt < nTx;
+    const uint4 m = meta[pr];
+    const u32 nClus = min(m.z, PS_MAX_CLUS);
+    const u32 uPorts = max(uPortsIn, 1u);
+    const u32 epp = uE / uPorts;
+    const u32 perTx = nClus * uE;
+    for (u32 k = threadIdx.x; k < txPerBlock * perTx; k += blockDim.x)
+    {
+        const u32 kt = k / perTx;
+        const u32 c = (k % perTx) / uE;
+        const u32 u = k % uE;
+        const u32 b = btBase + kt;
+        if (b >= nTx)
+        {
+            continue;
+        }
+        const u32 hb = m.x + c * uE * sE;
+        float2 hbt = make_float2(0.f, 0.f);
+        for (u32 e = 0; e < sE; e++)
+        {
+            const float2 tw = txw[b * sE + e];
+            if (tw.x == 0.f && tw.y == 0.f)
+            {
+                continue; // outside the swept transmit port
+            }
+            const float2 hh = h[hb + u + uE * e];
+            const float2 q = cmul(hh, tw);
+            hbt.x += q.x; hbt.y += q.y;
+        }
+        sHbt[kt * perTx + c * uE + u] = hbt;
+    }
+    __syncthreads();
+    const float2* myHbt = sHbt + tl * perTx;
+    float p = 0.f;
+    for (u32 up = 0; up < uPorts; up++)
+    {
+        float2 lt[PS_MAX_CLUS];
+        if (active)
+        {
+            for (u32 c = 0; c < nClus; c++)
+            {
+                float2 acc = make_float2(0.f, 0.f);
+                for (u32 u = up * epp; u < (up + 1u) * epp; u++)
+                {
+                    const float2 q = cmul(myHbt[c * uE + u], rxw[br * uE + u]);
+                    acc.x += q.x; acc.y += q.y;
+                }
+                lt[c] = cmul(acc, dop[m.y + c]);
+            }
+        }
+        for (u32 rb0 = 0; rb0 < numRb; rb0 += PS_RB_CHUNK)
+        {
+            const u32 nChunk = min(PS_RB_CHUNK, numRb - rb0);
+            __syncthreads();
+            for (u32 k = threadIdx.x; k < nChunk * nClus; k += blockDim.x)
+            {
+                const u32 r = k / nClus;
+                const u32 c = k % nClus;
+                const float2 dl = delay[m.y + c];
+                const float ph = -6.283185307179586f * (dl.x + rbf[rb0 + r] * dl.y);
+                float sn_, cs_;
+                sincosf(ph, &sn_, &cs_);
+                sDs[r * PS_MAX_CLUS + c] = make_float2(cs_, sn_);
+            }
+            __syncthreads();
+            if (active)
+            {
+                for (u32 r = 0; r < nChunk; r++)
+                {
+                    float2 a = make_float2(0.f, 0.f);
+                    for (u32 c = 0; c < nClus; c++)
+                    {
+                        const float2 q = cmul(lt[c], sDs[r * PS_MAX_CLUS + c]);
+                        a.x += q.x; a.y += q.y;
+                    }
+                    p += a.x * a.x + a.y * a.y;
+                }
+            }
+        }
+    }
+    if (active)
+    {
+        out[(pr * nTx + bt) * nRx + br] = p;
+    }
 }
 )CUDA";
 
@@ -432,6 +543,7 @@ struct SlsChanCuda::Impl
     cudaKernel_t kDhGather{nullptr};
     cudaKernel_t kCovBatch{nullptr};
     cudaKernel_t kPairSweep{nullptr};
+    cudaKernel_t kPairSweepTx{nullptr};
 
     // Generator CIR blocks (device), for slot gathers.
     std::vector<const void*> cellCir;
@@ -445,6 +557,8 @@ struct SlsChanCuda::Impl
     DevBuf dhMeta, dhLt, dhDelay, dhDop, dhRbf, dhSvit, dhPsd, dhOut;
     DevBuf covChan, covDesc, covNoise, covOut, covSpec;
     DevBuf psMeta, psH, psDelay, psRbf, psTxw, psRxw, psDop, psOut;
+    /// Generator links the next pairSweepDeviceH gathers into psH
+    std::vector<SlsChanDataPlane::ChanSlotSource> sweepSrc;
     uint64_t rbfStamp{0};
 
     // Resident output waves: FIFO under a byte budget, with a bounded free
@@ -476,6 +590,142 @@ struct SlsChanCuda::Impl
         {
             cudaLibraryUnload(lib);
         }
+    }
+
+    /// Gather generator links from their CIR blocks into dst, in the ring
+    /// layout: page c of a link at dstOffset + c * uE * sE, element u + uE * s.
+    bool GatherCir(const std::vector<SlsChanDataPlane::ChanSlotSource>& sources, void* dst)
+    {
+        std::vector<GatherSrcHost> gs;
+        gs.reserve(sources.size());
+        uint32_t perSrc = 0;
+        for (const auto& s : sources)
+        {
+            if (s.cell >= cellCir.size() || !cellCir[s.cell])
+            {
+                return false;
+            }
+            GatherSrcHost g{};
+            g.cir = reinterpret_cast<uint64_t>(cellCir[s.cell]);
+            g.dstElems = s.dstOffset / sizeof(std::complex<float>);
+            g.ut = s.ut;
+            g.nTaps = s.nTaps;
+            g.uE = s.uE;
+            g.sE = s.sE;
+            g.uRows = s.uRows;
+            g.uCols = s.uCols;
+            g.uPols = s.uPols;
+            g.sRows = s.sRows;
+            g.sCols = s.sCols;
+            g.sPols = s.sPols;
+            g.nUeAnt = genUeAnt;
+            g.nBsAnt = genBsAnt;
+            g.maxTaps = genMaxTaps;
+            perSrc = std::max(perSrc, s.nTaps * s.uE * s.sE);
+            gs.push_back(g);
+        }
+        if (!gatherSrc.Upload(gs))
+        {
+            return false;
+        }
+        uint32_t nSrc = uint32_t(gs.size());
+        void* args[] = {&gatherSrc.p, &nSrc, &perSrc, &dst};
+        return Launch(kGather, nSrc * perSrc, args);
+    }
+
+    /// Run the sweep kernels on the element channels already in psH
+    std::vector<float> Sweep(uint32_t nPairs,
+                             uint32_t nTx,
+                             uint32_t nRx,
+                             uint32_t numRb,
+                             uint32_t sElems,
+                             uint32_t uElems,
+                             uint32_t uPorts,
+                             const std::vector<std::array<uint32_t, 4>>& meta,
+                             const std::vector<float>& delayFlat,
+                             const std::vector<float>& rbfRel,
+                             const std::vector<std::complex<float>>& txwFlat,
+                             const std::vector<std::complex<float>>& rxwFlat,
+                             const std::vector<std::complex<float>>& dopFlat)
+    {
+        if (!psMeta.Upload(meta) || !psDelay.Upload(delayFlat) || !psRbf.Upload(rbfRel) ||
+            !psTxw.Upload(txwFlat) || !psRxw.Upload(rxwFlat) || !psDop.Upload(dopFlat))
+        {
+            return {};
+        }
+        const uint64_t total = uint64_t(nPairs) * nTx * nRx;
+        if (!psOut.Ensure(total * sizeof(float)))
+        {
+            return {};
+        }
+        void* args[] = {&nPairs,
+                        &nTx,
+                        &nRx,
+                        &numRb,
+                        &sElems,
+                        &uElems,
+                        &uPorts,
+                        &psMeta.p,
+                        &psH.p,
+                        &psDelay.p,
+                        &psRbf.p,
+                        &psTxw.p,
+                        &psRxw.p,
+                        &psDop.p,
+                        &psOut.p};
+        // A block per (pair, group of tx beams) when the rx beams and elements fit it
+        constexpr uint32_t kSweepBlock = 128;
+        constexpr uint32_t kSweepMaxUe = 32;
+        constexpr uint32_t kSweepMaxClus = 24;
+        constexpr uint64_t kSweepSharedBytes = 32 << 10;
+        const uint64_t perTxBytes = uint64_t(kSweepMaxClus) * uElems * 8u;
+        uint32_t txPerBlock = nRx == 0 ? 0 : std::min<uint32_t>(kSweepBlock / nRx, nTx);
+        if (perTxBytes > 0)
+        {
+            txPerBlock = std::min<uint32_t>(txPerBlock, uint32_t(kSweepSharedBytes / perTxBytes));
+        }
+        if (txPerBlock > 0 && uElems <= kSweepMaxUe)
+        {
+            const uint32_t nGroups = (nTx + txPerBlock - 1) / txPerBlock;
+            void* txArgs[] = {&nPairs,
+                              &nTx,
+                              &nRx,
+                              &numRb,
+                              &sElems,
+                              &uElems,
+                              &uPorts,
+                              &psMeta.p,
+                              &psH.p,
+                              &psDelay.p,
+                              &psRbf.p,
+                              &psTxw.p,
+                              &psRxw.p,
+                              &psDop.p,
+                              &psOut.p,
+                              &txPerBlock};
+            cudaLaunchConfig_t cfg{};
+            cfg.blockDim = dim3(kSweepBlock, 1, 1);
+            cfg.gridDim = dim3(nPairs * nGroups, 1, 1);
+            cfg.dynamicSmemBytes = size_t(txPerBlock) * perTxBytes;
+            cfg.stream = nullptr;
+            if (!Check(
+                    cudaLaunchKernelExC(&cfg, reinterpret_cast<const void*>(kPairSweepTx), txArgs),
+                    "launch"))
+            {
+                return {};
+            }
+        }
+        else if (!Launch(kPairSweep, uint32_t(total), args))
+        {
+            return {};
+        }
+        std::vector<float> out(total);
+        if (!Check(cudaMemcpy(out.data(), psOut.p, total * sizeof(float), cudaMemcpyDeviceToHost),
+                   "sweep read"))
+        {
+            return {};
+        }
+        return out;
     }
 
     bool Launch(cudaKernel_t k, uint32_t total, void** args)
@@ -549,7 +799,7 @@ struct SlsChanCuda::Impl
         ready = get(kGather, "gather_chan_kernel") && get(kLtGen, "lt_gen_kernel") &&
                 get(kDeferred, "deferred_spec_kernel") && get(kDhGather, "dh_gather_kernel") &&
                 get(kCovBatch, "gen_interf_cov_batch_kernel") &&
-                get(kPairSweep, "pair_sweep_kernel");
+                get(kPairSweep, "pair_sweep_kernel") && get(kPairSweepTx, "pair_sweep_tx_kernel");
         std::fprintf(stderr,
                      "[sls-chan-cuda] data plane on device %d (sm_%d%d): %s\n",
                      dev,
@@ -662,46 +912,9 @@ SlsChanCuda::ltGenDispatch(const std::vector<uint64_t>& chanUpOffsets,
         }
         src += chanUpLens[k];
     }
-    if (devSources && !devSources->empty())
+    if (devSources && !devSources->empty() && !im.GatherCir(*devSources, im.chanRing.p))
     {
-        std::vector<GatherSrcHost> gs;
-        gs.reserve(devSources->size());
-        uint32_t perSrc = 0;
-        for (const auto& s : *devSources)
-        {
-            if (s.cell >= im.cellCir.size() || !im.cellCir[s.cell])
-            {
-                return false;
-            }
-            GatherSrcHost g{};
-            g.cir = reinterpret_cast<uint64_t>(im.cellCir[s.cell]);
-            g.dstElems = s.dstOffset / sizeof(std::complex<float>);
-            g.ut = s.ut;
-            g.nTaps = s.nTaps;
-            g.uE = s.uE;
-            g.sE = s.sE;
-            g.uRows = s.uRows;
-            g.uCols = s.uCols;
-            g.uPols = s.uPols;
-            g.sRows = s.sRows;
-            g.sCols = s.sCols;
-            g.sPols = s.sPols;
-            g.nUeAnt = im.genUeAnt;
-            g.nBsAnt = im.genBsAnt;
-            g.maxTaps = im.genMaxTaps;
-            perSrc = std::max(perSrc, s.nTaps * s.uE * s.sE);
-            gs.push_back(g);
-        }
-        if (!im.gatherSrc.Upload(gs))
-        {
-            return false;
-        }
-        uint32_t nSrc = uint32_t(gs.size());
-        void* args[] = {&im.gatherSrc.p, &nSrc, &perSrc, &im.chanRing.p};
-        if (!im.Launch(im.kGather, nSrc * perSrc, args))
-        {
-            return false;
-        }
+        return false;
     }
     if (!im.lgMeta.Upload(meta) || !im.lgMaps.Upload(maps) || !im.lgW.Upload(weights))
     {
@@ -1163,47 +1376,77 @@ SlsChanCuda::pairSweep(uint32_t nPairs,
     Scoped _t(m_impl->tm.sweep);
     ++m_impl->tm.nSweep;
     Impl& im = *m_impl;
-    if (!im.ready || nPairs == 0 || nTx == 0 || nRx == 0)
+    if (!im.ready || nPairs == 0 || nTx == 0 || nRx == 0 || !im.psH.Upload(hFlat))
     {
         return {};
     }
-    if (!im.psMeta.Upload(meta) || !im.psH.Upload(hFlat) || !im.psDelay.Upload(delayFlat) ||
-        !im.psRbf.Upload(rbfRel) || !im.psTxw.Upload(txwFlat) || !im.psRxw.Upload(rxwFlat) ||
-        !im.psDop.Upload(dopFlat))
+    return im.Sweep(nPairs,
+                    nTx,
+                    nRx,
+                    numRb,
+                    sElems,
+                    uElems,
+                    uPorts,
+                    meta,
+                    delayFlat,
+                    rbfRel,
+                    txwFlat,
+                    rxwFlat,
+                    dopFlat);
+}
+
+void
+SlsChanCuda::SetSweepSources(std::vector<ChanSlotSource> sources)
+{
+    m_impl->sweepSrc = std::move(sources);
+}
+
+std::vector<float>
+SlsChanCuda::pairSweepDeviceH(uint32_t nPairs,
+                              uint32_t nTx,
+                              uint32_t nRx,
+                              uint32_t numRb,
+                              uint32_t sElems,
+                              uint32_t uElems,
+                              uint32_t uPorts,
+                              const std::vector<std::array<uint32_t, 4>>& meta,
+                              const std::vector<float>& delayFlat,
+                              const std::vector<float>& rbfRel,
+                              const std::vector<std::complex<float>>& txwFlat,
+                              const std::vector<std::complex<float>>& rxwFlat,
+                              const std::vector<std::complex<float>>& dopFlat)
+{
+    Scoped _t(m_impl->tm.sweep);
+    ++m_impl->tm.nSweep;
+    Impl& im = *m_impl;
+    if (!im.ready || nPairs == 0 || nTx == 0 || nRx == 0 || im.sweepSrc.empty())
     {
         return {};
     }
-    const uint64_t total = uint64_t(nPairs) * nTx * nRx;
-    if (!im.psOut.Ensure(total * sizeof(float)))
+    uint64_t elems = 0;
+    for (const auto& s : im.sweepSrc)
+    {
+        elems = std::max<uint64_t>(elems,
+                                   s.dstOffset / sizeof(std::complex<float>) +
+                                       uint64_t(s.nTaps) * s.uE * s.sE);
+    }
+    if (!im.psH.Ensure(elems * sizeof(std::complex<float>)) || !im.GatherCir(im.sweepSrc, im.psH.p))
     {
         return {};
     }
-    void* args[] = {&nPairs,
-                    &nTx,
-                    &nRx,
-                    &numRb,
-                    &sElems,
-                    &uElems,
-                    &uPorts,
-                    &im.psMeta.p,
-                    &im.psH.p,
-                    &im.psDelay.p,
-                    &im.psRbf.p,
-                    &im.psTxw.p,
-                    &im.psRxw.p,
-                    &im.psDop.p,
-                    &im.psOut.p};
-    if (!im.Launch(im.kPairSweep, uint32_t(total), args))
-    {
-        return {};
-    }
-    std::vector<float> out(total);
-    if (!Check(cudaMemcpy(out.data(), im.psOut.p, total * sizeof(float), cudaMemcpyDeviceToHost),
-               "sweep read"))
-    {
-        return {};
-    }
-    return out;
+    return im.Sweep(nPairs,
+                    nTx,
+                    nRx,
+                    numRb,
+                    sElems,
+                    uElems,
+                    uPorts,
+                    meta,
+                    delayFlat,
+                    rbfRel,
+                    txwFlat,
+                    rxwFlat,
+                    dopFlat);
 }
 
 } // namespace ns3
