@@ -96,6 +96,11 @@ class SlsChanAerial
         /// UpdatePeriod=0) and the WGSL backend's behavior. Mutually
         /// exclusive with continuousFading (frozen wins if both set).
         bool frozenFading{false};
+        /// TR 38.901 7.6.3.2 Procedure A (the default, MEZ_AERIAL_REDRAW=1 turns it off):
+        /// the drop's LSPs stay fixed, its clusters drift with the UEs' real velocities
+        /// and positions (SetUtLocations) and the Doppler phases stay continuous.
+        /// Ignored when continuousFading or frozenFading is set.
+        bool procedureA{false};
         std::vector<CellCfg> cells;
         std::vector<UtCfg> uts;
         PanelCfg bsPanel;
@@ -132,6 +137,10 @@ class SlsChanAerial
     /// An empty vector restores the cells' own positions. Regenerates the
     /// large-scale state at the next Run() only when the positions change.
     void SetLinkSiteLocations(const std::vector<float>& siteXy);
+
+    /// Current UE positions (x, y, z), three floats per UE, used by the next Run() under
+    /// Config::procedureA. Ignored in the other modes.
+    void SetUtLocations(const std::vector<float>& xyz);
 
     /// Generate the channel for every (cell, ut) link at simulation time
     /// timeSec and copy the tap delays and counts to host mirrors.

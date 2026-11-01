@@ -139,6 +139,7 @@ struct SlsChanAerial::Impl
     // (Not used in continuous-fading mode, where phases evolve instead.)
     std::vector<Coordinate> utLocs;
     bool continuousFading{false};
+    bool procedureA{false};
     bool frozenFading{false};
     // Last LOS override content: skip the lib call (which arms a full
     // LSP/cluster regeneration) when nothing changed -- REQUIRED in
@@ -264,9 +265,14 @@ SlsChanAerial::Configure(const Config& cfg)
     // comes from the virtual 3 km/h UE velocities (see below). Without
     // real velocities mode 0 freezes the realization (the original
     // frozen-fade bug), so continuous mode REQUIRES the velocity setup.
-    im.sysCfg.enable_per_tti_lsp = (cfg.continuousFading || cfg.frozenFading) ? 0 : 2;
+    // Procedure A mode: mode 0 keeps the drop's LSPs and the generator moves its clusters
+    // between calls with the UEs' real velocities and positions.
     im.continuousFading = cfg.continuousFading && !cfg.frozenFading;
     im.frozenFading = cfg.frozenFading;
+    im.procedureA = cfg.procedureA && !im.continuousFading && !im.frozenFading;
+    im.sysCfg.enable_per_tti_lsp =
+        (cfg.continuousFading || cfg.frozenFading || im.procedureA) ? 0 : 2;
+    im.sysCfg.enable_procedure_a = im.procedureA ? 1 : 0;
     im.sysCfg.disable_small_scale_fading = 0;
     // ns-3's propagation-loss models own pathloss + shadowing; the CIR
     // must be pure unit-power fast fading.
@@ -482,13 +488,26 @@ SlsChanAerial::SetLinkSiteLocations(const std::vector<float>& siteXy)
 }
 
 void
+SlsChanAerial::SetUtLocations(const std::vector<float>& xyz)
+{
+    Impl& im = *m_impl;
+    NS_ABORT_MSG_IF(xyz.size() != 3 * static_cast<size_t>(im.nUts),
+                    "SlsChanAerial::SetUtLocations needs three coordinates per UE");
+    for (uint32_t u = 0; u < im.nUts; ++u)
+    {
+        im.utLocs[u] = Coordinate(xyz[3 * u], xyz[3 * u + 1], xyz[3 * u + 2]);
+    }
+}
+
+void
 SlsChanAerial::Run(double timeSec, bool copyCir)
 {
     Impl& im = *m_impl;
     NS_ABORT_MSG_IF(!im.model, "SlsChanAerial::Run before Configure");
 
     // Redraw mode: teleport-in-place (utNewLoc) triggers the full per-link
-    // regeneration each call. Continuous mode: no teleport -- the drop's
+    // regeneration each call. Procedure A: utNewLoc is the UEs' trajectory and the
+    // drop's clusters drift along it. Continuous mode: no teleport -- the drop's
     // clusters persist and only the Doppler phases advance with timeSec.
     static const std::vector<Coordinate> kNoTeleport{};
     const bool noTeleport = im.continuousFading || im.frozenFading;

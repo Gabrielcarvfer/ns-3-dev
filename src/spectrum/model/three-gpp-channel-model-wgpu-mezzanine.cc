@@ -9710,6 +9710,12 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
             return e && e[0] == '1';
         }();
         cfg.frozenFading = s_aerialFrozen;
+        // MEZ_AERIAL_REDRAW=1: an independent realization per refresh instead of Procedure A
+        static const bool s_aerialRedraw = []() {
+            const char* e = std::getenv("MEZ_AERIAL_REDRAW");
+            return e && e[0] == '1';
+        }();
+        cfg.procedureA = !s_aerialRedraw;
         cfg.cells.resize(ws.nSite);
         for (uint32_t c = 0; c < ws.nSite; ++c)
         {
@@ -9730,6 +9736,16 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
             cfg.uts[u].pos[1] = ws.uts[u].loc.y;
             cfg.uts[u].pos[2] = ws.uts[u].loc.z;
             cfg.uts[u].outdoorInd = static_cast<uint8_t>(ws.uts[u].outdoor_ind);
+            // Horizontal velocity only (TR 38.901 UT mobility); a static UE keeps the
+            // epsilon default
+            const float vx = ws.utsSS[u].velocity[0];
+            const float vy = ws.utsSS[u].velocity[1];
+            if (vx * vx + vy * vy > 1.0e-6f)
+            {
+                cfg.uts[u].vel[0] = vx;
+                cfg.uts[u].vel[1] = vy;
+                cfg.uts[u].vel[2] = 0.0f;
+            }
         }
         // Per-UT panel orientation from the ns-3 UE antennas (UPA
         // BearingAngle / DowntiltAngle attributes, radians). Aerial UT
@@ -9891,6 +9907,16 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
     }();
     const bool lazyValues = m_cudaPlane && !s_aerialDiagEager && m_lastAerialRegenTime.has_value();
     const auto tRun0 = std::chrono::steady_clock::now();
+    {
+        std::vector<float> utXyz(3 * static_cast<size_t>(ws.nUt));
+        for (uint32_t u = 0; u < ws.nUt; ++u)
+        {
+            utXyz[3 * u] = static_cast<float>(ws.uts[u].loc.x);
+            utXyz[3 * u + 1] = static_cast<float>(ws.uts[u].loc.y);
+            utXyz[3 * u + 2] = static_cast<float>(ws.uts[u].loc.z);
+        }
+        aerial->SetUtLocations(utXyz);
+    }
     aerial->Run(Simulator::Now().GetSeconds(), !lazyValues);
     const auto tRun1 = std::chrono::steady_clock::now();
     // The CUDA data plane gathers channel-ring slots from these blocks.
@@ -10007,18 +10033,13 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
             // first cluster (the CPU model's convention; PRX consumers expect
             // ~O(100 ns) values, not ~us absolute delays).
             params->m_delay[t] = static_cast<double>(tapIdx[t] - tapIdx[0]) / sampleRate;
-            // Per-tap angles ~ the library's cluster angles by index. Taps
-            // are merged clusters so this is approximate; the angles only
-            // feed the CPU Doppler term, which vanishes for the static
-            // calibration UEs.
-            if (ang.nCluster > 0)
-            {
-                const uint16_t c = std::min<uint16_t>(t, ang.nCluster - 1);
-                params->m_angle[AOA_INDEX][t] = ang.aoaDeg[c];
-                params->m_angle[AOD_INDEX][t] = ang.aodDeg[c];
-                params->m_angle[ZOA_INDEX][t] = ang.zoaDeg[c];
-                params->m_angle[ZOD_INDEX][t] = ang.zodDeg[c];
-            }
+            // The angles only feed the per-cluster Doppler term of the PRX and the
+            // beam sweep. The CIR already carries the per-ray Doppler phase, and a
+            // tap is not a cluster, so zenith angles of 0 zero that term for the
+            // horizontally moving UEs and static BSs rather than rotating the taps
+            // a second time.
+            params->m_angle[ZOA_INDEX][t] = 0.0;
+            params->m_angle[ZOD_INDEX][t] = 0.0;
         }
 
         params->m_rayAoaRadian.assign(nTaps, DoubleVector(nRay, 0.0));
@@ -10348,6 +10369,91 @@ ThreeGppChannelModelWgpuMezzanine::RunUncachedGpuBatch(const std::vector<LinkDes
     // plain identity here silently shuffled the attach sweep's per-gNB rows).
     NS_ABORT_MSG_IF(ws.runtimeLinks.size() != links.size(),
                     "RunUncachedGpuBatch expects a 1:1 descriptor->runtimeLink mapping");
+
+#ifdef NS3_CU3GPPCHAN
+    if (m_useAerialBackend)
+    {
+        // cu3gppchan draws this batch's links; the per-RB power is then the
+        // spectrum stage of the CPU model on the CIR taps (see CalcLongTerm and
+        // GenSpectrumChannelMatrix), with the zero Doppler of static terminals.
+        NS_ABORT_MSG_IF(m_forceBeamVariants != 0 || txPort0Only,
+                        "MEZ_BACKEND=aerial supports the plain uncached batch only");
+        // The batch terminals differ from those of the previous batch even when
+        // their number does not, so the generator is configured again.
+        m_aerialChannel.reset();
+        m_lastAerialRegenTime.reset();
+        RunAerialPipeline(ws);
+        std::vector<float> result(links.size() * numRb, 0.0F);
+        for (const auto& ctx : ws.runtimeLinks)
+        {
+            const auto matIt = m_channelMatrixMap.find(ctx.matrixKey);
+            const auto parIt = m_channelParamsMap.find(ctx.paramsKey);
+            if (matIt == m_channelMatrixMap.end() || parIt == m_channelParamsMap.end())
+            {
+                continue;
+            }
+            if (m_matValuesFilled[ctx.matrixKey] != matIt->second->m_generatedTime)
+            {
+                FillAerialHostValues(ctx.matrixKey);
+            }
+            const auto& h = matIt->second->m_channel;
+            const auto& delays = parIt->second->m_delay;
+            const PhasedArrayModel::ComplexVector& sW =
+                ctx.sBeamVec.GetSize() ? ctx.sBeamVec : ctx.sAnt->GetBeamformingVectorRef();
+            const PhasedArrayModel::ComplexVector& uW =
+                ctx.uBeamVec.GetSize() ? ctx.uBeamVec : ctx.uAnt->GetBeamformingVectorRef();
+            const uint32_t sPorts = ctx.sAnt->GetNumPorts();
+            const uint32_t uPorts = ctx.uAnt->GetNumPorts();
+            const size_t sPe = ctx.sAnt->GetNumElemsPerPort();
+            const size_t uPe = ctx.uAnt->GetNumElemsPerPort();
+            const size_t nTaps = std::min<size_t>(h.GetNumPages(), delays.size());
+            float* out = result.data() + ctx.inputIdx * numRb;
+            for (uint32_t sp = 0; sp < sPorts; ++sp)
+            {
+                const uint16_t s0 = ctx.sAnt->ArrayIndexFromPortIndex(sp, 0);
+                for (uint32_t up = 0; up < uPorts; ++up)
+                {
+                    const uint16_t u0 = ctx.uAnt->ArrayIndexFromPortIndex(up, 0);
+                    // Long term of each tap: uW^T * H * sW over the port's elements,
+                    // with the weights at the element offsets within the port
+                    std::vector<std::complex<double>> lt(nTaps);
+                    for (size_t t = 0; t < nTaps; ++t)
+                    {
+                        std::complex<double> acc{0.0, 0.0};
+                        for (size_t i = 0; i < sPe; ++i)
+                        {
+                            const uint16_t sIdx = ctx.sAnt->ArrayIndexFromPortIndex(sp, i);
+                            std::complex<double> rx{0.0, 0.0};
+                            for (size_t j = 0; j < uPe; ++j)
+                            {
+                                const uint16_t uIdx = ctx.uAnt->ArrayIndexFromPortIndex(up, j);
+                                rx += uW[uIdx - u0] * h(uIdx, sIdx, t);
+                            }
+                            acc += sW[sIdx - s0] * rx;
+                        }
+                        lt[t] = acc;
+                    }
+                    for (uint32_t rb = 0; rb < numRb; ++rb)
+                    {
+                        std::complex<double> hRb{0.0, 0.0};
+                        for (size_t t = 0; t < nTaps; ++t)
+                        {
+                            hRb += lt[t] *
+                                   std::polar(1.0, -2 * M_PI * m_batchRbFreqsD[rb] * delays[t]);
+                        }
+                        out[rb] += static_cast<float>(std::norm(hRb));
+                    }
+                }
+            }
+        }
+        m_batchM = savedBatchM;
+        ClearChannelCaches();
+        m_aerialChannel.reset();
+        m_lastAerialRegenTime.reset();
+        numRbOut = numRb;
+        return result;
+    }
+#endif
 
     // Full GPU pipeline -- never the static fast paths (always a fresh draw).
     // Lite mode: the result comes from m_specPowFlat / m_specHFlat, so skip the
