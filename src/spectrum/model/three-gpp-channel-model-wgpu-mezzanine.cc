@@ -10107,6 +10107,22 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
                 cs->m_angle[ZOA_INDEX][c] = ang.zoaDeg[c];
                 cs->m_angle[ZOD_INDEX][c] = ang.zodDeg[c];
             }
+            // The library folds the Rician scaling (TR 38.901 eq. 7.5-8) into its LOS
+            // cluster powers, while ns-3 keeps the 7.5-6 powers and applies K when it
+            // builds the coefficients; undo the scaling so both rows report the same quantity.
+            if (ctx.condition->GetLosCondition() == ChannelCondition::LOS)
+            {
+                const double kLin = std::pow(10.0, lsp.kDb / 10.0);
+                const double kFrac = kLin / (kLin + 1.0);
+                if (cs->m_clusterPower[0] >= kFrac - 1e-6)
+                {
+                    cs->m_clusterPower[0] -= kFrac;
+                    for (auto& pw : cs->m_clusterPower)
+                    {
+                        pw *= kLin + 1.0;
+                    }
+                }
+            }
             if (ang.xpr && ang.nRayPerCluster > 0)
             {
                 cs->m_crossPolarizationPowerRatios.assign(ang.nCluster,
