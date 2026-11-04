@@ -5803,9 +5803,17 @@ ThreeGppChannelModelWgpuMezzanine::ReadbackClusterParams(RefreshWorkspace& ws)
         // MEZ_PUBLISH_RAYS=1 fetches them too, without the audits and the
         // synchronous evaluation MEZ_DIAG_H forces: a test that rebuilds a
         // device realization on the CPU needs the rays, not a different route.
+        // A calibration trace (MEZ_PARAM_CSV) reports the per-ray XPR, so it needs them too.
         static const bool diagRays = []() {
             const char* e = std::getenv("MEZ_DIAG_H");
             const char* p = std::getenv("MEZ_PUBLISH_RAYS");
+#ifdef NS3_3GPP_CALIBRATION_TRACE
+            const char* c = std::getenv("MEZ_PARAM_CSV");
+            if (c && c[0] != '\0')
+            {
+                return true;
+            }
+#endif
             return (e && e[0] == '1') || (p && p[0] == '1');
         }();
         if (diagRays)
