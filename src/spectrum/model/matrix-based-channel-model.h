@@ -112,6 +112,14 @@ class MatrixBasedChannelModel : public Object
     struct ChannelParams : public SimpleRefCount<ChannelParams>
     {
         /**
+         * Doppler phase of each cluster accumulated up to m_dopplerPhaseTime, in
+         * radians (TR 38.901 Sec. 7.6.6). The spectrum model advances it at every
+         * evaluation of the link, so it stays continuous across the updates of
+         * Procedure A; it is empty until the first evaluation.
+         */
+        mutable std::vector<double> m_dopplerPhase;
+        mutable Time m_dopplerPhaseTime; ///< time the Doppler phases were last advanced to
+        /**
          * Generation time.
          */
         Time m_generatedTime;

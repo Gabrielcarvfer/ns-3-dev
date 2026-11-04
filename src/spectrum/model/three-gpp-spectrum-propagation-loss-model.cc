@@ -93,20 +93,43 @@ ThreeGppSpectrumPropagationLossModel::InExclusiveParamsContext()
     return g_exclusiveParamsContext;
 }
 
-PhasedArrayModel::ComplexVector
-ThreeGppSpectrumPropagationLossModel::ComputeClusterDoppler(
+void
+ThreeGppSpectrumPropagationLossModel::AdvanceClusterDoppler(
     Ptr<const MatrixBasedChannelModel::ChannelMatrix> channelMatrix,
     Ptr<const MatrixBasedChannelModel::ChannelParams> channelParams,
     const Vector& sSpeed,
-    const Vector& uSpeed) const
+    const Vector& uSpeed,
+    PhasedArrayModel::ComplexVector& doppler,
+    std::vector<double>* rate) const
 {
-    // Mirror CalcBeamformingGain's DopplerLoop EXACTLY so the GPU beam-sweep
-    // stays calibrated with the CPU CellScan (three-gpp-spectrum-propagation-
-    // loss-model.cc DopplerLoop). Any drift here re-opens the +0.6 dB gap.
+    // The GPU beam sweep and the per-reception evaluation share this loop, so
+    // the two stay calibrated; any drift between them re-opens a +0.6 dB gap.
     const size_t numCluster = channelMatrix->m_channel.GetNumPages();
-    const double slotTime = GetDopplerTime(channelMatrix);
-    const double factor = 2 * M_PI * slotTime * GetFrequency() / 3e8;
-    PhasedArrayModel::ComplexVector doppler(numCluster);
+    if (doppler.GetSize() != numCluster)
+    {
+        doppler = PhasedArrayModel::ComplexVector(numCluster);
+    }
+    if (rate)
+    {
+        rate->resize(numCluster);
+    }
+    // Phase rate per unit of velocity projection: 2 pi f_c / c
+    const double rateFactor = 2 * M_PI * GetFrequency() / 3e8;
+
+    // The phase is accumulated in the parameters of the link across channel
+    // updates. A fresh realization, or the first evaluation, restarts it at zero.
+    const double evalTime = GetDopplerTime(channelMatrix);
+    auto& phase = channelParams->m_dopplerPhase;
+    if (phase.size() != numCluster)
+    {
+        phase.assign(numCluster, 0.0);
+        channelParams->m_dopplerPhaseTime = Seconds(evalTime);
+    }
+    const double dt = std::max(0.0, evalTime - channelParams->m_dopplerPhaseTime.GetSeconds());
+    if (dt > 0.0)
+    {
+        channelParams->m_dopplerPhaseTime = Seconds(evalTime);
+    }
 
     // Angles come from the params; if the params were generated in the opposite
     // direction to the channel matrix, arrival/departure zenith/azimuth flip.
@@ -121,19 +144,84 @@ ThreeGppSpectrumPropagationLossModel::ComputeClusterDoppler(
                                                  : MatrixBasedChannelModel::AOD_INDEX];
     const DPV& aod = cachedAngleSincos[isSameDir ? MatrixBasedChannelModel::AOD_INDEX
                                                  : MatrixBasedChannelModel::AOA_INDEX];
+    // Make sure that all the structures that are passed to this function
+    // are of the correct dimensions before using the operator [].
+    // Per-vector NS_ASSERT_MSG so when one fires we know which dim
+    // is short rather than guessing from a bare assert line.
+    NS_ASSERT_MSG(numCluster <= channelParams->m_alpha.size(),
+                  "PRX::CBG: m_alpha.size()=" << channelParams->m_alpha.size()
+                                              << " < numCluster=" << numCluster);
+    NS_ASSERT_MSG(numCluster <= channelParams->m_D.size(),
+                  "PRX::CBG: m_D.size()=" << channelParams->m_D.size()
+                                          << " < numCluster=" << numCluster);
+    NS_ASSERT_MSG(numCluster <= channelParams->m_angle[MatrixBasedChannelModel::ZOA_INDEX].size(),
+                  "PRX::CBG: m_angle[ZOA].size()="
+                      << channelParams->m_angle[MatrixBasedChannelModel::ZOA_INDEX].size()
+                      << " < numCluster=" << numCluster);
+    NS_ASSERT_MSG(numCluster <= channelParams->m_angle[MatrixBasedChannelModel::ZOD_INDEX].size(),
+                  "PRX::CBG: m_angle[ZOD].size()="
+                      << channelParams->m_angle[MatrixBasedChannelModel::ZOD_INDEX].size()
+                      << " < numCluster=" << numCluster);
+    NS_ASSERT_MSG(numCluster <= channelParams->m_angle[MatrixBasedChannelModel::AOA_INDEX].size(),
+                  "PRX::CBG: m_angle[AOA].size()="
+                      << channelParams->m_angle[MatrixBasedChannelModel::AOA_INDEX].size()
+                      << " < numCluster=" << numCluster);
+    NS_ASSERT_MSG(numCluster <= channelParams->m_angle[MatrixBasedChannelModel::AOD_INDEX].size(),
+                  "PRX::CBG: m_angle[AOD].size()="
+                      << channelParams->m_angle[MatrixBasedChannelModel::AOD_INDEX].size()
+                      << " < numCluster=" << numCluster);
+
+    NS_ASSERT_MSG(numCluster <= zoa.size(),
+                  "PRX::CBG: m_cachedAngleSincos[ZOA].size()="
+                      << zoa.size() << " < numCluster=" << numCluster << " (isSameDir=" << isSameDir
+                      << ")");
+    NS_ASSERT_MSG(numCluster <= zod.size(),
+                  "PRX::CBG: m_cachedAngleSincos[ZOD].size()="
+                      << zod.size() << " < numCluster=" << numCluster << " (isSameDir=" << isSameDir
+                      << ")");
+    NS_ASSERT_MSG(numCluster <= aoa.size(),
+                  "PRX::CBG: m_cachedAngleSincos[AOA].size()="
+                      << aoa.size() << " < numCluster=" << numCluster << " (isSameDir=" << isSameDir
+                      << ")");
+    NS_ASSERT_MSG(numCluster <= aod.size(),
+                  "PRX::CBG: m_cachedAngleSincos[AOD].size()="
+                      << aod.size() << " < numCluster=" << numCluster << " (isSameDir=" << isSameDir
+                      << ")");
+
     for (size_t cIndex = 0; cIndex < numCluster; cIndex++)
     {
+        // alpha and D are the additional Doppler contribution of moving
+        // scatterers of 3GPP TR 37.885 v15.3.0, Sec. 6.2.3, zero unless the
+        // maximum scatterer speed of the layout is set.
         const double alpha = channelParams->m_alpha[cIndex];
         const double D = channelParams->m_D[cIndex];
-        const double tempDoppler =
-            factor *
+        // Doppler rate of the cluster, from its center angles only.
+        const double clusterRate =
+            rateFactor *
             (zoa[cIndex].first * aoa[cIndex].second * uSpeed.x +
              zoa[cIndex].first * aoa[cIndex].first * uSpeed.y + zoa[cIndex].second * uSpeed.z +
              (zod[cIndex].first * aod[cIndex].second * sSpeed.x +
               zod[cIndex].first * aod[cIndex].first * sSpeed.y + zod[cIndex].second * sSpeed.z) +
              2 * alpha * D);
-        doppler[cIndex] = std::polar(1.0, tempDoppler);
+        phase[cIndex] += clusterRate * dt;
+        // std::polar folds cos+sin into one sincos on modern libstdc++.
+        doppler[cIndex] = std::polar(1.0, phase[cIndex]);
+        if (rate)
+        {
+            (*rate)[cIndex] = clusterRate;
+        }
     }
+}
+
+PhasedArrayModel::ComplexVector
+ThreeGppSpectrumPropagationLossModel::ComputeClusterDoppler(
+    Ptr<const MatrixBasedChannelModel::ChannelMatrix> channelMatrix,
+    Ptr<const MatrixBasedChannelModel::ChannelParams> channelParams,
+    const Vector& sSpeed,
+    const Vector& uSpeed) const
+{
+    PhasedArrayModel::ComplexVector doppler;
+    AdvanceClusterDoppler(channelMatrix, channelParams, sSpeed, uSpeed, doppler, nullptr);
     return doppler;
 }
 
@@ -184,9 +272,9 @@ ThreeGppSpectrumPropagationLossModel::GetTypeId()
                 MakeBooleanChecker())
             .AddAttribute(
                 "DopplerAtChannelUpdate",
-                "If true, the Doppler phase of every cluster is evaluated at the time of "
+                "If true, the Doppler phase of every cluster is advanced only to the time of "
                 "the last update of the channel matrix and held until the next update, so "
-                "that the channel is frozen between updates. If false, it is evaluated at "
+                "that the channel is frozen between updates. If false, it is advanced at "
                 "every channel evaluation, so that the fast fading evolves between updates.",
                 BooleanValue(false),
                 MakeBooleanAccessor(
@@ -499,12 +587,7 @@ ThreeGppSpectrumPropagationLossModel::CalcBeamformingGain(
     if (!gpuHit)
     {
         const size_t numCluster = channelMatrix->m_channel.GetNumPages();
-        // compute the doppler term
-        // NOTE the update of Doppler is simplified by only taking the center angle of
-        // each cluster in to consideration.
-        const double slotTime = GetDopplerTime(channelMatrix);
-        const double factor = 2 * M_PI * slotTime * GetFrequency() / 3e8;
-        // Reused across deliveries, one per cluster count; the loop below
+        // Reused across deliveries, one per cluster count; AdvanceClusterDoppler
         // writes every element.
         static thread_local std::vector<PhasedArrayModel::ComplexVector> dopplerBySize;
         if (dopplerBySize.size() <= numCluster)
@@ -517,107 +600,17 @@ ThreeGppSpectrumPropagationLossModel::CalcBeamformingGain(
             doppler = PhasedArrayModel::ComplexVector(numCluster);
         }
 
-        // Make sure that all the structures that are passed to this function
-        // are of the correct dimensions before using the operator [].
-        // Per-vector NS_ASSERT_MSG so when one fires we know which dim
-        // is short rather than guessing from a bare assert line.
-        NS_ASSERT_MSG(numCluster <= channelParams->m_alpha.size(),
-                      "PRX::CBG: m_alpha.size()=" << channelParams->m_alpha.size()
-                                                  << " < numCluster=" << numCluster);
-        NS_ASSERT_MSG(numCluster <= channelParams->m_D.size(),
-                      "PRX::CBG: m_D.size()=" << channelParams->m_D.size()
-                                              << " < numCluster=" << numCluster);
-        NS_ASSERT_MSG(numCluster <=
-                          channelParams->m_angle[MatrixBasedChannelModel::ZOA_INDEX].size(),
-                      "PRX::CBG: m_angle[ZOA].size()="
-                          << channelParams->m_angle[MatrixBasedChannelModel::ZOA_INDEX].size()
-                          << " < numCluster=" << numCluster);
-        NS_ASSERT_MSG(numCluster <=
-                          channelParams->m_angle[MatrixBasedChannelModel::ZOD_INDEX].size(),
-                      "PRX::CBG: m_angle[ZOD].size()="
-                          << channelParams->m_angle[MatrixBasedChannelModel::ZOD_INDEX].size()
-                          << " < numCluster=" << numCluster);
-        NS_ASSERT_MSG(numCluster <=
-                          channelParams->m_angle[MatrixBasedChannelModel::AOA_INDEX].size(),
-                      "PRX::CBG: m_angle[AOA].size()="
-                          << channelParams->m_angle[MatrixBasedChannelModel::AOA_INDEX].size()
-                          << " < numCluster=" << numCluster);
-        NS_ASSERT_MSG(numCluster <=
-                          channelParams->m_angle[MatrixBasedChannelModel::AOD_INDEX].size(),
-                      "PRX::CBG: m_angle[AOD].size()="
-                          << channelParams->m_angle[MatrixBasedChannelModel::AOD_INDEX].size()
-                          << " < numCluster=" << numCluster);
-
-        // check if channelParams structure is generated in direction s-to-u or u-to-s
-        const bool isSameDir = channelParams->m_nodeIds == channelMatrix->m_nodeIds;
-
-        // if channel params is generated in the same direction in which we
-        // generate the channel matrix, angles and zenith of departure and arrival are ok,
-        // just set them to corresponding variable that will be used for the generation
-        // of channel matrix, otherwise we need to flip angles and zeniths of departure and arrival
-        using DPV = std::vector<std::pair<double, double>>;
-        const auto& cachedAngleSincos = channelParams->m_cachedAngleSincos;
-        NS_ASSERT_MSG(cachedAngleSincos.size() > MatrixBasedChannelModel::ZOD_INDEX,
-                      "Cached angle sin/cos not initialized");
-        const DPV& zoa = cachedAngleSincos[isSameDir ? MatrixBasedChannelModel::ZOA_INDEX
-                                                     : MatrixBasedChannelModel::ZOD_INDEX];
-        const DPV& zod = cachedAngleSincos[isSameDir ? MatrixBasedChannelModel::ZOD_INDEX
-                                                     : MatrixBasedChannelModel::ZOA_INDEX];
-        const DPV& aoa = cachedAngleSincos[isSameDir ? MatrixBasedChannelModel::AOA_INDEX
-                                                     : MatrixBasedChannelModel::AOD_INDEX];
-        const DPV& aod = cachedAngleSincos[isSameDir ? MatrixBasedChannelModel::AOD_INDEX
-                                                     : MatrixBasedChannelModel::AOA_INDEX];
-        NS_ASSERT_MSG(numCluster <= zoa.size(),
-                      "PRX::CBG: m_cachedAngleSincos[ZOA].size()="
-                          << zoa.size() << " < numCluster=" << numCluster
-                          << " (isSameDir=" << isSameDir << ")");
-        NS_ASSERT_MSG(numCluster <= zod.size(),
-                      "PRX::CBG: m_cachedAngleSincos[ZOD].size()="
-                          << zod.size() << " < numCluster=" << numCluster
-                          << " (isSameDir=" << isSameDir << ")");
-        NS_ASSERT_MSG(numCluster <= aoa.size(),
-                      "PRX::CBG: m_cachedAngleSincos[AOA].size()="
-                          << aoa.size() << " < numCluster=" << numCluster
-                          << " (isSameDir=" << isSameDir << ")");
-        NS_ASSERT_MSG(numCluster <= aod.size(),
-                      "PRX::CBG: m_cachedAngleSincos[AOD].size()="
-                          << aod.size() << " < numCluster=" << numCluster
-                          << " (isSameDir=" << isSameDir << ")");
-
+        // Per-cluster Doppler phasors at the evaluation time and, for the
+        // Doppler-binned cache fill of the back-end, the rate of every cluster.
         static thread_local std::vector<double> dopplerPhase;
         {
             SLS_PHASE_SCOPE("PRX::CBG::DopplerLoop");
-            dopplerPhase.resize(numCluster);
-            for (size_t cIndex = 0; cIndex < numCluster; cIndex++)
-            {
-                // Compute alpha and D as described in 3GPP TR 37.885 v15.3.0, Sec. 6.2.3
-                // These terms account for an additional Doppler contribution due to the
-                // presence of moving objects in the surrounding environment, such as in
-                // vehicular scenarios.
-                // This contribution is applied only to the delayed (reflected) paths and
-                // must be properly configured by setting the value of
-                // m_vScatt, which is defined as "maximum speed of the vehicle in the
-                // layout".
-                // By default, m_vScatt is set to 0, so there is no additional Doppler
-                // contribution.
-
-                const double alpha = channelParams->m_alpha[cIndex];
-                const double D = channelParams->m_D[cIndex];
-
-                // cluster angle angle[direction][n], where direction = 0(aoa), 1(zoa).
-                const double tempDoppler =
-                    factor * (zoa[cIndex].first * aoa[cIndex].second * uSpeed.x +
-                              zoa[cIndex].first * aoa[cIndex].first * uSpeed.y +
-                              zoa[cIndex].second * uSpeed.z +
-                              (zod[cIndex].first * aod[cIndex].second * sSpeed.x +
-                               zod[cIndex].first * aod[cIndex].first * sSpeed.y +
-                               zod[cIndex].second * sSpeed.z) +
-                              2 * alpha * D);
-                // std::polar folds cos+sin into one sincos on modern libstdc++.
-                doppler[cIndex] = std::polar(1.0, tempDoppler);
-                dopplerPhase[cIndex] = tempDoppler; // raw phase (= rate * now), for
-                                                    // the Doppler-binned cache fill
-            }
+            AdvanceClusterDoppler(channelMatrix,
+                                  channelParams,
+                                  sSpeed,
+                                  uSpeed,
+                                  doppler,
+                                  &dopplerPhase);
         } // PRX::CBG::DopplerLoop
 
         NS_ASSERT(numCluster <= doppler.GetSize());

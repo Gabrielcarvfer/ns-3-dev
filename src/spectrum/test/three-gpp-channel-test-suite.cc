@@ -3328,6 +3328,129 @@ ThreeGppDeclinedDeferralTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * Test case for the continuity of the per-cluster Doppler phase across channel
+ * updates: the phase of a cluster accumulates its rate over the time elapsed
+ * since the previous evaluation of the link, so that a change of the cluster
+ * angles (Procedure A) changes the rate from then on without a phase jump.
+ */
+class ThreeGppDopplerContinuityTest : public TestCase
+{
+  public:
+    ThreeGppDopplerContinuityTest();
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Set the center angles of the single cluster of the parameters.
+     *
+     * @param params the channel parameters
+     * @param zoaRad zenith of arrival, in radians
+     * @param aoaRad azimuth of arrival, in radians
+     */
+    static void SetAngles(Ptr<ThreeGppChannelModel::ThreeGppChannelParams> params,
+                          double zoaRad,
+                          double aoaRad);
+
+    /**
+     * Evaluate the Doppler phasor of the cluster at the current time and check its phase.
+     *
+     * @param expectedRad the expected phase, in radians
+     * @param what description of the check
+     */
+    void Check(double expectedRad, const std::string& what);
+
+    Ptr<ThreeGppSpectrumPropagationLossModel> m_model;         ///< the spectrum model
+    Ptr<MatrixBasedChannelModel::ChannelMatrix> m_matrix;      ///< one-cluster channel matrix
+    Ptr<ThreeGppChannelModel::ThreeGppChannelParams> m_params; ///< its parameters
+};
+
+ThreeGppDopplerContinuityTest::ThreeGppDopplerContinuityTest()
+    : TestCase("The Doppler phase of a cluster is continuous across a change of its angles")
+{
+}
+
+void
+ThreeGppDopplerContinuityTest::SetAngles(Ptr<ThreeGppChannelModel::ThreeGppChannelParams> params,
+                                         double zoaRad,
+                                         double aoaRad)
+{
+    // (sin, cos) of every cluster angle, in the order AOA, ZOA, AOD, ZOD; the
+    // angles themselves only have to exist for the dimension checks
+    params->m_angle.assign(4, {0.0});
+    params->m_cachedAngleSincos.assign(4, {{0.0, 1.0}});
+    params->m_cachedAngleSincos[MatrixBasedChannelModel::AOA_INDEX] = {
+        {std::sin(aoaRad), std::cos(aoaRad)}};
+    params->m_cachedAngleSincos[MatrixBasedChannelModel::ZOA_INDEX] = {
+        {std::sin(zoaRad), std::cos(zoaRad)}};
+}
+
+void
+ThreeGppDopplerContinuityTest::Check(double expectedRad, const std::string& what)
+{
+    // Only the receiver moves, along x, so the cluster rate is 2 pi f v sin(zoa) cos(aoa) / c
+    const auto doppler =
+        m_model->ComputeClusterDoppler(m_matrix, m_params, Vector(0, 0, 0), Vector(10, 0, 0));
+    NS_TEST_ASSERT_MSG_EQ(doppler.GetSize(), 1, "one cluster expected");
+    NS_TEST_ASSERT_MSG_EQ_TOL(std::arg(doppler[0]), expectedRad, 1e-6, what);
+}
+
+void
+ThreeGppDopplerContinuityTest::DoRun()
+{
+    Ptr<ThreeGppChannelModel> channelModel = CreateObject<ThreeGppChannelModel>();
+    channelModel->SetAttribute("Frequency", DoubleValue(4e9));
+    channelModel->SetAttribute("Scenario", StringValue("UMa"));
+    m_model = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    m_model->SetChannelModel(channelModel);
+
+    m_matrix = Create<MatrixBasedChannelModel::ChannelMatrix>();
+    m_matrix->m_channel = MatrixBasedChannelModel::Complex3DVector(1, 1, 1);
+    m_matrix->m_nodeIds = {1, 2};
+    m_matrix->m_generatedTime = Seconds(0);
+    m_params = Create<ThreeGppChannelModel::ThreeGppChannelParams>();
+    m_params->m_nodeIds = {1, 2};
+    m_params->m_alpha = {0.0};
+    m_params->m_D = {0.0};
+
+    // Rate of a cluster arriving along +x (zoa 90 deg, aoa 0), then along 60 deg of azimuth
+    const double rate1 = 2 * M_PI * 4e9 * 10.0 / 3e8;
+    const double rate2 = rate1 * std::cos(M_PI / 3);
+    SetAngles(m_params, M_PI / 2, 0.0);
+    Simulator::Schedule(Seconds(0),
+                        &ThreeGppDopplerContinuityTest::Check,
+                        this,
+                        0.0,
+                        "first evaluation starts at phase zero");
+    Simulator::Schedule(MilliSeconds(1),
+                        &ThreeGppDopplerContinuityTest::Check,
+                        this,
+                        rate1 * 1e-3,
+                        "phase after 1 ms at the first rate");
+    // Repeated evaluation at the same time does not advance the phase
+    Simulator::Schedule(MilliSeconds(1),
+                        &ThreeGppDopplerContinuityTest::Check,
+                        this,
+                        rate1 * 1e-3,
+                        "same time, same phase");
+    Simulator::Schedule(MilliSeconds(1),
+                        &ThreeGppDopplerContinuityTest::SetAngles,
+                        m_params,
+                        M_PI / 2,
+                        M_PI / 3);
+    // With the old absolute-time phase this would be rate2 * 2 ms, a jump at the update
+    Simulator::Schedule(MilliSeconds(2),
+                        &ThreeGppDopplerContinuityTest::Check,
+                        this,
+                        rate1 * 1e-3 + rate2 * 1e-3,
+                        "phase continues at the new rate");
+    Simulator::Run();
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * Test case for the channel reciprocity of the ThreeGppChannelModel class, as assumed for
  * instance by TDD systems. Checks that:
  * 1) querying the channel in the reverse direction reuses the same stored realization
@@ -11461,6 +11584,7 @@ ThreeGppChannelTestSuite::DoSetup()
 ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     : TestSuite("three-gpp-channel", Type::UNIT)
 {
+    AddTestCase(new ThreeGppDopplerContinuityTest(), TestCase::Duration::QUICK);
     // First: the port-to-element contract every ported evaluation, on the CPU
     // or on a device, is checked against further down.
     AddTestCase(new ThreeGppCalcLongTermPortOffsetTest(), TestCase::Duration::QUICK);

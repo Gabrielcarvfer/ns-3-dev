@@ -94,7 +94,7 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
      * @return per-cluster unit phasors exp(j*phase[c]); size = numCluster
      */
     /**
-     * Time at which the Doppler phase of a channel evaluation is computed.
+     * Time up to which the Doppler phase of a link is advanced by an evaluation.
      *
      * The current simulation time by default, so that the phase of each cluster
      * rotates between channel updates; with DopplerAtChannelUpdate, the time of
@@ -111,6 +111,42 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
      */
     bool IsDopplerAtChannelUpdate() const;
 
+    /**
+     * Advance the Doppler phase of every cluster of a link to the evaluation time
+     * of GetDopplerTime and return the per-cluster phasors.
+     *
+     * The phase of cluster n accumulates as phi_n += nu_n * dt, where nu_n is the
+     * Doppler rate given by the current cluster angles and node velocities and dt
+     * is the time elapsed since the previous evaluation of the link, so that the
+     * phase stays continuous when Procedure A changes the angles of the clusters.
+     * The phase is kept in the channel parameters of the link, so any evaluator
+     * of the same realization sees the same phase; it restarts at zero when the
+     * parameters are first evaluated or when their number of clusters changes.
+     *
+     * @param channelMatrix the channel matrix being evaluated
+     * @param channelParams the channel parameters of the link
+     * @param sSpeed velocity of the transmitter
+     * @param uSpeed velocity of the receiver
+     * @param doppler receives the per-cluster Doppler phasors
+     * @param rate if not null, receives the Doppler rate of every cluster in rad/s
+     */
+    void AdvanceClusterDoppler(Ptr<const MatrixBasedChannelModel::ChannelMatrix> channelMatrix,
+                               Ptr<const MatrixBasedChannelModel::ChannelParams> channelParams,
+                               const Vector& sSpeed,
+                               const Vector& uSpeed,
+                               PhasedArrayModel::ComplexVector& doppler,
+                               std::vector<double>* rate) const;
+
+    /**
+     * Per-cluster Doppler phasors of a link at the evaluation time, see
+     * AdvanceClusterDoppler.
+     *
+     * @param channelMatrix the channel matrix being evaluated
+     * @param channelParams the channel parameters of the link
+     * @param sSpeed velocity of the transmitter
+     * @param uSpeed velocity of the receiver
+     * @return the per-cluster Doppler phasors
+     */
     PhasedArrayModel::ComplexVector ComputeClusterDoppler(
         Ptr<const MatrixBasedChannelModel::ChannelMatrix> channelMatrix,
         Ptr<const MatrixBasedChannelModel::ChannelParams> channelParams,
@@ -473,7 +509,7 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
     //! mutate input params in place in CalcBeamformingGain instead of deep-copying
     //! (only safe when the spectrum channel passes exclusively-owned copies)
     bool m_inPlaceParams{false};
-    //! evaluate the Doppler phase at the last channel update instead of at every evaluation
+    //! advance the Doppler phase only at channel updates instead of at every evaluation
     bool m_dopplerAtChannelUpdate{false};
 };
 } // namespace ns3
