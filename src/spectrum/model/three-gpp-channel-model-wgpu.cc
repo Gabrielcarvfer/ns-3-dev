@@ -2211,11 +2211,12 @@ SlsChanWgpu::calClusterRay(uint32_t nSite, uint32_t nUT, float nowSec)
         ssDispatchBuf_ = makeBuffer(sizeof(du), WGPUBufferUsage_Uniform | WGPUBufferUsage_Storage);
     }
     queue_.writeBuffer(ssDispatchBuf_, 0, &du, sizeof(du));
-    // Procedure-A state, one 264 B DriftState record per grid slot. Grow-on-demand
+    // Procedure-A state, one 3476 B DriftState record per grid slot (264 B of
+    // cluster state plus the per-ray Doppler phases and rates). Grow-on-demand
     // with zero fill (valid = 0): a grown grid renumbers nothing here (indices are
     // stable per node), but any record beyond the old size starts invalid.
     {
-        const uint64_t stateSz = uint64_t(nSlots) * 264u;
+        const uint64_t stateSz = uint64_t(nSlots) * 3476u;
         growLinkBuffer(driftStateBuf_, stateSz, WGPUBufferUsage_Storage, nullptr);
     }
 
@@ -2489,6 +2490,7 @@ SlsChanWgpu::driftClustersGpu(float nowSec,
     E(ea, 2, ssCmnLinkBuf_, sizeof(SsCmnParams));
     E(ea, 3, clusterParamsBuf_);
     E(ea, 4, rngStatesBuf_);
+    E(ea, 6, clusterOutputsBuf_);
     E(ea, 7, clusterSkipBuf_);
     E(ea, 9, driftStateBuf_);
     E(ea, 10, driftUniBuf_);
@@ -4346,7 +4348,9 @@ SlsChanWgpu::ltRayDispatch(const std::vector<uint32_t>& metaMaps,
                            uint32_t nReq,
                            uint32_t maxPages,
                            uint32_t maxPp,
-                           uint32_t nRays)
+                           uint32_t nRays,
+                           bool rayDoppler,
+                           float nowSec)
 {
     const uint32_t nLinks = uint32_t(links.size() / 4);
     if (!device_ || nReq == 0 || maxPages == 0 || maxPp == 0 || nRays == 0 || nLinks == 0 ||
@@ -4407,7 +4411,9 @@ SlsChanWgpu::ltRayDispatch(const std::vector<uint32_t>& metaMaps,
     {
         uint32_t nReq, maxPages, maxPp, nRays;
         float lambda0;
-        uint32_t wgX, nLinks, pad2;
+        uint32_t wgX, nLinks, rayDop;
+        float nowSec;
+        uint32_t pad3, pad4, pad5;
     } par{nReq,
           maxPages,
           maxPp,
@@ -4415,7 +4421,17 @@ SlsChanWgpu::ltRayDispatch(const std::vector<uint32_t>& metaMaps,
           centerFreqHzCache_ > 0.0f ? 3.0e8f / centerFreqHzCache_ : 0.0f,
           wgX,
           nLinks,
+          rayDoppler ? 1u : 0u,
+          nowSec,
+          0,
+          0,
           0};
+
+    // The kernel binds the Procedure-A state (per-ray Doppler phases) whether or not it applies it
+    if (!driftStateBuf_)
+    {
+        return false;
+    }
 
     const uint64_t fieldBytes = uint64_t(nLinks) * 481ull * 11ull * sizeof(std::complex<float>);
     if (!ensureB(lrParBuf_, sizeof(par), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst) ||
@@ -4469,6 +4485,7 @@ SlsChanWgpu::ltRayDispatch(const std::vector<uint32_t>& metaMaps,
     E(e2, 133, lrWBuf_, std::max<uint64_t>(weights.size() * 8, 256));
     E(e2, 134, dhLtCacheBuf_, dhLtCacheBuf_.getSize());
     E(e2, 135, lrFieldBuf_, fieldBytes);
+    E(e2, 137, driftStateBuf_, driftStateBuf_.getSize());
     WGPUBindGroupDescriptor bgd1{};
     wgpu::BindGroupLayout bgLayout8 = lrFieldPipeline_.getBindGroupLayout(0);
     ScopedRelease<wgpu::BindGroupLayout> bgLayout8Release(bgLayout8);

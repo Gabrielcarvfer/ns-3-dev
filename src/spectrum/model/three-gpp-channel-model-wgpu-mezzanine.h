@@ -187,10 +187,19 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
         static const uint32_t n = []() -> uint32_t {
             const char* e = std::getenv("MEZ_DOPPLER_BINS");
             const long v = e ? std::atol(e) : 0;
-            return v > 0 ? std::min<long>(v, 8) : 0;
+            return v > 0 && !RayDopplerOn() ? std::min<long>(v, 8) : 0;
         }();
         return n;
     }
+
+    /**
+     * @return true when the ray long terms carry the per-ray Doppler phase of
+     * TR 38.901 7.6.6 (MEZ_RAY_DOPPLER=1), regenerated at every evaluation
+     */
+    static bool RayDopplerOn();
+
+    /// @return true when the regenerated ray long terms apply the per-ray phase (MEZ_RAY_DOPPLER=1)
+    static bool RayDopplerPhaseOn();
 
     // Deferred spectrum-matrix batching (MEZ_DEFER_H=1): PRX enqueues each
     // eval's contraction; one flush per simulation timestamp executes the
@@ -1169,15 +1178,15 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     /// device CIR instead of uploaded from the host matrix.
     struct AerialLinkRef
     {
-        uint32_t cell{0};  ///< generator cell index
-        uint32_t ut{0};    ///< generator UT index
-        uint32_t nTaps{0}; ///< pages the link carries
-        uint32_t uRows{0}; ///< UE panel rows
-        uint32_t uCols{0}; ///< UE panel cols
-        uint32_t uPols{0}; ///< UE polarizations
-        uint32_t sRows{0}; ///< BS panel rows
-        uint32_t sCols{0}; ///< BS panel cols
-        uint32_t sPols{0}; ///< BS polarizations
+        uint32_t cell{0};      ///< generator cell index
+        uint32_t ut{0};        ///< generator UT index
+        uint32_t nTaps{0};     ///< pages the link carries
+        uint32_t uRows{0};     ///< UE panel rows
+        uint32_t uCols{0};     ///< UE panel cols
+        uint32_t uPols{0};     ///< UE polarizations
+        uint32_t sRows{0};     ///< BS panel rows
+        uint32_t sCols{0};     ///< BS panel cols
+        uint32_t sPols{0};     ///< BS polarizations
         uint64_t paramsKey{0}; ///< key of the link's channel parameters
     };
 

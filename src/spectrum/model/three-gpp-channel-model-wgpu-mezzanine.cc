@@ -1440,15 +1440,38 @@ ThreeGppChannelModelWgpuMezzanine::TryDeferSpectrumChannelMatrixLtRay(
         return e && e[0] == '1';
     }();
     SlsChanDataPlane* gpu = DataPlane();
+    // Per-ray Doppler audit: how many evaluations the ray path serves and why it
+    // declines the rest (MEZ_RAY_DOPPLER set; one line per 200k calls).
+    static uint64_t s_rdCalls = 0;
+    static uint64_t s_rdDecl[4] = {0, 0, 0, 0}; // gate, no slot, shape, ring
+    auto rdAudit = [&](int why) {
+        if (why >= 0)
+        {
+            ++s_rdDecl[why];
+        }
+        if (RayDopplerOn() && (++s_rdCalls % 200000) == 1)
+        {
+            std::fprintf(
+                stderr,
+                "[RAYDOP] ltray calls=%llu declined gate=%llu slot=%llu shape=%llu ring=%llu\n",
+                (unsigned long long)s_rdCalls,
+                (unsigned long long)s_rdDecl[0],
+                (unsigned long long)s_rdDecl[1],
+                (unsigned long long)s_rdDecl[2],
+                (unsigned long long)s_rdDecl[3]);
+        }
+    };
     if (!m_ltRayOn || !s_ltResident || !gpu || !chanMatrix || ltPairKey == 0 ||
         ltGeneratedTime != m_rayGridGen)
     {
+        rdAudit(0);
         return nullptr;
     }
     const auto slotIt =
         m_rayLinkSlot.find(GetKey(chanMatrix->m_nodeIds.first, chanMatrix->m_nodeIds.second));
     if (slotIt == m_rayLinkSlot.end())
     {
+        rdAudit(1);
         return nullptr;
     }
     const auto& H = chanMatrix->m_channel;
@@ -1464,6 +1487,7 @@ ThreeGppChannelModelWgpuMezzanine::TryDeferSpectrumChannelMatrixLtRay(
         uPorts * uPE != uE || sPorts * sPE != sE || nClus * rxtx > LtRing().wideElems ||
         sW.GetSize() < uint64_t(sPE) || uW.GetSize() < uint64_t(uPE))
     {
+        rdAudit(2);
         return nullptr;
     }
 
@@ -1477,9 +1501,11 @@ ThreeGppChannelModelWgpuMezzanine::TryDeferSpectrumChannelMatrixLtRay(
     }
     if (lrec.offElems == UINT32_MAX)
     {
+        rdAudit(3);
         return nullptr;
     }
     lrec.gen = ltGeneratedTime;
+    rdAudit(-1);
 
     // --- stage the lt-ray request (maps + weight templates, wave-local) ---
     // A panel's port-element map is fixed, so it is written once per wave per
@@ -1545,18 +1571,23 @@ ThreeGppChannelModelWgpuMezzanine::TryDeferSpectrumChannelMatrixLtRay(
     m_ltRayMeta.insert(m_ltRayMeta.end(), metaVals, metaVals + 16);
     m_ltRayFb.push_back({chanMatrix, metaBase});
 
-    return TryDeferSpectrumChannelMatrix(std::vector<std::complex<double>>{},
-                                         clusterDelays,
-                                         doppler,
-                                         sqrtVit,
-                                         numRb,
-                                         numRxPorts,
-                                         numTxPorts,
-                                         psd,
-                                         ltPairKey,
-                                         ltBeamsKey,
-                                         ltGeneratedTime,
-                                         nClus * rxtx);
+    // With per-ray Doppler the long term already carries the phase of every ray
+    static const std::vector<std::complex<double>> kUnity(64, {1.0, 0.0});
+    return TryDeferSpectrumChannelMatrix(
+        std::vector<std::complex<double>>{},
+        clusterDelays,
+        RayDopplerPhaseOn()
+            ? std::vector<std::complex<double>>(kUnity.begin(), kUnity.begin() + nClus)
+            : doppler,
+        sqrtVit,
+        numRb,
+        numRxPorts,
+        numTxPorts,
+        psd,
+        ltPairKey,
+        ltBeamsKey,
+        ltGeneratedTime,
+        nClus * rxtx);
 }
 
 bool
@@ -1631,10 +1662,38 @@ ThreeGppChannelModelWgpuMezzanine::RayDeclineReason(Ptr<const ChannelMatrix> mat
 }
 
 bool
+ThreeGppChannelModelWgpuMezzanine::RayDopplerOn()
+{
+    // MEZ_RAY_DOPPLER=1: the ray long terms carry the per-ray Doppler phase of
+    // TR 38.901 7.6.6, so every evaluation regenerates them at its own time.
+    // MEZ_RAY_DOPPLER=2 regenerates them the same way without the phase (a
+    // plumbing check: it must reproduce the cached long terms).
+    static const bool on = []() {
+        const char* e = std::getenv("MEZ_RAY_DOPPLER");
+        return e && (e[0] == '1' || e[0] == '2');
+    }();
+    return on;
+}
+
+bool
+ThreeGppChannelModelWgpuMezzanine::RayDopplerPhaseOn()
+{
+    static const bool on = []() {
+        const char* e = std::getenv("MEZ_RAY_DOPPLER");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
+bool
 ThreeGppChannelModelWgpuMezzanine::DeferLtProbe(uint64_t ltPairKey,
                                                 uint64_t ltBeamsKey,
                                                 Time ltGeneratedTime) const
 {
+    if (RayDopplerOn())
+    {
+        return false; // a resident long term is stale at any later time
+    }
     static const bool s_ltResident = []() {
         const char* e = std::getenv("MEZ_LT_RESIDENT");
         return e && e[0] == '1';
@@ -2527,7 +2586,9 @@ ThreeGppChannelModelWgpuMezzanine::SubmitDeferredWave() const
                                            nSub,
                                            maxPages,
                                            maxPp,
-                                           m_rayNRays);
+                                           m_rayNRays,
+                                           RayDopplerPhaseOn(),
+                                           float(Simulator::Now().GetSeconds()));
             }
             if (!rayOk)
             {
@@ -12407,9 +12468,9 @@ ThreeGppChannelModelWgpuMezzanine::ServeCpuMissEntry(
         const auto& ltVals = longTerm->GetValues();
         const auto* ltRaw = reinterpret_cast<const double*>(&ltVals[0]);
         const auto* dRaw = reinterpret_cast<const double*>(delayT.data());
-        // Doppler binning: assign each cluster to a rate bin (rate =
-        // rawPhase / now, since the Doppler phase is linear in t with zero
-        // intercept). Cluster c's contraction lands in its bin's partial
+        // Doppler binning: assign each cluster to a rate bin (dopplerPhase
+        // carries the Doppler rate of every cluster in rad/s). Cluster c's
+        // contraction lands in its bin's partial
         // region; the collapsed region is the sum of the partials, exactly
         // the frozen H at fill time. The serve re-collapses with per-bin
         // rotation, so the served H tracks Doppler between refills.
@@ -12418,13 +12479,13 @@ ThreeGppChannelModelWgpuMezzanine::ServeCpuMissEntry(
         std::array<uint8_t, 64> clusterBin{};
         eRef.nBins = 0;
         if (nBins > 0 && dopplerPhase && dopplerPhase->size() >= numCluster &&
-            numCluster <= clusterBin.size() && nowSec > 0.0)
+            numCluster <= clusterBin.size())
         {
             double kMin = std::numeric_limits<double>::max();
             double kMax = std::numeric_limits<double>::lowest();
             for (size_t c = 0; c < numCluster; ++c)
             {
-                const double k = (*dopplerPhase)[c] / nowSec;
+                const double k = (*dopplerPhase)[c];
                 kMin = std::min(kMin, k);
                 kMax = std::max(kMax, k);
             }
@@ -12433,7 +12494,7 @@ ThreeGppChannelModelWgpuMezzanine::ServeCpuMissEntry(
             std::array<uint32_t, 8> rateN{};
             for (size_t c = 0; c < numCluster; ++c)
             {
-                const double k = (*dopplerPhase)[c] / nowSec;
+                const double k = (*dopplerPhase)[c];
                 uint32_t b =
                     span > 0.0 ? std::min<uint32_t>(nBins - 1, uint32_t((k - kMin) / span * nBins))
                                : 0u;

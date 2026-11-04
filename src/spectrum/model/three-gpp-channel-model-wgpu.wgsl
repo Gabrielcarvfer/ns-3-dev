@@ -1230,6 +1230,12 @@ struct DriftState {
     rTau    : f32, // delay scaling factor of the scenario table
     d3d     : f32, // 3D distance the LOS ray phase was drawn at (m); the Doppler term carries the motion since
     cTau    : f32, // LOS delay scaling (7.5-3) the delays carry; 1 without a LOS ray
+    // Per-ray Doppler state (MEZ_RAY_DOPPLER=1, TR 38.901 7.6.6): entries 0..399 are
+    // the cluster-rays, 400 the LOS ray; the phase of a ray at time t is
+    // rayPhase + rayRate * (t - rayTime), with rayTime the last refresh.
+    rayPhase : array<f32, 401>, // rad, at the last refresh
+    rayRate  : array<f32, 401>, // rad/s, from the ray angles of the last refresh
+    rayTime  : f32,             // s
 }
 @group(1) @binding(9)  var<storage, read_write> cray_state : array<DriftState>;
 struct DriftUniforms {
@@ -1246,6 +1252,17 @@ struct DriftUniforms {
 @group(1) @binding(11) var<storage, read_write> cray_delta : array<f32>;
 // The link table (SlotDesc), see slot_desc.
 @group(1) @binding(12) var<storage, read> cray_slots : array<SlotDesc>;
+const RAYDOP_LOS : u32 = 400u; // index of the LOS ray in DriftState.rayPhase / rayRate
+
+// Doppler rate of a ray, 2 pi (r_rx . v_rx + r_tx . v_tx) / lambda0 (7.6-45), with
+// the velocities in the horizontal plane; angles in degrees.
+fn ray_dop_rate(tZOA: f32, pAOA: f32, tZOD: f32, pAOD: f32, vRx: vec2f, vTx: vec2f, lambda0: f32) -> f32 {
+    let a = tZOA * DEG2RAD; let b = pAOA * DEG2RAD;
+    let c = tZOD * DEG2RAD; let d = pAOD * DEG2RAD;
+    let rRx = vec2f(sin(a) * cos(b), sin(a) * sin(b));
+    let rTx = vec2f(sin(c) * cos(d), sin(c) * sin(d));
+    return TWO_PI * (dot(rRx, vRx) + dot(rTx, vTx)) / lambda0;
+}
 
 // -- group 2: generate_cir_kernel -----------------------------------------
 // Small uniform-layout struct holding ONLY the SsCmnParams fields the
@@ -1955,6 +1972,32 @@ fn cal_cluster_ray_kernel(
         }
     }
 
+    // --------------- 4b. Per-ray Doppler state: phase 0 at the draw, rate from the ray angles ---------------
+    {
+        let vRxD = vec2f(ut.velocity[0], ut.velocity[1]);
+        var vTxD = vec2f(0.0, 0.0);
+        if cray_disp.sparseSlots != 0u { vTxD = cray_slots[link_idx].vTx.xy; }
+        let lam = cray_buf_cmn.lambda_0;
+        let link_base = link_idx * PACKED_LINK_STRIDE;
+        for (var c = 0u; c < n_cluster; c++) {
+            for (var r = 0u; r < n_ray; r++) {
+                let idx = c * MAX_RAYS + r;
+                let rate = ray_dop_rate(cray_packed_out[link_base + PACKED_OFF_ZOA + idx],
+                                        cray_packed_out[link_base + PACKED_OFF_AOA + idx],
+                                        cray_packed_out[link_base + PACKED_OFF_ZOD + idx],
+                                        cray_packed_out[link_base + PACKED_OFF_AOD + idx],
+                                        vRxD, vTxD, lam);
+                cray_state[link_idx].rayPhase[idx] = 0.0;
+                cray_state[link_idx].rayRate[idx] = rate;
+            }
+        }
+        cray_state[link_idx].rayPhase[RAYDOP_LOS] = 0.0;
+        cray_state[link_idx].rayRate[RAYDOP_LOS] = ray_dop_rate(lk.theta_LOS_ZOA, lk.phi_LOS_AOA,
+                                                                lk.theta_LOS_ZOD, lk.phi_LOS_AOD,
+                                                                vRxD, vTxD, lam);
+        cray_state[link_idx].rayTime = cray_disp.refTime;
+    }
+
     // --------------- 5. Write output ---------------
     cray_buf_cluster[link_idx].nCluster        = n_cluster;
     cray_buf_cluster[link_idx].nRayPerCluster  = n_ray;
@@ -2145,6 +2188,29 @@ fn drift_cluster_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     cray_buf_cluster[link].strongest2[0] = s0;
     cray_buf_cluster[link].strongest2[1] = s1;
+    // Per-ray Doppler state (7.6.6): the phase accumulates the old rate over
+    // the interval, then the rate follows the shifted ray angles.
+    {
+        let lam = cray_buf_cmn.lambda_0;
+        let pbase = link * PACKED_LINK_STRIDE;
+        let rdt = nowSec - cray_state[link].rayTime;
+        for (var n = 0u; n < nc; n++) {
+            for (var m = 0u; m < 20u; m++) {
+                let cr = n * 20u + m;
+                let ra = wrap_ray(cray_packed_out[pbase + PACKED_OFF_AOA + cr] + (nAoa[n] - aoa[n]),
+                                  cray_packed_out[pbase + PACKED_OFF_ZOA + cr] + (nZoa[n] - zoa[n]));
+                let rdd = wrap_ray(cray_packed_out[pbase + PACKED_OFF_AOD + cr] + (nAod[n] - aod[n]),
+                                   cray_packed_out[pbase + PACKED_OFF_ZOD + cr] + (nZod[n] - zod[n]));
+                cray_state[link].rayPhase[cr] = cray_state[link].rayPhase[cr] + cray_state[link].rayRate[cr] * rdt;
+                cray_state[link].rayRate[cr] = ray_dop_rate(ra.y, ra.x, rdd.y, rdd.x, vRx, vTx, lam);
+            }
+        }
+        cray_state[link].rayPhase[RAYDOP_LOS] = cray_state[link].rayPhase[RAYDOP_LOS] + cray_state[link].rayRate[RAYDOP_LOS] * rdt;
+        cray_state[link].rayRate[RAYDOP_LOS] = ray_dop_rate(lk.theta_LOS_ZOA, lk.phi_LOS_AOA,
+                                                            lk.theta_LOS_ZOD, lk.phi_LOS_AOD,
+                                                            vRx, vTx, lam);
+        cray_state[link].rayTime = nowSec;
+    }
     cray_state[link].genTime = nowSec;
     // The link parameters were re-evaluated at the current distance; the LOS
     // ray keeps the phase it was drawn with.
@@ -4469,7 +4535,11 @@ struct LrPar
     lambda0: f32,
     wg_x: u32,    // workgroups along x; a slot-wide wave needs a 2-D dispatch
     n_links: u32, // distinct links in this dispatch (field table rows)
-    pad2: u32,
+    ray_dop: u32, // 1 = apply the per-ray Doppler phase of lr_state at now_sec
+    now_sec: f32, // evaluation time of this wave (s)
+    pad3: u32,
+    pad4: u32,
+    pad5: u32,
 };
 @group(0) @binding(130) var<uniform> lr_par: LrPar;
 @group(0) @binding(131) var<storage, read> lr_mm: array<u32>;           // [meta | maps]
@@ -4480,6 +4550,8 @@ struct LrPar
 // vec2f per slot, MAT_FIELD_PRE_CR slots per link, LOS in the last slot).
 @group(0) @binding(135) var<storage, read_write> lr_field: array<vec2f>;
 @group(0) @binding(136) var<storage, read> lr_links: array<u32>;        // [lsp, cid, uid, pad] per link
+// Procedure-A state of the grid links, for the per-ray Doppler phases (cray_state)
+@group(0) @binding(137) var<storage, read> lr_state: array<DriftState>;
 
 // Pass 1: one thread per (dispatch link, cluster-ray). The field pattern
 // depends on the ray angles and the panel only, so it is evaluated once per
@@ -4686,10 +4758,17 @@ fn lt_ray_kernel(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
     {
         acc[up] = vec2f(0.0, 0.0);
     }
+    // Per-ray Doppler (7.6.6): phase + rate * (now - last refresh) of each ray.
+    let rd_dt = lr_par.now_sec - lr_state[lsp].rayTime;
     for (var m = 0u; m < n_rays; m++)
     {
         if !mat_ray_passes_filter(m, ray_flt) { continue; }
         let cr = src_cluster * MAX_RAYS + m;
+        var ray_rot = vec2f(1.0, 0.0);
+        if (lr_par.ray_dop != 0u)
+        {
+            ray_rot = cexp_j(lr_state[lsp].rayPhase[cr] + lr_state[lsp].rayRate[cr] * rd_dt);
+        }
         let fp = (field_link + cr) * MAT_FIELD_PRE_STRIDE;
         let Frx0 = lr_field[fp];
         let Frx1 = lr_field[fp + 1u];
@@ -4709,8 +4788,8 @@ fn lt_ray_kernel(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
         let Tt = B[0] * Ftx0.x + B[1] * Ftx1.x;
         let Tp = B[0] * Ftx0.y + B[1] * Ftx1.y;
         // Transmit side folded into the polarisation terms once per ray.
-        let ct = cadd(cmul(t200, Tt), cmul(t201, Tp)); // multiplies R_theta
-        let cp2 = cadd(cmul(t210, Tt), cmul(t211, Tp)); // multiplies R_phi
+        let ct = cmul(ray_rot, cadd(cmul(t200, Tt), cmul(t201, Tp))); // multiplies R_theta
+        let cp2 = cmul(ray_rot, cadd(cmul(t210, Tt), cmul(t211, Tp))); // multiplies R_phi
         for (var up = 0u; up < uPorts; up++)
         {
             let A = lr_side_sums(utCfg, utRot, rRx, mapsBase + up * uPE, wOff, uPE);
@@ -4748,6 +4827,11 @@ fn lt_ray_kernel(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
             Tt_los = B[0] * Ftx0.x + B[1] * Ftx1.x;
             Tp_los = B[0] * Ftx0.y + B[1] * Ftx1.y;
             term7 = cexp_cyc(-lk.d3d / lr_par.lambda0);
+            if (lr_par.ray_dop != 0u)
+            {
+                term7 = cmul(term7, cexp_j(lr_state[lsp].rayPhase[RAYDOP_LOS] +
+                                           lr_state[lsp].rayRate[RAYDOP_LOS] * rd_dt));
+            }
             for (var up = 0u; up < uPorts; up++)
             {
                 let A = lr_side_sums(utCfg, utRot, rRx, mapsBase + up * uPE, wOff, uPE);

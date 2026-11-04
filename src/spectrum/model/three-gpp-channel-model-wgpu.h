@@ -1115,7 +1115,9 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
                        uint32_t nReq,
                        uint32_t maxPages,
                        uint32_t maxPp,
-                       uint32_t nRays) override;
+                       uint32_t nRays,
+                       bool rayDoppler = false,
+                       float nowSec = 0.0f) override;
     uint32_t ltRayMaxLinks() override;
 
     /// @return capacity of the element-channel ring in ELEMENTS (0 = no GPU)
@@ -1752,21 +1754,21 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
     /// covariance batch can consume H without a CPU round trip. Byte-budgeted
     /// FIFO eviction.
     std::map<uint64_t, wgpu::Buffer> dhWaves_;
-    std::deque<uint64_t> dhWaveOrder_;     ///< eviction order
-    std::vector<wgpu::Buffer> dhWaveFree_; ///< recycled wave buffers
-    wgpu::Buffer dhSlabStagingBuf_;        ///< on-demand slab readback staging
-    wgpu::Buffer dhProbeStagingBuf_;       ///< 256 B sentinel probe staging
-    wgpu::Buffer dhLtCacheBuf_;            ///< persistent GPU long-term cache (M4)
-    bool smallScaleFields_{false};         ///< cluster/ray draws from spatial fields
+    std::deque<uint64_t> dhWaveOrder_;             ///< eviction order
+    std::vector<wgpu::Buffer> dhWaveFree_;         ///< recycled wave buffers
+    wgpu::Buffer dhSlabStagingBuf_;                ///< on-demand slab readback staging
+    wgpu::Buffer dhProbeStagingBuf_;               ///< 256 B sentinel probe staging
+    wgpu::Buffer dhLtCacheBuf_;                    ///< persistent GPU long-term cache (M4)
+    bool smallScaleFields_{false};                 ///< cluster/ray draws from spatial fields
     std::array<float, 3> smallScaleCorr_{0, 0, 0}; ///< their LOS/NLOS/O2I correlation (m)
-    bool independentLsp_{false};           ///< nearest-pixel CRN sampling flag
-    wgpu::Buffer ltStagingBuf_;            ///< staging for the per-wave LT slot uploads
-    uint64_t ltStagingCap_{0};             ///< bytes allocated for ltStagingBuf_
-    wgpu::Buffer dhPsdBuf_;                ///< in-kernel PSD output (channel hook)
-    wgpu::Buffer dhPsdStagingBuf_;         ///< PSD readback staging
-    uint64_t dhWaveBytes_{0};              ///< pooled bytes
-    uint64_t dhNextWaveId_{1};             ///< id source
-    wgpu::Buffer dhStagingBuf_;            ///< H readback staging
+    bool independentLsp_{false};                   ///< nearest-pixel CRN sampling flag
+    wgpu::Buffer ltStagingBuf_;                    ///< staging for the per-wave LT slot uploads
+    uint64_t ltStagingCap_{0};                     ///< bytes allocated for ltStagingBuf_
+    wgpu::Buffer dhPsdBuf_;                        ///< in-kernel PSD output (channel hook)
+    wgpu::Buffer dhPsdStagingBuf_;                 ///< PSD readback staging
+    uint64_t dhWaveBytes_{0};                      ///< pooled bytes
+    uint64_t dhNextWaveId_{1};                     ///< id source
+    wgpu::Buffer dhStagingBuf_;                    ///< H readback staging
     wgpu::Buffer specChanDispatchBuf_;
     wgpu::Buffer specChanDelayTBuf_;
     wgpu::Buffer specChanSqrtVitBuf_;

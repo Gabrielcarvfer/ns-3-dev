@@ -131,6 +131,8 @@ class SlsChanDataPlane
      * @param maxPages dispatch page bound (>= every request's overall clusters)
      * @param maxPp dispatch port-pair bound (>= every request's uPorts*sPorts)
      * @param nRays rays per cluster of the realisation
+     * @param rayDoppler apply the per-ray Doppler phase of the grid at nowSec
+     * @param nowSec evaluation time of the wave, in seconds
      * @return false when the dispatch could not run (caller must CPU-fill)
      */
     virtual bool ltRayDispatch(const std::vector<uint32_t>& metaMaps,
@@ -139,7 +141,9 @@ class SlsChanDataPlane
                                uint32_t nReq,
                                uint32_t maxPages,
                                uint32_t maxPp,
-                               uint32_t nRays)
+                               uint32_t nRays,
+                               bool rayDoppler = false,
+                               float nowSec = 0.0f)
     {
         return false;
     }
