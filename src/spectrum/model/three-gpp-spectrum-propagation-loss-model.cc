@@ -104,7 +104,7 @@ ThreeGppSpectrumPropagationLossModel::ComputeClusterDoppler(
     // stays calibrated with the CPU CellScan (three-gpp-spectrum-propagation-
     // loss-model.cc DopplerLoop). Any drift here re-opens the +0.6 dB gap.
     const size_t numCluster = channelMatrix->m_channel.GetNumPages();
-    const double slotTime = Simulator::Now().GetSeconds();
+    const double slotTime = GetDopplerTime(channelMatrix);
     const double factor = 2 * M_PI * slotTime * GetFrequency() / 3e8;
     PhasedArrayModel::ComplexVector doppler(numCluster);
 
@@ -181,8 +181,36 @@ ThreeGppSpectrumPropagationLossModel::GetTypeId()
                 "channels that share params between receivers.",
                 BooleanValue(false),
                 MakeBooleanAccessor(&ThreeGppSpectrumPropagationLossModel::m_inPlaceParams),
+                MakeBooleanChecker())
+            .AddAttribute(
+                "DopplerAtChannelUpdate",
+                "If true, the Doppler phase of every cluster is evaluated at the time of "
+                "the last update of the channel matrix and held until the next update, so "
+                "that the channel is frozen between updates. If false, it is evaluated at "
+                "every channel evaluation, so that the fast fading evolves between updates.",
+                BooleanValue(false),
+                MakeBooleanAccessor(
+                    &ThreeGppSpectrumPropagationLossModel::m_dopplerAtChannelUpdate),
                 MakeBooleanChecker());
     return tid;
+}
+
+double
+ThreeGppSpectrumPropagationLossModel::GetDopplerTime(
+    Ptr<const MatrixBasedChannelModel::ChannelMatrix> channelMatrix) const
+{
+    // Matrices invalidated by the GPU back-end carry a negative generation time
+    if (m_dopplerAtChannelUpdate && channelMatrix && channelMatrix->m_generatedTime >= Time(0))
+    {
+        return channelMatrix->m_generatedTime.GetSeconds();
+    }
+    return Simulator::Now().GetSeconds();
+}
+
+bool
+ThreeGppSpectrumPropagationLossModel::IsDopplerAtChannelUpdate() const
+{
+    return m_dopplerAtChannelUpdate;
 }
 
 void
@@ -474,7 +502,7 @@ ThreeGppSpectrumPropagationLossModel::CalcBeamformingGain(
         // compute the doppler term
         // NOTE the update of Doppler is simplified by only taking the center angle of
         // each cluster in to consideration.
-        const double slotTime = Simulator::Now().GetSeconds();
+        const double slotTime = GetDopplerTime(channelMatrix);
         const double factor = 2 * M_PI * slotTime * GetFrequency() / 3e8;
         // Reused across deliveries, one per cluster count; the loop below
         // writes every element.
@@ -758,20 +786,21 @@ ThreeGppSpectrumPropagationLossModel::CalcBeamformingGain(
                                               aBeamformingVector,
                                               bBeamformingVector);
             // set the channel matrix
-            rxParams->spectrumChannelMatrix = GenSpectrumChannelMatrix(rxParams->psd,
-                                                                       longTerm,
-                                                                       channelMatrix,
-                                                                       channelParams,
-                                                                       doppler,
-                                                                       numTxPorts,
-                                                                       numRxPorts,
-                                                                       isReverse,
-                                                                       GetFrequency(),
-                                                                       m_channelModel,
-                                                                       sWBeamHash,
-                                                                       uWBeamHash,
-                                                                       scalarPsdOk,
-                                                                       &dopplerPhase);
+            rxParams->spectrumChannelMatrix =
+                GenSpectrumChannelMatrix(rxParams->psd,
+                                         longTerm,
+                                         channelMatrix,
+                                         channelParams,
+                                         doppler,
+                                         numTxPorts,
+                                         numRxPorts,
+                                         isReverse,
+                                         GetFrequency(),
+                                         m_channelModel,
+                                         sWBeamHash,
+                                         uWBeamHash,
+                                         scalarPsdOk,
+                                         m_dopplerAtChannelUpdate ? nullptr : &dopplerPhase);
         } // !fastPending
     } // !gpuHit
 

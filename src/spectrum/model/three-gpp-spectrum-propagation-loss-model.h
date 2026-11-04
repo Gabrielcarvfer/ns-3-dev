@@ -93,6 +93,24 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
      * @param uSpeed velocity of the u (rx/UE) node
      * @return per-cluster unit phasors exp(j*phase[c]); size = numCluster
      */
+    /**
+     * Time at which the Doppler phase of a channel evaluation is computed.
+     *
+     * The current simulation time by default, so that the phase of each cluster
+     * rotates between channel updates; with DopplerAtChannelUpdate, the time of
+     * the last update of the channel matrix, so that the channel is held between
+     * updates.
+     *
+     * @param channelMatrix the channel matrix being evaluated
+     * @return the evaluation time of the Doppler phase, in seconds
+     */
+    double GetDopplerTime(Ptr<const MatrixBasedChannelModel::ChannelMatrix> channelMatrix) const;
+
+    /**
+     * @return true if the Doppler phase is held at the last channel update
+     */
+    bool IsDopplerAtChannelUpdate() const;
+
     PhasedArrayModel::ComplexVector ComputeClusterDoppler(
         Ptr<const MatrixBasedChannelModel::ChannelMatrix> channelMatrix,
         Ptr<const MatrixBasedChannelModel::ChannelParams> channelParams,
@@ -455,6 +473,8 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
     //! mutate input params in place in CalcBeamformingGain instead of deep-copying
     //! (only safe when the spectrum channel passes exclusively-owned copies)
     bool m_inPlaceParams{false};
+    //! evaluate the Doppler phase at the last channel update instead of at every evaluation
+    bool m_dopplerAtChannelUpdate{false};
 };
 } // namespace ns3
 
