@@ -812,14 +812,88 @@ together with the antenna objects of both devices; it does not read the
 vectors from the antenna objects itself, so the caller decides which vectors
 apply (``MultiModelSpectrumChannel`` passes the transmitter's vector captured
 when the transmission started).
-A beamforming vector holds the complex weights applied to the antenna elements,
-and it is used as is when transmitting and when receiving. Since the channel
-coefficients of Eq. 7.5-22 of [TR38901]_ carry the phase
-:math:`\exp(j 2 \pi \hat{r} \cdot \bar{d} / \lambda_0)` at both ends of the link,
-the long term component is :math:`\mathbf{w}_u^T \mathbf{H}_{u,s} \mathbf{w}_s`,
-and the vector returned by ``PhasedArrayModel::GetBeamformingVector(Angles)``,
-with entries proportional to :math:`\exp(-j 2 \pi \hat{r} \cdot \bar{d} / \lambda_0)`,
-points the beam towards the given direction for both transmission and reception.
+The model applies both vectors as is, without conjugation (the transpose
+convention of :ref:`phased-array-beamforming-conventions`, illustrated in
+:numref:`fig-beamforming-conventions`). The long term component is
+
+.. math::
+
+  \mathbf{w}_u^T \mathbf{H}_{u,s} \mathbf{w}_s
+
+whichever of the "u" and "s" nodes transmits. This follows from Eq. 7.5-22 of
+[TR38901]_: each ray adds to the channel coefficient between element :math:`u` of
+one array and element :math:`s` of the other the term
+
+.. math::
+
+  h_{u,s} = c \, \exp(j 2 \pi \, \bar{r}_u \cdot \hat{d}_u / \lambda_0) \,
+            \exp(j 2 \pi \, \bar{r}_s \cdot \hat{d}_s / \lambda_0)
+
+where :math:`c` gathers the power, polarization and initial phases of the ray, and
+:math:`\hat{d}_u` and :math:`\hat{d}_s` are the directions of the ray at each array.
+Both array terms have the same sign and depend only on the direction of the ray at
+that array, not on whether the ray departs or arrives there. The contribution of
+the ray to the long term component is therefore
+
+.. math::
+
+  \sum_u \sum_s w_u \, h_{u,s} \, w_s = c \,
+  \left( \sum_u w_u \exp(j 2 \pi \, \bar{r}_u \cdot \hat{d}_u / \lambda_0) \right)
+  \left( \sum_s w_s \exp(j 2 \pi \, \bar{r}_s \cdot \hat{d}_s / \lambda_0) \right)
+
+that is, the ray coefficient times the array factor of each end towards the ray.
+Nothing in it distinguishes the transmitter from the receiver, which has the
+following consequences:
+
+* Reciprocity: swapping the roles travels each ray backwards with the same
+  directions at each array, so the reverse channel is :math:`\mathbf{H}_{u,s}^T`
+  [Marzetta2006]_ and
+  :math:`\mathbf{w}_u^T \mathbf{H}_{u,s} \mathbf{w}_s = \mathbf{w}_s^T \mathbf{H}_{u,s}^T \mathbf{w}_u`.
+  The model returns this transpose from the single channel matrix it stores for
+  each pair of arrays. A pair of vectors yields the same long term component
+  (transposed across the ports) in both directions; with single-port arrays, the
+  same received power.
+* Steering: ``PhasedArrayModel::GetBeamformingVector(Angles)``, with entries
+  proportional to :math:`\exp(-j 2 \pi \, \bar{r} \cdot \hat{d} / \lambda_0)`,
+  maximizes the array factor towards :math:`\hat{d}` at either end, so a device
+  uses the same vector to transmit and to receive. A Hermitian combiner,
+  :math:`\mathbf{w}_u^H \mathbf{H}_{u,s} \mathbf{w}_s`, would put
+  :math:`\mathbf{w}_u^*` on the elements of one end, whose beam would then point at
+  the mirrored direction :math:`-\hat{d}_u`.
+* Matched reception: given the singular value decomposition
+  :math:`\mathbf{H}_{u,s} = \mathbf{U} \mathbf{\Sigma} \mathbf{V}^H`, the long term
+  component reaches the largest singular value with
+  :math:`\mathbf{w}_s = \mathbf{v}_1` and :math:`\mathbf{w}_u = \mathbf{u}_1^*`, as
+  :math:`(\mathbf{u}_1^*)^T \mathbf{H}_{u,s} \mathbf{v}_1 = \mathbf{u}_1^H \mathbf{H}_{u,s} \mathbf{v}_1 = \sigma_1`.
+  Setting :math:`\mathbf{u}_1` instead yields :math:`\mathbf{u}_1^T \mathbf{H}_{u,s} \mathbf{v}_1`,
+  in general much smaller. For a single line of sight plane wave,
+  :math:`\mathbf{H}_{u,s} = \mathbf{a}_u \mathbf{a}_s^T` and both
+  :math:`\mathbf{v}_1` and :math:`\mathbf{u}_1^*` are proportional to
+  ``GetBeamformingVector`` towards the other node.
+* Normalization: the model does not normalize the vectors. With the unit power
+  per port of ``GetBeamformingVector``, two single-port arrays with :math:`N_s`
+  and :math:`N_u` elements pointing at each other over a line of sight path have
+  a gain of :math:`N_s N_u` over two single elements.
+
+This is the convention of the 3GPP antenna array models. The TXRU virtualization
+of Section 5.2.2 of [TR36897]_ defines the signal of a port as the plain weighted
+sum of the signals of its elements, and steers a column of :math:`K` elements to
+the electrical tilt :math:`\theta_{etilt}` with
+
+.. math::
+
+  w_k = \frac{1}{\sqrt{K}} \exp \left( -j \frac{2 \pi}{\lambda_0} (k-1) d_V \cos \theta_{etilt} \right)
+
+the conjugate of the array response normalized to unit power, as returned by
+``GetBeamformingVector`` (see also Eqs. 5, 9 and 27 of [Nadeem2019]_).
+
+.. note::
+
+   Up to ns-3.49, the long term component was
+   :math:`\mathbf{w}_u^H \mathbf{H}_{u,s} \mathbf{w}_s`, where "u" was the node of
+   the stored channel matrix and not necessarily the receiver. With
+   ``GetBeamformingVector`` at both ends, one of the two beams pointed at the
+   mirror image of the intended direction.
 
 2. Retrieve the channel matrix and the channel params
 The ``ThreeGppSpectrumPropagationLossModel`` relies on the ``ThreeGppChannelModel`` class
@@ -1351,6 +1425,13 @@ References
 
 .. [TR36897] 3GPP. 2015. TR 36.897. Study on elevation beamforming / Full-Dimension (FD)
    Multiple Input Multiple Output (MIMO) for LTE. V13.0.0. (2015-06)
+
+.. [Nadeem2019] Qurrat-Ul-Ain Nadeem, Abla Kammoun, Mohamed-Slim Alouini.
+   "Elevation Beamforming with Full Dimension MIMO Architectures in 5G Systems:
+   A Tutorial". 2019. Available: https://arxiv.org/abs/1805.00225
+
+.. [Marzetta2006] Thomas L. Marzetta. "How Much Training is Required for Multiuser
+   MIMO?". Fortieth Asilomar Conference on Signals, Systems and Computers. 2006.
 
 
 Two-Ray fading model

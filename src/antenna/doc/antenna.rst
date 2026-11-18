@@ -152,6 +152,105 @@ Derived classes must implement the following functions:
 The class ``PhasedArrayModel`` also assumes that all antenna elements are equal, a typical key assumption which allows to model the PAA field pattern as the sum of the array factor, given by the geometry of the location of the antenna elements, and the element field pattern.
 Any class derived from ``AntennaModel`` is a valid antenna element for the ``PhasedArrayModel``, allowing for a great flexibility of the framework.
 
+.. _phased-array-beamforming-conventions:
+
+Beamforming vector conventions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+ns-3 applies beamforming vectors with the transpose convention: the weights
+:math:`w_i` set with ``SetBeamformingVector`` are used as is, without conjugation,
+both when the array transmits and when it receives. Element :math:`i` transmits
+the port signal multiplied by :math:`w_i`, and the received port signal is
+:math:`\sum_i w_i r_i`, where :math:`r_i` is the signal received by element
+:math:`i`. Over a channel matrix :math:`\mathbf{H}` the received signal is
+
+.. math::
+
+  y = \mathbf{w}_{rx}^T \mathbf{H} \, \mathbf{w}_{tx}
+
+A plane wave departing towards, or arriving from, the direction :math:`\hat{u}`
+has at element :math:`i` the phase of the array response
+(Eq. 7.5-22 of 3GPP TR 38.901 [:ref:`5<antennaRef5>`])
+
+.. math::
+
+  a_i(\hat{u}) = \exp \left( +j 2 \pi \, \bar{r}_i \cdot \hat{u} \right)
+
+where :math:`\bar{r}_i` is the location of the element normalized to the
+wavelength. The weights used on the elements must cancel these phases, so that
+the element contributions add in phase. For example, a wave reaching two
+elements has the signals :math:`\mathbf{r} = \mathbf{a} = [1, e^{j \varphi}]^T`,
+where :math:`\varphi` is its extra phase at the second element, and the array
+combines them into :math:`y = w_1 r_1 + w_2 r_2`. The weights
+:math:`\mathbf{w} = \mathbf{a}^* = [1, e^{-j \varphi}]^T` give
+:math:`y = 1 \cdot 1 + e^{-j \varphi} e^{j \varphi} = 2`, the full array gain,
+whereas the weights :math:`\mathbf{w} = \mathbf{a}` give
+:math:`y = 1 \cdot 1 + e^{j \varphi} e^{j \varphi} = 1 + e^{j 2 \varphi}`, which
+is zero for :math:`\varphi = \pi / 2`. The same holds when the array transmits
+towards :math:`\hat{u}`. To point a beam towards :math:`\hat{u}`, the weights used are
+therefore the conjugate of the array response:
+
+* ``GetSteeringVector(Angles)`` returns :math:`\mathbf{a}^*(\hat{u})`;
+* ``GetBeamformingVector(Angles)`` returns :math:`\mathbf{a}^*(\hat{u})` scaled to
+  unit power per antenna port, i.e., each entry has magnitude
+  :math:`1 / \sqrt{N_{e}}`, where :math:`N_{e}` is the number of elements per port.
+
+With the transpose convention the same vector points the beam towards
+:math:`\hat{u}` when the array transmits and when it receives, so a device keeps a
+single vector for both roles. This is the convention of the TXRU virtualization of
+Section 5.2.2 of 3GPP TR 36.897 [:ref:`8<antennaRef8>`], where the signal of a port
+is the plain weighted sum of the signals of its elements.
+
+By reciprocity, the weights used on the elements to point a beam towards
+:math:`\hat{u}` are :math:`\mathbf{a}^*(\hat{u})` for both transmission and
+reception. The two conventions differ only in the beamforming vector that has to
+be set to obtain them. The alternative, Hermitian convention,
+:math:`y = \mathbf{w}_{rx}^H \mathbf{H} \, \mathbf{w}_{tx}`, conjugates the
+receive vector before using it. A receiver whose beamforming vector is
+:math:`\mathbf{a}^*(\hat{u})` then uses :math:`\mathbf{a}(\hat{u})`, and its beam
+points at the mirror image of :math:`\hat{u}` with respect to the boresight. To
+receive from :math:`\hat{u}` its beamforming vector has to be
+:math:`\mathbf{a}(\hat{u})` instead, so a device has to conjugate its vector
+whenever it switches between transmission and reception.
+:numref:`fig-beamforming-conventions` compares both conventions for the two
+directions of a link.
+
+.. _fig-beamforming-conventions:
+
+.. figure:: figures/beamforming-conventions.png
+   :align: center
+
+   Top: the two-element example above, with the wave from B reaching two
+   elements of A and the element terms :math:`w_i r_i` drawn as phasors. Below: beams of two 8-element uniform linear arrays (half wavelength
+   spacing) whose peer is 25 degrees off boresight. Each lobe is the array gain
+   of the weights used on the elements. The beamforming vectors are those of
+   ``GetBeamformingVector`` towards the peer (normalized by :math:`\sqrt{8}`) or
+   their conjugate. With the Hermitian convention, the receiver uses the
+   conjugate of its beamforming vector: with the same vectors as ns-3 (middle)
+   its beam misses the peer, and to hit it (bottom) each node has to conjugate
+   its vector whenever its role changes.
+
+Users that compute their own weights must follow the transpose convention:
+
+* a matched (maximum ratio) receive weight is the conjugate
+  :math:`\mathbf{a}^*` of the array response of the incoming wave, and not
+  :math:`\mathbf{a}`;
+* for weights derived from the singular value decomposition
+  :math:`\mathbf{H} = \mathbf{U} \mathbf{\Sigma} \mathbf{V}^H` of the channel, the
+  transmit weights are :math:`\mathbf{v}_1` and the receive weights are
+  :math:`\mathbf{u}_1^*`. Setting :math:`\mathbf{u}_1`, as the Hermitian convention
+  would, points the receive beam at the mirror image of the intended direction,
+  which only coincides with it at boresight.
+
+See the description of ``ThreeGppSpectrumPropagationLossModel`` in the spectrum
+module for how the channel model applies the vectors.
+
+.. note::
+
+   Up to ns-3.49, ``GetBeamformingVector(Angles)`` returned the conjugate of the
+   steering vector, and the 3GPP channel model conjugated the weights of one end of
+   the link. Weights computed for these releases may need to be conjugated.
+
 .. _3gpp-antenna-model:
 
 Uniform Planar Array (UPA)

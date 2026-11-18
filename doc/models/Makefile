@@ -118,6 +118,7 @@ SOURCEFIGS = \
 	figures/emulated-channel.dia \
 	$(SRC)/antenna/doc/figures/antenna-coordinate-system.dia	\
 	$(SRC)/antenna/doc/figures/circular-antenna-pattern.png	\
+	$(SRC)/antenna/doc/figures/beamforming-conventions.png \
 	$(SRC)/visualizer/doc/figures/pyviz-battery-panel.png \
 	$(SRC)/visualizer/doc/figures/pyviz-console.png \
 	$(SRC)/visualizer/doc/figures/pyviz-drag-coordinates.png \
