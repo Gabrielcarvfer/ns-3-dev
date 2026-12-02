@@ -226,24 +226,22 @@ class CallbackImpl : public CallbackImplBase
 {
   public:
     /**
-     * Constructor.
-     *
-     * @param func the callable object
-     * @param components the callback components (callable object and bound arguments)
+     * Type of the call adapter: the single indirect call of a dispatch.
+     * Scalars travel by value (in registers), everything else by forwarding reference.
      */
-    CallbackImpl(std::function<R(UArgs...)> func, const CallbackComponentVector& components)
-        : m_func(func),
-          m_components(components)
-    {
-    }
+    typedef R (*Invoker)(const CallbackImpl*,
+                         std::conditional_t<std::is_scalar_v<UArgs>, UArgs, UArgs&&>...);
 
     /**
-     * Get the stored function.
-     * @return A const reference to the stored function.
+     * Constructor.
+     *
+     * @param invoker the call adapter of the concrete implementation
+     * @param components the callback components (callable object and bound arguments)
      */
-    const std::function<R(UArgs...)>& GetFunction() const
+    CallbackImpl(Invoker invoker, const CallbackComponentVector& components)
+        : m_invoke(invoker),
+          m_components(components)
     {
-        return m_func;
     }
 
     /**
@@ -263,7 +261,7 @@ class CallbackImpl : public CallbackImplBase
      */
     R operator()(UArgs... uargs) const
     {
-        return m_func(uargs...);
+        return m_invoke(this, std::forward<UArgs>(uargs)...);
     }
 
     bool IsEqual(Ptr<const CallbackImplBase> other) const override
@@ -328,11 +326,52 @@ class CallbackImpl : public CallbackImplBase
     }
 
   private:
-    /// Stores the callable object associated with this callback (as a lambda)
-    std::function<R(UArgs...)> m_func;
+    /// The call adapter of the concrete implementation
+    Invoker m_invoke;
 
     /// Stores the original callable object and the bound arguments, if any
     std::vector<std::shared_ptr<CallbackComponentBase>> m_components;
+};
+
+/**
+ * @ingroup callbackimpl
+ * CallbackImpl holding the callable (and its bound arguments) inline.
+ *
+ * @tparam F The type of the stored callable
+ * @tparam R The return type of the callback
+ * @tparam UArgs The types of the unbound arguments
+ */
+template <typename F, typename R, typename... UArgs>
+class CallbackImplFunctor final : public CallbackImpl<R, UArgs...>
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param [in] f The callable
+     * @param [in] components The callback components
+     */
+    CallbackImplFunctor(F f, const CallbackComponentVector& components)
+        : CallbackImpl<R, UArgs...>(&CallbackImplFunctor::Invoke, components),
+          m_f(std::move(f))
+    {
+    }
+
+  private:
+    /**
+     * The call adapter.
+     *
+     * @param [in] self The implementation
+     * @param [in] uargs The unbound arguments
+     * @return The callback return value
+     */
+    static R Invoke(const CallbackImpl<R, UArgs...>* self,
+                    std::conditional_t<std::is_scalar_v<UArgs>, UArgs, UArgs&&>... uargs)
+    {
+        return static_cast<const CallbackImplFunctor*>(self)->m_f(std::forward<UArgs>(uargs)...);
+    }
+
+    mutable F m_f; //!< the callable
 };
 
 /**
@@ -454,15 +493,15 @@ class Callback : public CallbackBase
     template <typename... BArgs>
     Callback(const Callback<R, BArgs..., UArgs...>& cb, BArgs... bargs)
     {
-        auto f = cb.DoPeekImpl()->GetFunction();
+        Ptr<CallbackImpl<R, BArgs..., UArgs...>> f(cb.DoPeekImpl());
 
         CallbackComponentVector components(cb.DoPeekImpl()->GetComponents());
         components.insert(components.end(),
                           {std::make_shared<CallbackComponent<std::decay_t<BArgs>>>(bargs)...});
 
-        m_impl = Create<CallbackImpl<R, UArgs...>>(
+        m_impl = MakeImpl(
             [f, bargs...](auto&&... uargs) -> R {
-                return f(bargs..., std::forward<decltype(uargs)>(uargs)...);
+                return (*f)(bargs..., std::forward<decltype(uargs)>(uargs)...);
             },
             components);
     }
@@ -486,9 +525,6 @@ class Callback : public CallbackBase
                                int> = 0>
     Callback(T func, BArgs... bargs)
     {
-        // store the function in a std::function object
-        std::function<R(BArgs..., UArgs...)> f(func);
-
         // The original function is comparable if it is a function pointer or
         // a pointer to a member function or a pointer to a member data.
         constexpr bool isComp =
@@ -498,14 +534,44 @@ class Callback : public CallbackBase
             {std::make_shared<CallbackComponent<T, isComp>>(func),
              std::make_shared<CallbackComponent<std::decay_t<BArgs>>>(bargs)...});
 
-        m_impl = Create<CallbackImpl<R, UArgs...>>(
-            [f, bargs...](auto&&... uargs) -> R {
-                return f(bargs..., std::forward<decltype(uargs)>(uargs)...);
+        m_impl = MakeImpl(
+            [func, bargs...](auto&&... uargs) mutable -> R {
+                // Bound arguments are handed over by const reference when the
+                // callable accepts that, sparing a copy per invocation;
+                // otherwise as a fresh copy.
+                if constexpr (std::is_invocable_v<T&, const BArgs&..., UArgs...>)
+                {
+                    return static_cast<R>(std::invoke(func,
+                                                      std::as_const(bargs)...,
+                                                      std::forward<decltype(uargs)>(uargs)...));
+                }
+                else
+                {
+                    return static_cast<R>(std::invoke(func,
+                                                      BArgs(bargs)...,
+                                                      std::forward<decltype(uargs)>(uargs)...));
+                }
             },
             components);
     }
 
   private:
+    /**
+     * Create the implementation holding a callable inline.
+     *
+     * @tparam F @deduced The type of the callable
+     * @param [in] f The callable
+     * @param [in] components The callback components
+     * @return The implementation
+     */
+    template <typename F>
+    static Ptr<CallbackImpl<R, UArgs...>> MakeImpl(F f, const CallbackComponentVector& components)
+    {
+        return Ptr<CallbackImpl<R, UArgs...>>(
+            new CallbackImplFunctor<F, R, UArgs...>(std::move(f), components),
+            false);
+    }
+
     /**
      * Implementation of the Bind method
      *
@@ -522,15 +588,15 @@ class Callback : public CallbackBase
     {
         Callback<R, std::tuple_element_t<sizeof...(bargs) + INDEX, std::tuple<UArgs...>>...> cb;
 
-        const auto f = DoPeekImpl()->GetFunction();
+        Ptr<CallbackImpl<R, UArgs...>> f(DoPeekImpl());
 
         CallbackComponentVector components(DoPeekImpl()->GetComponents());
         components.insert(components.end(),
                           {std::make_shared<CallbackComponent<std::decay_t<BoundArgs>>>(bargs)...});
 
-        cb.m_impl = Create<std::remove_pointer_t<decltype(cb.DoPeekImpl())>>(
-            [f, bargs...](auto&&... uargs) mutable {
-                return f(bargs..., std::forward<decltype(uargs)>(uargs)...);
+        cb.m_impl = cb.MakeImpl(
+            [f, bargs...](auto&&... uargs) mutable -> R {
+                return (*f)(bargs..., std::forward<decltype(uargs)>(uargs)...);
             },
             components);
 
@@ -577,7 +643,7 @@ class Callback : public CallbackBase
      */
     R operator()(UArgs... uargs) const
     {
-        return (*(DoPeekImpl()))(uargs...);
+        return (*(DoPeekImpl()))(std::forward<UArgs>(uargs)...);
     }
 
     /**

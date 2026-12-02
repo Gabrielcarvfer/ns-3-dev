@@ -120,7 +120,10 @@ Ipv6EndPoint::ForwardUp(Ptr<Packet> p,
 {
     if (!m_rxCallback.IsNull())
     {
-        m_rxCallback(p, header, port, incomingInterface);
+        // Invoke a copy: the callee may deallocate this end point, and with it
+        // the callback being executed and the objects it keeps alive.
+        const auto cb = m_rxCallback;
+        cb(p, header, port, incomingInterface);
     }
 }
 
@@ -129,7 +132,10 @@ Ipv6EndPoint::ForwardIcmp(Ipv6Address src, uint8_t ttl, uint8_t type, uint8_t co
 {
     if (!m_icmpCallback.IsNull())
     {
-        m_icmpCallback(src, ttl, type, code, info);
+        // Invoke a copy: the callee may deallocate this end point, and with it
+        // the callback being executed and the objects it keeps alive.
+        const auto cb = m_icmpCallback;
+        cb(src, ttl, type, code, info);
     }
 }
 

@@ -39,6 +39,7 @@ This file is a best-effort approach to solving this issue; we will do our best b
 * (mesh) `dot11s::IePreq::GetDestinationList()` is now a const method.
 * (wifi) The `MonitorSnifferRx` and `MonitorSnifferTx` trace sources of the `WifiPhy` class have been deprecated in favor of a new `MonitorSniffer` trace source of the `WifiPhy` class. If the trace contains information about the signal and noise, it is equivalent to `MonitorSnifferRx`; otherwise it is equivalent to `MonitorSnifferTx`.
 * (wifi) `WifiPhy::NotifyMonitorSniffRx` and `WifiPhy::NotifyMonitorSniffTx` take a `WifiPhy::SniffInfo` instead of separate channel frequency, TXVECTOR, signal and noise, and STA-ID arguments.
+* (core) `CallbackImpl::GetFunction()` was removed, and the `CallbackImpl` constructor takes a pointer to a call adapter function instead of a `std::function`. `Callback` objects are created and invoked as before.
 
 ### Changes to build system
 
@@ -48,6 +49,7 @@ This file is a best-effort approach to solving this issue; we will do our best b
 
 ### Changed behavior
 
+* (core) A `Callback` no longer copies its bound arguments on every invocation; the target receives a reference to the copy stored in the callback. A target that releases the callback it was invoked through must therefore not use its bound arguments afterwards, unless the caller invoked a copy of the callback (as `Ipv4EndPoint` and `Ipv6EndPoint` now do).
 * (wifi) Monitor sniffer events for a transmitted frame (`MonitorSniffer` and the deprecated `MonitorSnifferTx`) are raised when the PPDU transmission completes. The PCAP record time and the radiotap TSFT of a transmitted frame are therefore the end of the PPDU.
 * (visualizer) `visualizer.start()`, and `Simulator::Run()` under `VisualSimulatorImpl`, return when **Exit** is clicked on the page, after running the rest of the simulation without the visualizer, so the scenario's code after them runs; previously they only returned when the process was interrupted. The page is only reachable with the token in the URL that the visualizer prints and opens.
 

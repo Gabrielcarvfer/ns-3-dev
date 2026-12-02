@@ -129,7 +129,10 @@ Ipv4EndPoint::ForwardUp(Ptr<Packet> p,
 
     if (!m_rxCallback.IsNull())
     {
-        m_rxCallback(p, header, sport, incomingInterface);
+        // Invoke a copy: the callee may deallocate this end point, and with it
+        // the callback being executed and the objects it keeps alive.
+        const auto cb = m_rxCallback;
+        cb(p, header, sport, incomingInterface);
     }
 }
 
@@ -144,7 +147,10 @@ Ipv4EndPoint::ForwardIcmp(Ipv4Address icmpSource,
                          << (uint32_t)icmpCode << icmpInfo);
     if (!m_icmpCallback.IsNull())
     {
-        m_icmpCallback(icmpSource, icmpTtl, icmpType, icmpCode, icmpInfo);
+        // Invoke a copy: the callee may deallocate this end point, and with it
+        // the callback being executed and the objects it keeps alive.
+        const auto cb = m_icmpCallback;
+        cb(icmpSource, icmpTtl, icmpType, icmpCode, icmpInfo);
     }
 }
 
