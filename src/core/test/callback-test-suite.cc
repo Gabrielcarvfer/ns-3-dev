@@ -5,9 +5,13 @@
  */
 
 #include "ns3/callback.h"
+#include "ns3/ptr.h"
+#include "ns3/simple-ref-count.h"
 #include "ns3/test.h"
 
 #include <stdint.h>
+#include <string>
+#include <vector>
 
 using namespace ns3;
 
@@ -1168,6 +1172,379 @@ MakeCallbackTemplatesTestCase::DoRun()
 /**
  * @ingroup callback-tests
  *
+ * Test the lifetime of bound arguments.
+ *
+ * A callback owns a copy of each bound argument, made when the callback is
+ * created. The copy must outlive the originals (e.g., variables on the stack
+ * of the function that created the callback), and must not be altered by
+ * the invocations, whichever way the target takes its arguments.
+ */
+class BoundArgumentLifetimeTestCase : public TestCase
+{
+  public:
+    BoundArgumentLifetimeTestCase();
+
+  private:
+    void DoRun() override;
+
+    /// A reference counted object to bind.
+    struct Tracked : public SimpleRefCount<Tracked>
+    {
+        ~Tracked()
+        {
+            g_destroyed++;
+        }
+
+        int m_value{42}; //!< A value to read back.
+    };
+
+    /// The type of the callbacks under test.
+    using TestCallback = Callback<void, int>;
+
+    /**
+     * Target taking the bound arguments by const reference.
+     *
+     * @param s The bound string.
+     * @param v The bound vector.
+     * @param u The unbound argument.
+     */
+    static void ByConstRef(const std::string& s, const std::vector<int>& v, int u);
+
+    /**
+     * Target taking the bound argument by value, and altering it.
+     *
+     * @param s The bound string.
+     * @param u The unbound argument.
+     */
+    static void ByValue(std::string s, int u);
+
+    /**
+     * Target taking the bound argument by rvalue reference, and moving from it.
+     *
+     * @param s The bound string.
+     * @param u The unbound argument.
+     */
+    static void ByRvalueRef(std::string&& s, int u);
+
+    /**
+     * Target taking a bound smart pointer.
+     *
+     * @param p The bound pointer.
+     * @param u The unbound argument.
+     */
+    static void ByPtr(Ptr<Tracked> p, int u);
+
+    /**
+     * Target releasing the callback holding its bound argument, then using
+     * the argument.
+     *
+     * @param p The bound pointer.
+     * @param u The unbound argument.
+     */
+    static void ReleaseHolderAndUse(const Ptr<Tracked>& p, int u);
+
+    /**
+     * Member function target taking the bound argument by const reference.
+     *
+     * @param s The bound string.
+     * @param u The unbound argument.
+     */
+    void Member(const std::string& s, int u);
+
+    /**
+     * Create a callback binding variables residing on the stack of this
+     * function, using the Callback constructor.
+     *
+     * @return The callback.
+     */
+    static TestCallback MakeWithConstructor();
+
+    /**
+     * Create a callback binding variables residing on the stack of this
+     * function, using MakeBoundCallback.
+     *
+     * @return The callback.
+     */
+    static TestCallback MakeWithMakeBoundCallback();
+
+    /**
+     * Create a callback binding variables residing on the stack of this
+     * function, using Callback::Bind.
+     *
+     * @return The callback.
+     */
+    static TestCallback MakeWithBind();
+
+    /**
+     * Create a member function callback binding a variable residing on the
+     * stack of this function.
+     *
+     * @return The callback.
+     */
+    TestCallback MakeWithMember();
+
+    /**
+     * Create a callback to ByValue binding a variable residing on the stack
+     * of this function.
+     *
+     * @return The callback.
+     */
+    static TestCallback MakeByValue();
+
+    /**
+     * Create a callback to ByRvalueRef binding a variable residing on the
+     * stack of this function.
+     *
+     * @return The callback.
+     */
+    static TestCallback MakeByRvalueRef();
+
+    /**
+     * Create a callback binding a smart pointer residing on the stack of
+     * this function, the callback being the only owner left on return.
+     *
+     * @param target The target function.
+     * @return The callback.
+     */
+    template <typename T>
+    static TestCallback MakeWithPtr(T target);
+
+    /**
+     * Overwrite the stack region used by the functions creating the callbacks.
+     *
+     * @return A value depending on the written data.
+     */
+    static int ClobberStack();
+
+    /**
+     * Invoke a callback twice and check that the target sees the bound
+     * values both times.
+     *
+     * @param cb The callback.
+     * @param checkVector Whether the target also receives the bound vector.
+     * @param what A description of the callback.
+     */
+    void InvokeTwiceAndCheck(const TestCallback& cb, bool checkVector, const std::string& what);
+
+    /// The bound string, long enough not to be stored inline.
+    static inline const std::string BOUND_STRING{
+        "a bound string that is long enough to be allocated on the heap"};
+    /// The bound vector.
+    static inline const std::vector<int> BOUND_VECTOR{1, 2, 3, 4, 5, 6, 7, 8};
+
+    static inline std::string g_string;       //!< String seen by the target.
+    static inline std::vector<int> g_vector;  //!< Vector seen by the target.
+    static inline int g_unbound{0};           //!< Unbound argument seen by the target.
+    static inline int g_value{0};             //!< Value read through the bound pointer.
+    static inline int g_destroyed{0};         //!< Number of Tracked objects destroyed.
+    static inline int g_destroyedInTarget{0}; //!< Value of g_destroyed seen by the target.
+    static inline TestCallback g_holder;      //!< Callback released by its own target.
+};
+
+BoundArgumentLifetimeTestCase::BoundArgumentLifetimeTestCase()
+    : TestCase("Check the lifetime of bound arguments")
+{
+}
+
+void
+BoundArgumentLifetimeTestCase::ByConstRef(const std::string& s, const std::vector<int>& v, int u)
+{
+    g_string = s;
+    g_vector = v;
+    g_unbound = u;
+}
+
+void
+BoundArgumentLifetimeTestCase::ByValue(std::string s, int u)
+{
+    g_string = s;
+    g_unbound = u;
+    s.assign("altered by the target");
+}
+
+void
+BoundArgumentLifetimeTestCase::ByRvalueRef(std::string&& s, int u)
+{
+    g_string = std::move(s);
+    g_unbound = u;
+}
+
+void
+BoundArgumentLifetimeTestCase::ByPtr(Ptr<Tracked> p, int u)
+{
+    g_value = p->m_value;
+    g_unbound = u;
+}
+
+void
+BoundArgumentLifetimeTestCase::ReleaseHolderAndUse(const Ptr<Tracked>& p, int u)
+{
+    g_holder = TestCallback();
+    g_destroyedInTarget = g_destroyed;
+    g_value = p->m_value;
+    g_unbound = u;
+}
+
+void
+BoundArgumentLifetimeTestCase::Member(const std::string& s, int u)
+{
+    g_string = s;
+    g_unbound = u;
+}
+
+BoundArgumentLifetimeTestCase::TestCallback
+BoundArgumentLifetimeTestCase::MakeWithConstructor()
+{
+    std::string s = BOUND_STRING;
+    std::vector<int> v = BOUND_VECTOR;
+    return TestCallback(&BoundArgumentLifetimeTestCase::ByConstRef, s, v);
+}
+
+BoundArgumentLifetimeTestCase::TestCallback
+BoundArgumentLifetimeTestCase::MakeWithMakeBoundCallback()
+{
+    std::string s = BOUND_STRING;
+    std::vector<int> v = BOUND_VECTOR;
+    return MakeBoundCallback(&BoundArgumentLifetimeTestCase::ByConstRef, s, v);
+}
+
+BoundArgumentLifetimeTestCase::TestCallback
+BoundArgumentLifetimeTestCase::MakeWithBind()
+{
+    std::string s = BOUND_STRING;
+    std::vector<int> v = BOUND_VECTOR;
+    auto unbound = MakeCallback(&BoundArgumentLifetimeTestCase::ByConstRef);
+    return unbound.Bind(s, v);
+}
+
+BoundArgumentLifetimeTestCase::TestCallback
+BoundArgumentLifetimeTestCase::MakeWithMember()
+{
+    std::string s = BOUND_STRING;
+    return MakeCallback(&BoundArgumentLifetimeTestCase::Member, this, s);
+}
+
+BoundArgumentLifetimeTestCase::TestCallback
+BoundArgumentLifetimeTestCase::MakeByValue()
+{
+    std::string s = BOUND_STRING;
+    return TestCallback(&BoundArgumentLifetimeTestCase::ByValue, s);
+}
+
+BoundArgumentLifetimeTestCase::TestCallback
+BoundArgumentLifetimeTestCase::MakeByRvalueRef()
+{
+    std::string s = BOUND_STRING;
+    return TestCallback(&BoundArgumentLifetimeTestCase::ByRvalueRef, s);
+}
+
+template <typename T>
+BoundArgumentLifetimeTestCase::TestCallback
+BoundArgumentLifetimeTestCase::MakeWithPtr(T target)
+{
+    Ptr<Tracked> p = Create<Tracked>();
+    return TestCallback(target, p);
+}
+
+int
+BoundArgumentLifetimeTestCase::ClobberStack()
+{
+    volatile char buffer[4096];
+    for (std::size_t i = 0; i < sizeof(buffer); i++)
+    {
+        buffer[i] = static_cast<char>(0xa5 ^ i);
+    }
+    return buffer[17] + buffer[4095];
+}
+
+void
+BoundArgumentLifetimeTestCase::InvokeTwiceAndCheck(const TestCallback& cb,
+                                                   bool checkVector,
+                                                   const std::string& what)
+{
+    for (int u : {7, 11})
+    {
+        g_string.clear();
+        g_vector.clear();
+        g_unbound = 0;
+        cb(u);
+        NS_TEST_ASSERT_MSG_EQ(g_string, BOUND_STRING, what << ": wrong bound string");
+        if (checkVector)
+        {
+            NS_TEST_ASSERT_MSG_EQ((g_vector == BOUND_VECTOR), true, what << ": wrong bound vector");
+        }
+        NS_TEST_ASSERT_MSG_EQ(g_unbound, u, what << ": wrong unbound argument");
+    }
+}
+
+void
+BoundArgumentLifetimeTestCase::DoRun()
+{
+    // The bound variables are gone, and their stack region overwritten,
+    // by the time the callbacks are invoked.
+    auto cbConstructor = MakeWithConstructor();
+    auto cbMakeBound = MakeWithMakeBoundCallback();
+    auto cbBind = MakeWithBind();
+    auto cbMember = MakeWithMember();
+    auto cbByValue = MakeByValue();
+    auto cbByRvalueRef = MakeByRvalueRef();
+    NS_TEST_ASSERT_MSG_NE(ClobberStack(), -1000, "Unexpected stack contents");
+
+    InvokeTwiceAndCheck(cbConstructor, true, "Callback constructor");
+    InvokeTwiceAndCheck(cbMakeBound, true, "MakeBoundCallback");
+    InvokeTwiceAndCheck(cbBind, true, "Callback::Bind");
+    InvokeTwiceAndCheck(cbMember, false, "Member function");
+
+    // A target altering or moving from its argument must not affect the
+    // bound value seen by the next invocation.
+    InvokeTwiceAndCheck(cbByValue, false, "Target taking by value");
+    InvokeTwiceAndCheck(cbByRvalueRef, false, "Target taking by rvalue reference");
+
+    // A copy of a callback shares the bound arguments and keeps them alive.
+    {
+        TestCallback copy;
+        {
+            auto original = MakeWithConstructor();
+            copy = original;
+        }
+        InvokeTwiceAndCheck(copy, true, "Copy outliving the original");
+    }
+
+    // The callback is the only owner of a bound smart pointer.
+    g_destroyed = 0;
+    auto cbPtr = MakeWithPtr(&BoundArgumentLifetimeTestCase::ByPtr);
+    NS_TEST_ASSERT_MSG_NE(ClobberStack(), -1000, "Unexpected stack contents");
+    for (int u : {7, 11})
+    {
+        g_value = 0;
+        cbPtr(u);
+        NS_TEST_ASSERT_MSG_EQ(g_value, 42, "Wrong value read through the bound pointer");
+        NS_TEST_ASSERT_MSG_EQ(g_unbound, u, "Wrong unbound argument");
+    }
+    NS_TEST_ASSERT_MSG_EQ(g_destroyed, 0, "Bound object destroyed while the callback exists");
+    cbPtr = TestCallback();
+    NS_TEST_ASSERT_MSG_EQ(g_destroyed, 1, "Bound object not destroyed with the callback");
+
+    // A target may release the callback it was reached through, provided
+    // that the caller invokes a copy: the copy keeps the bound arguments
+    // alive until the target returns.
+    g_destroyed = 0;
+    g_value = 0;
+    g_holder = MakeWithPtr(&BoundArgumentLifetimeTestCase::ReleaseHolderAndUse);
+    {
+        const auto cb = g_holder;
+        cb(13);
+    }
+    NS_TEST_ASSERT_MSG_EQ(g_holder.IsNull(), true, "Callback not released by its target");
+    NS_TEST_ASSERT_MSG_EQ(g_destroyedInTarget, 0, "Bound object destroyed during the invocation");
+    NS_TEST_ASSERT_MSG_EQ(g_value, 42, "Wrong value read through the bound pointer");
+    NS_TEST_ASSERT_MSG_EQ(g_unbound, 13, "Wrong unbound argument");
+    NS_TEST_ASSERT_MSG_EQ(g_destroyed, 1, "Bound object not destroyed after the invocation");
+}
+
+/**
+ * @ingroup callback-tests
+ *
  * @brief The callback Test Suite.
  */
 class CallbackTestSuite : public TestSuite
@@ -1185,6 +1562,7 @@ CallbackTestSuite::CallbackTestSuite()
     AddTestCase(new CallbackEqualityTestCase, TestCase::Duration::QUICK);
     AddTestCase(new NullifyCallbackTestCase, TestCase::Duration::QUICK);
     AddTestCase(new MakeCallbackTemplatesTestCase, TestCase::Duration::QUICK);
+    AddTestCase(new BoundArgumentLifetimeTestCase, TestCase::Duration::QUICK);
 }
 
 static CallbackTestSuite g_gallbackTestSuite; //!< Static variable for test initialization
