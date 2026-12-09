@@ -478,12 +478,16 @@ ThreeGppNtnLspDistributionTestCase::DoRun()
                                       << " std " << ref.sigma[lsp] << ", KS distance " << d);
         }
 
-        // NOTE 8: no departure spreads for a satellite
+        // NOTE 8: no angle spreads at a satellite, on the departure or the arrival side
         PlaceNtnLink(ref.elevation, kLeoAltitude, ut, platform);
-        const auto satTable = model->GetThreeGppTable(ut, platform, cond);
-        const auto satLsps = model->Draw(cond, satTable, platform, ut);
-        NS_TEST_EXPECT_MSG_EQ(satLsps.ASD, 0, label.str() << ": ASD of a satellite");
-        NS_TEST_EXPECT_MSG_EQ(satLsps.ZSD, 0, label.str() << ": ZSD of a satellite");
+        const auto satTxTable = model->GetThreeGppTable(platform, ut, cond);
+        const auto satTxLsps = model->Draw(cond, satTxTable, platform, ut);
+        NS_TEST_EXPECT_MSG_EQ(satTxLsps.ASD, 0, label.str() << ": ASD of a satellite");
+        NS_TEST_EXPECT_MSG_EQ(satTxLsps.ZSD, 0, label.str() << ": ZSD of a satellite");
+        const auto satRxTable = model->GetThreeGppTable(ut, platform, cond);
+        const auto satRxLsps = model->Draw(cond, satRxTable, platform, ut);
+        NS_TEST_EXPECT_MSG_EQ(satRxLsps.ASA, 0, label.str() << ": ASA of a satellite");
+        NS_TEST_EXPECT_MSG_EQ(satRxLsps.ZSA, 0, label.str() << ": ZSA of a satellite");
     }
     NS_LOG_INFO("largest KS distance " << maxKs << " (critical " << ksCritical
                                        << "), largest correlation error " << maxCorrError);

@@ -4316,6 +4316,92 @@ class ThreeGppNtnSatelliteDepartureSpreadTest : public TestCase
 /**
  * @ingroup spectrum-tests
  *
+ * Test that the zero angle spreads of TR 38.811 NOTE 8 are those of the
+ * satellite whatever the order in which the nodes are created: parameters are
+ * generated with the lower node id as the departure side, so the satellite may
+ * be on either side, and the clusters must have a single angle at the
+ * satellite and spread angles at the terminal.
+ */
+class ThreeGppNtnSatelliteSpreadSideTest : public TestCase
+{
+  public:
+    /**
+     * Constructor
+     * @param satelliteFirst whether the satellite node is created before the terminal
+     */
+    ThreeGppNtnSatelliteSpreadSideTest(bool satelliteFirst)
+        : TestCase(std::string("Check the zero angle spreads at the satellite, created ") +
+                   (satelliteFirst ? "first" : "last")),
+          m_satelliteFirst(satelliteFirst)
+    {
+    }
+
+  private:
+    /**
+     * Get the spread of angles, as the largest distance of their unit vectors
+     * from the one of the first angle
+     * @param angles the angles in degrees
+     * @return the spread
+     */
+    static double Spread(const std::vector<double>& angles)
+    {
+        double spread = 0;
+        for (double a : angles)
+        {
+            spread = std::max(
+                spread,
+                std::hypot(std::cos(DegreesToRadians(a)) - std::cos(DegreesToRadians(angles[0])),
+                           std::sin(DegreesToRadians(a)) - std::sin(DegreesToRadians(angles[0]))));
+        }
+        return spread;
+    }
+
+    void DoRun() override
+    {
+        auto [ut, sat] = MakeNtnLink(50, 600e3);
+        NodeContainer nodes(2);
+        nodes.Get(m_satelliteFirst ? 1 : 0)->AggregateObject(ut);
+        nodes.Get(m_satelliteFirst ? 0 : 1)->AggregateObject(sat);
+
+        // the terminal spreads have a large standard deviation (lgASA of 0.28 +- 1.44
+        // in Table 6.7.2-6a), so a single draw can be close to zero
+        double utSpread = 0;
+        for (uint32_t run = 1; run <= 8; run++)
+        {
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(run);
+            auto channelModel = CreateObject<ThreeGppChannelModel>();
+            channelModel->SetAttribute("Frequency", DoubleValue(2e9));
+            channelModel->SetAttribute("Scenario", StringValue("NTN-Suburban"));
+            channelModel->SetAttribute("ChannelConditionModel",
+                                       PointerValue(CreateObject<NeverLosChannelConditionModel>()));
+            channelModel->GetChannel(sat,
+                                     ut,
+                                     CreateIsotropicArray(1, 1),
+                                     CreateIsotropicArray(1, 1));
+            const auto params = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+                channelModel->GetParams(sat, ut));
+            NS_TEST_ASSERT_MSG_NE(params, nullptr, "Channel params not found for generated link");
+
+            // the departure side is the node with the lower id
+            using M = MatrixBasedChannelModel;
+            const auto& satAz = params->m_angle[m_satelliteFirst ? M::AOD_INDEX : M::AOA_INDEX];
+            const auto& satZen = params->m_angle[m_satelliteFirst ? M::ZOD_INDEX : M::ZOA_INDEX];
+            const auto& utAz = params->m_angle[m_satelliteFirst ? M::AOA_INDEX : M::AOD_INDEX];
+            NS_TEST_EXPECT_MSG_EQ_TOL(Spread(satAz), 0, 1e-9, "Azimuth spread at the satellite");
+            NS_TEST_EXPECT_MSG_EQ_TOL(Spread(satZen), 0, 1e-9, "Zenith spread at the satellite");
+            utSpread = std::max(utSpread, Spread(utAz));
+        }
+        NS_TEST_EXPECT_MSG_GT(utSpread, 0.1, "Azimuth spread at the terminal");
+        Simulator::Destroy();
+    }
+
+    bool m_satelliteFirst; ///< whether the satellite node is created before the terminal
+};
+
+/**
+ * @ingroup spectrum-tests
+ *
  * Test the large bandwidth ray powers of TR 38.901 Equation 7.6-6 with an
  * intra-cluster spread of zero, as the cluster ASD of the NTN Dense Urban and
  * Suburban tables of TR 38.811 and the departure spreads of a satellite: the
@@ -4543,6 +4629,8 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppRmaZodOffsetTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppNtnSBandNlosTableTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppNtnSatelliteDepartureSpreadTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppNtnSatelliteSpreadSideTest(false), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppNtnSatelliteSpreadSideTest(true), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppLargeBandwidthZeroSpreadTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppNtnLspCorrelationDistanceTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppSubClusterMappingTest(), TestCase::Duration::QUICK);

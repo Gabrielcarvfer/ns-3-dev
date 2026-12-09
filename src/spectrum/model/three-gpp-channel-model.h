@@ -301,6 +301,10 @@ class ThreeGppChannelModel : public MatrixBasedChannelModel
          * https://github.com/nyuwireless-unipd/ns3-mmwave/blob/master/src/mmwave/model/BeamFormingMatrix/SqrtMatrix.m
          */
         double m_sqrtC[7][7]{};
+
+        /// Whether the departure and arrival angle spreads (LSPs and cluster
+        /// spreads) are swapped, for a satellite on the arrival side of the link
+        bool m_swapAngleSpreads = false;
     };
 
     /**

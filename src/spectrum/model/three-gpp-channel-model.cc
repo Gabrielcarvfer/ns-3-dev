@@ -2188,9 +2188,10 @@ ThreeGppChannelModel::GetThreeGppTable(Ptr<const MobilityModel> aMob,
         std::string freqBand = fcGHz < 13 ? "S" : "Ka";
 
         double elevAngle = 0;
-        bool isSatellite = false; // flag to indicate if one of the two nodes is a satellite
-        // if so, parameters will be set accordingly to NOTE 8 of
-        // Table 6.7.2 from 3GPP 38.811 V15.4.0 (2020-09)
+        // Whether aMob (the departure side) or bMob (the arrival side) is a satellite,
+        // whose angle spreads are set by NOTE 8 of TR 38.811 Table 6.7.2
+        bool aIsSatellite = false;
+        bool bIsSatellite = false;
 
         Ptr<MobilityModel> aMobNonConst = ConstCast<MobilityModel>(aMob);
         Ptr<MobilityModel> bMobNonConst = ConstCast<MobilityModel>(bMob);
@@ -2212,7 +2213,7 @@ ThreeGppChannelModel::GetThreeGppTable(Ptr<const MobilityModel> aMob,
                 elevAngle = aNTNMob->GetElevationAngle(bNTNMob);
                 if (bNTNMob->GetGeographicPosition().z > 50000)
                 {
-                    isSatellite = true;
+                    bIsSatellite = true;
                 }
             }
             else // a is the HAPS/Satellite
@@ -2220,7 +2221,7 @@ ThreeGppChannelModel::GetThreeGppTable(Ptr<const MobilityModel> aMob,
                 elevAngle = bNTNMob->GetElevationAngle(aNTNMob);
                 if (aNTNMob->GetGeographicPosition().z > 50000)
                 {
-                    isSatellite = true;
+                    aIsSatellite = true;
                 }
             }
         }
@@ -2572,12 +2573,22 @@ ThreeGppChannelModel::GetThreeGppTable(Ptr<const MobilityModel> aMob,
         }
         // NOTE 8: the departure angle spreads of a satellite are zero, that is
         // lgASD and lgZSD are -inf with zero standard deviations
-        if (isSatellite)
+        if (aIsSatellite || bIsSatellite)
         {
             table3gpp->m_uLgASD = -std::numeric_limits<double>::infinity();
             table3gpp->m_sigLgASD = 0;
             table3gpp->m_uLgZSD = -std::numeric_limits<double>::infinity();
             table3gpp->m_sigLgZSD = 0;
+        }
+        // The tables are written with the satellite as the departure side, but the
+        // lower node id is the departure side of the generation: the LSPs of a
+        // satellite with the higher id are drawn as tabulated and then swapped.
+        if (bIsSatellite)
+        {
+            table3gpp->m_swapAngleSpreads = true;
+            std::swap(table3gpp->m_cASD, table3gpp->m_cASA);
+            table3gpp->m_cZSD = table3gpp->m_cZSA;
+            table3gpp->m_cZSA = 0;
         }
     }
     else
@@ -3060,6 +3071,11 @@ ThreeGppChannelModel::GenerateLSPs(Ptr<const ChannelCondition> channelCondition,
     lsps.ASA = std::min(lsps.ASA, 104.0);
     lsps.ZSD = std::min(lsps.ZSD, 52.0);
     lsps.ZSA = std::min(lsps.ZSA, 52.0);
+    if (table3gpp->m_swapAngleSpreads)
+    {
+        std::swap(lsps.ASD, lsps.ASA);
+        std::swap(lsps.ZSD, lsps.ZSA);
+    }
     NS_LOG_INFO("K-factor=" << lsps.kFactor << ", DS=" << lsps.DS << ", ASD=" << lsps.ASD
                             << ", ASA=" << lsps.ASA << ", ZSD=" << lsps.ZSD
                             << ", ZSA=" << lsps.ZSA);
