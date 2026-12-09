@@ -154,13 +154,15 @@ class ThreeGppChannelModel : public MatrixBasedChannelModel
          * Whether the fast fading has a LOS ray. The LOS state of an O2I link
          * (i.e., of its outdoor part) sets its path loss and ZSD parameters,
          * but TR 38.901 Table 7.5-6 has no K-factor for O2I, so its fast fading
-         * is generated as NLOS.
+         * is generated as NLOS. The fast fading of an NLOSv link follows the LOS
+         * procedure (TR 37.885 Sec. 6.2.3), with the K-factor of its table.
          *
-         * @return true for a LOS link that is not O2I
+         * @return true for a LOS or NLOSv link that is not O2I
          */
         bool HasLosRay() const
         {
-            return m_losCondition == ChannelCondition::LOS &&
+            return (m_losCondition == ChannelCondition::LOS ||
+                    m_losCondition == ChannelCondition::NLOSv) &&
                    m_o2iCondition != ChannelCondition::O2I;
         }
 

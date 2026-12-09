@@ -3656,6 +3656,71 @@ ThreeGppIndoorLosLspOrderingTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * Test the LOS ray of NLOSv links. The channel of an NLOSv link follows the
+ * procedure of LOS links (TR 37.885 Sec. 6.2.3), so the first cluster is
+ * rotated to the LOS direction (TR 38.901 Equations 7.5-12 and 7.5-17).
+ */
+class ThreeGppNlosvLosRayTest : public TestCase
+{
+  public:
+    ThreeGppNlosvLosRayTest()
+        : TestCase("Check the LOS ray of NLOSv links")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        auto channelModel = CreateObject<ThreeGppChannelModel>();
+        channelModel->SetAttribute("Frequency", DoubleValue(5.9e9));
+        channelModel->SetAttribute("Scenario", StringValue("V2V-Highway"));
+        channelModel->SetAttribute(
+            "ChannelConditionModel",
+            PointerValue(CreateObject<NeverLosVehicleChannelConditionModel>()));
+
+        constexpr uint32_t nLinks = 4;
+        NodeContainer nodes(1 + nLinks);
+        auto txMob = CreateObject<ConstantPositionMobilityModel>();
+        txMob->SetPosition(Vector(0.0, 0.0, 1.5));
+        nodes.Get(0)->AggregateObject(txMob);
+        for (uint32_t i = 0; i < nLinks; i++)
+        {
+            auto rxMob = CreateObject<ConstantPositionMobilityModel>();
+            rxMob->SetPosition(Vector(20.0 + 10 * i, 0.0, 1.5));
+            nodes.Get(1 + i)->AggregateObject(rxMob);
+            channelModel->GetChannel(txMob,
+                                     rxMob,
+                                     CreateIsotropicArray(1, 1),
+                                     CreateIsotropicArray(1, 1));
+            const auto params = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+                channelModel->GetParams(txMob, rxMob));
+            NS_TEST_ASSERT_MSG_NE(params, nullptr, "Channel params not found for generated link");
+            NS_TEST_ASSERT_MSG_EQ(params->m_losCondition,
+                                  ChannelCondition::NLOSv,
+                                  "The link should be NLOSv");
+            NS_TEST_EXPECT_MSG_NE(params->m_K_factor, 0.0, "The K-factor should be drawn");
+            // the transmitter looks along +x (0 degrees), the receiver along -x
+            const double aod = params->m_angle[MatrixBasedChannelModel::AOD_INDEX][0];
+            const double aoa = params->m_angle[MatrixBasedChannelModel::AOA_INDEX][0];
+            NS_TEST_EXPECT_MSG_EQ_TOL(std::cos(DegreesToRadians(aod)),
+                                      1.0,
+                                      1e-9,
+                                      "The first cluster should depart along the LOS");
+            NS_TEST_EXPECT_MSG_EQ_TOL(std::cos(DegreesToRadians(aoa)),
+                                      -1.0,
+                                      1e-9,
+                                      "The first cluster should arrive along the LOS");
+        }
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup spectrum-tests
+ *
  * A Procedure A update (TR 38.901 Sec. 7.6.3.2) moves the rays of a cluster
  * with the cluster: every ray keeps its offset from its own cluster mean, on the
  * arrival and on the departure side.
@@ -4626,6 +4691,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppShadowFadingLspCorrelationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppFloorSpatialConsistencyTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppIndoorLosLspOrderingTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppNlosvLosRayTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppRmaZodOffsetTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppNtnSBandNlosTableTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppNtnSatelliteDepartureSpreadTest(), TestCase::Duration::QUICK);
