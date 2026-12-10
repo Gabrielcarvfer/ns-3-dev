@@ -120,6 +120,13 @@ class MatrixBasedChannelModel : public Object
         mutable std::vector<double> m_dopplerPhase;
         mutable Time m_dopplerPhaseTime; ///< time the Doppler phases were last advanced to
         /**
+         * Doppler rate of each cluster, in rad/s, given by the angles of the
+         * realization in effect when the phase was last advanced. Used only when the
+         * phase is held between channel updates, to advance it over a whole update
+         * period at the rate the cluster had during that period.
+         */
+        mutable std::vector<double> m_dopplerRate;
+        /**
          * Generation time.
          */
         Time m_generatedTime;

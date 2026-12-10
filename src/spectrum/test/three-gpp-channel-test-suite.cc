@@ -3332,11 +3332,20 @@ ThreeGppDeclinedDeferralTest::DoRun()
  * updates: the phase of a cluster accumulates its rate over the time elapsed
  * since the previous evaluation of the link, so that a change of the cluster
  * angles (Procedure A) changes the rate from then on without a phase jump.
+ *
+ * With the phase held between channel updates (DopplerAtChannelUpdate), the
+ * phase stays constant between updates and, at each update, equals the phase
+ * that the evaluation at every slot reaches at that instant: the cluster
+ * advances over the elapsed period at the rate of the previous realization.
  */
 class ThreeGppDopplerContinuityTest : public TestCase
 {
   public:
-    ThreeGppDopplerContinuityTest();
+    /**
+     * Constructor
+     * @param held hold the Doppler phase between channel updates
+     */
+    ThreeGppDopplerContinuityTest(bool held);
 
   private:
     void DoRun() override;
@@ -3363,10 +3372,13 @@ class ThreeGppDopplerContinuityTest : public TestCase
     Ptr<ThreeGppSpectrumPropagationLossModel> m_model;         ///< the spectrum model
     Ptr<MatrixBasedChannelModel::ChannelMatrix> m_matrix;      ///< one-cluster channel matrix
     Ptr<ThreeGppChannelModel::ThreeGppChannelParams> m_params; ///< its parameters
+    bool m_held;                                               ///< hold the phase between updates
 };
 
-ThreeGppDopplerContinuityTest::ThreeGppDopplerContinuityTest()
-    : TestCase("The Doppler phase of a cluster is continuous across a change of its angles")
+ThreeGppDopplerContinuityTest::ThreeGppDopplerContinuityTest(bool held)
+    : TestCase(held ? "A held Doppler phase advances at the rate of the previous realization"
+                    : "The Doppler phase of a cluster is continuous across a change of its angles"),
+      m_held(held)
 {
 }
 
@@ -3403,6 +3415,7 @@ ThreeGppDopplerContinuityTest::DoRun()
     channelModel->SetAttribute("Scenario", StringValue("UMa"));
     m_model = CreateObject<ThreeGppSpectrumPropagationLossModel>();
     m_model->SetChannelModel(channelModel);
+    m_model->SetAttribute("DopplerAtChannelUpdate", BooleanValue(m_held));
 
     m_matrix = Create<MatrixBasedChannelModel::ChannelMatrix>();
     m_matrix->m_channel = MatrixBasedChannelModel::Complex3DVector(1, 1, 1);
@@ -3417,6 +3430,33 @@ ThreeGppDopplerContinuityTest::DoRun()
     const double rate1 = 2 * M_PI * 4e9 * 10.0 / 3e8;
     const double rate2 = rate1 * std::cos(M_PI / 3);
     SetAngles(m_params, M_PI / 2, 0.0);
+
+    if (m_held)
+    {
+        // Channel updates at 1 and 2 ms; the angles change at the first one
+        Simulator::Schedule(Seconds(0), [this]() { Check(0.0, "first evaluation at phase zero"); });
+        Simulator::Schedule(MicroSeconds(500), [this]() { Check(0.0, "held before the update"); });
+        Simulator::Schedule(MilliSeconds(1), [this]() {
+            m_matrix->m_generatedTime = MilliSeconds(1);
+            SetAngles(m_params, M_PI / 2, M_PI / 3);
+        });
+        // With the rate of the new angles over the whole period this would be rate2 * 1 ms
+        Simulator::Schedule(MilliSeconds(1), [this, rate1]() {
+            Check(rate1 * 1e-3, "the first period advances at the rate of the first realization");
+        });
+        Simulator::Schedule(MicroSeconds(1500),
+                            [this, rate1]() { Check(rate1 * 1e-3, "held after the update"); });
+        Simulator::Schedule(MilliSeconds(2),
+                            [this]() { m_matrix->m_generatedTime = MilliSeconds(2); });
+        Simulator::Schedule(MilliSeconds(2), [this, rate1, rate2]() {
+            Check(rate1 * 1e-3 + rate2 * 1e-3,
+                  "the second period advances at the rate of the second realization");
+        });
+        Simulator::Run();
+        Simulator::Destroy();
+        return;
+    }
+
     Simulator::Schedule(Seconds(0),
                         &ThreeGppDopplerContinuityTest::Check,
                         this,
@@ -11584,7 +11624,8 @@ ThreeGppChannelTestSuite::DoSetup()
 ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     : TestSuite("three-gpp-channel", Type::UNIT)
 {
-    AddTestCase(new ThreeGppDopplerContinuityTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppDopplerContinuityTest(false), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppDopplerContinuityTest(true), TestCase::Duration::QUICK);
     // First: the port-to-element contract every ported evaluation, on the CPU
     // or on a device, is checked against further down.
     AddTestCase(new ThreeGppCalcLongTermPortOffsetTest(), TestCase::Duration::QUICK);

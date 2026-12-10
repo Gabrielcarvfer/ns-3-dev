@@ -120,10 +120,20 @@ ThreeGppSpectrumPropagationLossModel::AdvanceClusterDoppler(
     // updates. A fresh realization, or the first evaluation, restarts it at zero.
     const double evalTime = GetDopplerTime(channelMatrix);
     auto& phase = channelParams->m_dopplerPhase;
+    auto& heldRate = channelParams->m_dopplerRate;
     if (phase.size() != numCluster)
     {
         phase.assign(numCluster, 0.0);
+        heldRate.clear();
         channelParams->m_dopplerPhaseTime = Seconds(evalTime);
+    }
+    // A held phase advances only at the first evaluation after a channel update,
+    // over the whole update period, while the angles already belong to the new
+    // realization; the cluster moved at the rate of the previous one meanwhile.
+    const bool useHeldRate = m_dopplerAtChannelUpdate && heldRate.size() == numCluster;
+    if (m_dopplerAtChannelUpdate && !useHeldRate)
+    {
+        heldRate.assign(numCluster, 0.0);
     }
     const double dt = std::max(0.0, evalTime - channelParams->m_dopplerPhaseTime.GetSeconds());
     if (dt > 0.0)
@@ -203,7 +213,11 @@ ThreeGppSpectrumPropagationLossModel::AdvanceClusterDoppler(
              (zod[cIndex].first * aod[cIndex].second * sSpeed.x +
               zod[cIndex].first * aod[cIndex].first * sSpeed.y + zod[cIndex].second * sSpeed.z) +
              2 * alpha * D);
-        phase[cIndex] += clusterRate * dt;
+        phase[cIndex] += (useHeldRate ? heldRate[cIndex] : clusterRate) * dt;
+        if (m_dopplerAtChannelUpdate)
+        {
+            heldRate[cIndex] = clusterRate;
+        }
         // std::polar folds cos+sin into one sincos on modern libstdc++.
         doppler[cIndex] = std::polar(1.0, phase[cIndex]);
         if (rate)
