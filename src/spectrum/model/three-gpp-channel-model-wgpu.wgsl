@@ -899,7 +899,7 @@ fn cal_link_param_kernel(
                 }
                 case SCENARIO_UMI: {
                     if is_los {  // an O2I link takes the LOS state of its outdoor part (Table 7.5-8 note 5)
-                        mu_zsd    = max(-0.21, -14.8*(d2d/1000.0) - 0.01*abs(h_ut-h_bs) + 0.83);
+                        mu_zsd    = max(-0.21, -14.8*(d2d/1000.0) + 0.01*abs(h_ut-h_bs) + 0.83);
                         sigma_zsd = 0.35;  mu_off = 0.0;
                     } else {
                         mu_zsd    = max(-0.5, -3.1*(d2d/1000.0) + 0.01*max(h_ut-h_bs,0.0) + 0.2);
