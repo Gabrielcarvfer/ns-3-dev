@@ -2060,6 +2060,16 @@ fn rotate_velocity(alpha: f32, beta: f32, gamma: f32, eta: f32, v: vec2f, xn: f3
     return vec2f(x, y);
 }
 
+// Sine of a zenith angle as the divisor of the azimuth rates (7.6-11, 7.6-13),
+// kept away from zero: at a zenith of exactly 0 or 180 degrees the f32 sine is
+// 0 on some devices, and the division would turn the azimuth, and with it the
+// whole channel of the link, into inf and NaN. The floor only touches zenith
+// angles within the last few f32 steps of a pole, where the azimuth is
+// undefined anyway.
+fn pole_safe_sin(s: f32) -> f32 {
+    return select(s, select(-1e-6, 1e-6, s >= 0.0), abs(s) < 1e-6);
+}
+
 @compute @workgroup_size(64)
 fn drift_cluster_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let link = gid.x;
@@ -2147,9 +2157,9 @@ fn drift_cluster_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
         let sAoa = sin(aoa[n] * DEG2RAD); let cAoa = cos(aoa[n] * DEG2RAD);
         let sZoa = sin(zoa[n] * DEG2RAD); let cZoa = cos(zoa[n] * DEG2RAD);
         let den = 3e8 * prevTau_s;
-        nAod[n] = aod[n] + ((-sAod * vpRx.x + cAod * vpRx.y) / (den * sZod) * dt) * RAD2DEG;
+        nAod[n] = aod[n] + ((-sAod * vpRx.x + cAod * vpRx.y) / (den * pole_safe_sin(sZod)) * dt) * RAD2DEG;
         nZod[n] = zod[n] + ((cZod * cAod * vpRx.x + cZod * -sAod * vpRx.y) / den * dt) * RAD2DEG;
-        nAoa[n] = aoa[n] + ((-sAoa * vpTx.x + cAoa * vpTx.y) / (den * sZoa) * dt) * RAD2DEG;
+        nAoa[n] = aoa[n] + ((-sAoa * vpTx.x + cAoa * vpTx.y) / (den * pole_safe_sin(sZoa)) * dt) * RAD2DEG;
         nZoa[n] = zoa[n] + ((cZoa * cAoa * vpTx.x + cZoa * sAoa * vpTx.y) / den * dt) * RAD2DEG;
     }
 
