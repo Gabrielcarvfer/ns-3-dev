@@ -152,6 +152,25 @@ static constexpr double kNoDisplacementEpsMeters = 1e-6;
 /// m_sparseSlotKey entry of a slot that holds no link.
 static constexpr uint64_t kFreeSlot = std::numeric_limits<uint64_t>::max();
 
+/**
+ * Seed of the device generators for the current ns-3 seed and run. Both are
+ * mixed through a 64-bit finalizer, so that (seed, run) pairs that differ in
+ * either field give unrelated device seeds, unlike a linear combination such
+ * as seed * 1000 + run, under which seed 1 run 1001 equals seed 2 run 1.
+ *
+ * @return the 32-bit device seed
+ */
+static uint32_t
+DeviceRunSeed()
+{
+    uint64_t h =
+        (static_cast<uint64_t>(RngSeedManager::GetSeed()) << 32) ^ RngSeedManager::GetRun();
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    return static_cast<uint32_t>(h ^ (h >> 32));
+}
+
 // Lifecycle counters (MEZ_LIFECYCLE=1): diagnose whether the mezzanine (and thus
 // its dawn context) is actually destroyed between Simulator runs. If ctor >> dtor,
 // a lingering ref keeps it alive -> dawn devices accumulate across runs -> GPU
@@ -247,11 +266,10 @@ ThreeGppChannelModelWgpuMezzanine::ThreeGppChannelModelWgpuMezzanine()
                      (unsigned long long)(g_mezCtorCount - g_mezDtorCount));
     }
     m_wgpuChannel = std::make_unique<SlsChanWgpu>();
-    // Fold ns-3's seed/run into the GPU RNG (same formula the Aerial backend
-    // uses); otherwise the WebGPU realization is geometry-only and identical
-    // for every RngRun.
-    m_wgpuChannel->setSeed(
-        static_cast<uint32_t>(RngSeedManager::GetSeed() * 1000 + RngSeedManager::GetRun()));
+    // Fold ns-3's seed and run into the GPU RNG (as for the Aerial backend);
+    // otherwise the WebGPU realization is geometry-only and identical for
+    // every RngRun.
+    m_wgpuChannel->setSeed(DeviceRunSeed());
     s_activeGpuInstance = this;
     // Backend selection: MEZ_BACKEND=aerial swaps the channel-GENERATION
     // stage to NVIDIA's CUDA generator (gpu3GPPChan); everything else -- the
@@ -9761,8 +9779,7 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
         cfg.fftSize = 4096;
         cfg.nPrb = 273;
         cfg.isd = 500.0f;
-        cfg.seed =
-            static_cast<uint32_t>(RngSeedManager::GetSeed() * 1000 + RngSeedManager::GetRun());
+        cfg.seed = DeviceRunSeed();
         // MEZ_AERIAL_CONTINUOUS=1: drop-static LSPs/clusters + Doppler
         // phase evolution at virtual 3 km/h instead of the per-refresh
         // full redraw (see SlsChanAerial::Config::continuousFading).
