@@ -8894,13 +8894,22 @@ ThreeGppGpuSmallScaleFieldTest::DoRun()
     auto site = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), false);
     site->SetPosition(Vector(0.0, 0.0, 25.0));
     auto siteAnt = SparseTableFixture::MakeAntenna(2, 2);
+    // Terminals on a ring around the site, each with a partner one metre away:
+    // links 2k and 2k + 1 are a near pair, and terminals on opposite sides of
+    // the ring are about 300 m apart.
+    const size_t numPairs = 8;
     std::vector<MatrixBasedChannelModel::LinkSpec> specs;
-    for (const Vector& pos :
-         {Vector(100.0, 50.0, 1.5), Vector(101.0, 50.0, 1.5), Vector(-200.0, -150.0, 1.5)})
+    for (size_t k = 0; k < numPairs; ++k)
     {
-        auto term = SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), true);
-        term->SetPosition(pos);
-        specs.push_back({site, term, siteAnt, SparseTableFixture::MakeAntenna(1, 2)});
+        const double a = 2 * M_PI * k / numPairs;
+        const Vector base(150.0 * std::cos(a), 150.0 * std::sin(a), 1.5);
+        for (const Vector& pos : {base, Vector(base.x + 1.0, base.y, base.z)})
+        {
+            auto term =
+                SparseTableFixture::Attach(CreateObject<ConstantPositionMobilityModel>(), true);
+            term->SetPosition(pos);
+            specs.push_back({site, term, siteAnt, SparseTableFixture::MakeAntenna(1, 2)});
+        }
     }
     std::vector<std::vector<double>> delays;
     Simulator::Schedule(MilliSeconds(10), [&]() {
@@ -8932,13 +8941,22 @@ ThreeGppGpuSmallScaleFieldTest::DoRun()
         return scale > 0 ? diff / scale : 1.0;
     };
     NS_TEST_ASSERT_MSG_GT(delays[0].size(), 1, "no clusters drawn");
-    const double nearGap = gap(0, 1);
-    const double farGap = gap(0, 2);
+    // One pair is a single draw of the fields: the sorted delays of two close
+    // terminals can swap order, so the gaps are averaged over the ring. Over 30
+    // runs the near mean stayed within 0.09-0.20 and the far mean within
+    // 0.48-1.33; independent draws give about 0.9.
+    double nearGap = 0;
+    double farGap = 0;
+    for (size_t k = 0; k < numPairs; ++k)
+    {
+        nearGap += gap(2 * k, 2 * k + 1) / numPairs;
+        farGap += gap(2 * k, 2 * ((k + numPairs / 2) % numPairs)) / numPairs;
+    }
     NS_TEST_EXPECT_MSG_LT(nearGap,
-                          0.1,
+                          0.3,
                           "terminals a metre apart drew unrelated cluster delays (gap "
                               << nearGap << ", far pair " << farGap << ")");
-    NS_TEST_EXPECT_MSG_GT(farGap, 0.2, "terminals 300 m apart drew the same cluster delays");
+    NS_TEST_EXPECT_MSG_GT(farGap, 0.3, "terminals 300 m apart drew the same cluster delays");
 }
 
 /**
