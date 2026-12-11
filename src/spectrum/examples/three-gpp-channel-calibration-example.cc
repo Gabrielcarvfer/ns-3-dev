@@ -200,6 +200,7 @@ main(int argc, char* argv[])
     bool siteDirectional = false;
     double downtiltDeg = 0.0;
     double siteVSpacing = 0.5;
+    double rbWidth = 180e3;
 
     CommandLine cmd(__FILE__);
     cmd.AddValue("channelModel", "TypeId of the MatrixBasedChannelModel to exercise", channelModel);
@@ -219,6 +220,7 @@ main(int argc, char* argv[])
     cmd.AddValue("siteVSpacing",
                  "vertical element spacing of the site arrays [wavelengths]",
                  siteVSpacing);
+    cmd.AddValue("rbWidth", "width of each of the 52 resource blocks [Hz]", rbWidth);
     cmd.AddValue("rngRun", "run number, to draw a different set of links", rngRun);
     cmd.AddValue("label",
                  "name for this run in the output (defaults to the channel model type)",
@@ -362,9 +364,9 @@ main(int argc, char* argv[])
     for (uint32_t rb = 0; rb < 52; ++rb)
     {
         BandInfo bi;
-        bi.fl = frequency + rb * 180e3;
-        bi.fc = bi.fl + 90e3;
-        bi.fh = bi.fl + 180e3;
+        bi.fl = frequency + rb * rbWidth;
+        bi.fc = bi.fl + rbWidth / 2;
+        bi.fh = bi.fl + rbWidth;
         bands.push_back(bi);
     }
     Ptr<SpectrumModel> spectrumModel = Create<SpectrumModel>(bands);
@@ -372,7 +374,7 @@ main(int argc, char* argv[])
     std::ofstream out(output);
     NS_ABORT_MSG_IF(!out.is_open(), "Could not open " << output);
     out << "model,cond,site,terminal,DS_ns,K,ASD,ASA,ZSD,ZSA,nCluster,dominant,rmsDelay_ns,"
-           "meanXpr,dist2D_m,elemPow_dB,bfGain_dB\n";
+           "meanXpr,dist2D_m,elemPow_dB,bfGain_dB,rbSd_dB,rbRange_dB\n";
 
     // One evaluation of a link is what registers it with the channel model, and
     // a model that generates on a device only has it from the following batch.
@@ -384,16 +386,15 @@ main(int argc, char* argv[])
         (*txPsd) = 1.0;
         auto sigParams = Create<SpectrumSignalParameters>();
         sigParams->psd = txPsd;
-        return Sum(*spectrumLoss
-                        ->CalcRxPowerSpectralDensity(sigParams,
-                                                     siteMob[s],
-                                                     termMob[u],
-                                                     siteAnt[s],
-                                                     termAnt[u],
-                                                     siteAnt[s]->GetBeamformingVector(),
-                                                     termAnt[u]->GetBeamformingVector())
-                        ->psd) /
-               Sum(*txPsd);
+        return spectrumLoss
+            ->CalcRxPowerSpectralDensity(sigParams,
+                                         siteMob[s],
+                                         termMob[u],
+                                         siteAnt[s],
+                                         termAnt[u],
+                                         siteAnt[s]->GetBeamformingVector(),
+                                         termAnt[u]->GetBeamformingVector())
+            ->psd;
     };
 
     // A batching back-end only generates on its own device for the links it
@@ -426,7 +427,23 @@ main(int argc, char* argv[])
         {
             for (uint32_t u = 0; u < numTerminals; ++u)
             {
-                const double gain = evaluate(s, u);
+                const auto rxPsd = evaluate(s, u);
+                const double gain = Sum(*rxPsd) / 52.0;
+                // Frequency selectivity of the link: spread of the per-RB gain in dB.
+                double m1 = 0.0;
+                double m2 = 0.0;
+                double lo = 1e300;
+                double hi = -1e300;
+                for (auto it = rxPsd->ConstValuesBegin(); it != rxPsd->ConstValuesEnd(); ++it)
+                {
+                    const double db = 10.0 * std::log10(std::max(*it, 1e-300));
+                    m1 += db;
+                    m2 += db * db;
+                    lo = std::min(lo, db);
+                    hi = std::max(hi, db);
+                }
+                m1 /= 52.0;
+                const double rbSd = std::sqrt(std::max(0.0, m2 / 52.0 - m1 * m1));
 
                 auto cp = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
                     channel->GetParams(siteMob[s], termMob[u]));
@@ -442,7 +459,7 @@ main(int argc, char* argv[])
                     << row.meanXpr << ',' << cp->m_dis2D << ','
                     << MeanElementPowerDb(
                            channel->GetChannel(siteMob[s], termMob[u], siteAnt[s], termAnt[u]))
-                    << ',' << 10.0 * std::log10(gain) << '\n';
+                    << ',' << 10.0 * std::log10(gain) << ',' << rbSd << ',' << hi - lo << '\n';
                 ++written;
             }
         }
