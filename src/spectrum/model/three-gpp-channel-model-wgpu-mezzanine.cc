@@ -2263,6 +2263,16 @@ ThreeGppChannelModelWgpuMezzanine::FinishDeferredChunk(std::vector<DeferredSpecR
             uint32_t worstRb = 0;
             double worstRef = 0.0;
             double worstK = 0.0;
+            // Signed bias of the kernel PSD against the CPU one: per-RB mean of
+            // 10*log10(k/ref), and the per-band ratio sum(k)/sum(ref); plus a
+            // log-binned histogram of the per-RB relative error for quantiles.
+            static double s_sumDb = 0.0;
+            static double s_sumBandDb = 0.0;
+            static uint64_t s_nRb = 0;
+            static uint64_t s_nBand = 0;
+            static uint64_t s_hist[64] = {};
+            double sumK = 0.0;
+            double sumRef = 0.0;
             for (uint32_t rb = 0; rb < numRb; ++rb)
             {
                 const double ref = (*req.psd)[rb];
@@ -2272,6 +2282,17 @@ ThreeGppChannelModelWgpuMezzanine::FinishDeferredChunk(std::vector<DeferredSpecR
                     continue;
                 }
                 const double rerr = std::abs(kv - ref) / ref;
+                if (kv > 0.0)
+                {
+                    s_sumDb += 10.0 * std::log10(kv / ref);
+                    ++s_nRb;
+                }
+                sumK += kv;
+                sumRef += ref;
+                const int bin =
+                    rerr <= 0.0 ? 0
+                                : std::clamp(int(std::floor(4.0 * std::log10(rerr))) + 64, 0, 63);
+                ++s_hist[bin];
                 if (rerr > worst)
                 {
                     worst = rerr;
@@ -2282,6 +2303,8 @@ ThreeGppChannelModelWgpuMezzanine::FinishDeferredChunk(std::vector<DeferredSpecR
             }
             static uint64_t s_n2 = 0;
             static uint64_t s_b2 = 0;
+            static double s_worstEver = 0.0;
+            s_worstEver = std::max(s_worstEver, worst);
             if (worst > 0.05)
             {
                 ++s_b2;
@@ -2348,12 +2371,44 @@ ThreeGppChannelModelWgpuMezzanine::FinishDeferredChunk(std::vector<DeferredSpecR
                                  req.delays.size());
                 }
             }
-            if (((++s_n2) % 20000) == 1)
+            if (sumK > 0.0 && sumRef > 0.0)
             {
+                s_sumBandDb += 10.0 * std::log10(sumK / sumRef);
+                ++s_nBand;
+            }
+            if (((++s_n2) % 2000) == 1)
+            {
+                uint64_t tot = 0;
+                for (uint64_t h : s_hist)
+                {
+                    tot += h;
+                }
+                // Upper edge of the bin holding each quantile: bin b covers
+                // [10^((b-64)/4), 10^((b-63)/4)).
+                auto quant = [&](double q) {
+                    uint64_t acc = 0;
+                    for (int b = 0; b < 64; ++b)
+                    {
+                        acc += s_hist[b];
+                        if (acc >= q * tot)
+                        {
+                            return std::pow(10.0, (b - 63) / 4.0);
+                        }
+                    }
+                    return 1.0;
+                };
                 std::fprintf(stderr,
-                             "[PSD_AUDIT2] n=%llu bad(>5%%)=%llu\n",
+                             "[PSD_AUDIT2] n=%llu bad(>5%%)=%llu rbs=%llu meanDb=%.3e "
+                             "bandMeanDb=%.3e relerr_p50<%.2g p99<%.2g p999<%.2g max=%.3g\n",
                              (unsigned long long)s_n2,
-                             (unsigned long long)s_b2);
+                             (unsigned long long)s_b2,
+                             (unsigned long long)s_nRb,
+                             s_nRb ? s_sumDb / s_nRb : 0.0,
+                             s_nBand ? s_sumBandDb / s_nBand : 0.0,
+                             tot ? quant(0.5) : 0.0,
+                             tot ? quant(0.99) : 0.0,
+                             tot ? quant(0.999) : 0.0,
+                             s_worstEver);
             }
         }
         if (s_psdAudit == 1 && !s_ltResident && req.psd &&
