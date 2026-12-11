@@ -718,8 +718,10 @@ fn cal_link_param_kernel(
     let phi_aod = atan2(ut.loc.y - cell.loc.y, ut.loc.x - cell.loc.x) * (180.0 / PI);
     var phi_aoa = phi_aod + 180.0;
     if phi_aoa > 180.0 { phi_aoa -= 360.0; }
+    // atan2 rather than PI - acos(h_diff / d3d): the f32 acos of some back-ends
+    // is off by 1e-4 rad, which tilts the LOS steering vector across a large array.
     let h_diff    = cell.loc.z - ut.loc.z;
-    let theta_zod = (PI - acos(h_diff / d3d)) * (180.0 / PI);
+    let theta_zod = atan2(d2d, -h_diff) * (180.0 / PI);
 
     link_params[link_idx].phi_LOS_AOD   = phi_aod;
     link_params[link_idx].phi_LOS_AOA   = phi_aoa;
