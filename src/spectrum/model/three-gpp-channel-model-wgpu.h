@@ -1533,7 +1533,6 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
     wgpu::ComputePipeline linkParamPipeline_;
     wgpu::ComputePipeline crnFillPipeline_;
     wgpu::ComputePipeline crnConvPipeline_;
-    wgpu::ComputePipeline crnNormPipeline_;
 
     wgpu::Buffer cellParamsBuf_, utParamsBuf_;
     wgpu::Buffer slotTableBuf_;        //!< link table, see setSlotTable

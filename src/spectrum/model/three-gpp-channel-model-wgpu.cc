@@ -624,8 +624,6 @@ SlsChanWgpu::SlsChanWgpu()
     assert(crnFillPipeline_ && "missing fill_crn_kernel in WGSL");
     crnConvPipeline_ = makePipeline("convolve_crn_kernel");
     assert(crnConvPipeline_ && "missing convolve_crn_kernel in WGSL");
-    crnNormPipeline_ = makePipeline("normalize_crn_kernel");
-    assert(crnNormPipeline_ && "missing normalize_crn_kernel in WGSL");
     // Small-scale pipelines (cluster-ray / CIR / CFR) compile lazily
     // in their owning methods. Some wgpu-native backends (notably the
     // bundled v24 Vulkan / OpenGL on certain drivers) crash inside
@@ -1525,15 +1523,6 @@ SlsChanWgpu::generateCRN(float maxX,
         wgpu::Buffer genUniBuf =
             makeBuffer(sizeof(genUni), WGPUBufferUsage_Uniform | WGPUBufferUsage_Storage, &genUni);
 
-        struct NormUniforms
-        {
-            uint32_t totalElements, gridOffset, _p0, _p1;
-        };
-        NormUniforms normUni{(uint32_t)gridSz, 0u, 0u, 0u};
-        wgpu::Buffer normUniBuf = makeBuffer(sizeof(normUni),
-                                             WGPUBufferUsage_Uniform | WGPUBufferUsage_Storage,
-                                             &normUni);
-
         // -- Fill bind group --
         SLS_LOG("[DEBUG] dispatchGrid: corrDist=%.1f, curTempBytes=%llu, actualTempBytes=%llu, "
                 "pnx=%llu, pny=%llu\n",
@@ -1601,28 +1590,15 @@ SlsChanWgpu::generateCRN(float maxX,
         ScopedRelease<wgpu::BindGroup> convBgRelease(convBg);
 
         // -- Norm bind group --
-        auto normLayout = crnNormPipeline_.getBindGroupLayout(0);
-        ScopedRelease<wgpu::BindGroupLayout> normLayoutRelease(normLayout);
-        std::vector<wgpu::BindGroupEntry> normEntries(2, wgpu::Default);
-        normEntries[0].binding = 4;
-        normEntries[0].buffer = normUniBuf;
-        normEntries[0].size = sizeof(normUni);
-        normEntries[1].binding = 5;
-        normEntries[1].buffer = gridBuf;
-        normEntries[1].size = gridBufActualSize;
-        wgpu::BindGroupDescriptor normBgDesc = wgpu::Default;
-        normBgDesc.layout = normLayout;
-        normBgDesc.entryCount = 2;
-        normBgDesc.entries = normEntries.data();
-        wgpu::BindGroup normBg = device_.createBindGroup(normBgDesc);
-        ScopedRelease<wgpu::BindGroup> normBgRelease(normBg);
 
         // Pass 1: fill
         {
-            // Calculate dispatch workgroups using 1D grid to stay under WebGPU 65535 limit
-            // chunk_total = padded_nx * chunk_ny (elements to process in this chunk)
+            // fill_crn_kernel spreads the padded slot over exactly nCrnRng
+            // threads, each owning one RNG state: fewer threads leave part of
+            // the slot with the previous field's noise, and more share states,
+            // so that successive fields repeat noise.
             const uint64_t chunk_total = (chunkY > 0) ? (pnx * chunkY) : (pnx * pny);
-            const uint32_t workgroups = static_cast<uint32_t>((chunk_total + 255u) / 256u);
+            const uint32_t workgroups = nCrnRng / 256u;
             SLS_LOG("[DEBUG] dispatchGrid: dispatching %u workgroups for %llu elements\\n",
                     workgroups,
                     (unsigned long long)chunk_total);
@@ -1638,14 +1614,16 @@ SlsChanWgpu::generateCRN(float maxX,
             // No waitIdle here: WebGPU queue ordering ensures enc2 sees enc1's writes.
         }
 
-        // Pass 2: convolve + normalize + copy
+        // Pass 2: convolve + copy. The filter is L2-normalized, so the field is
+        // N(0,1) by construction; its sample variance over a few correlation
+        // lengths is biased low and must not be used to standardize it.
         {
             wgpu::CommandEncoder enc2 = device_.createCommandEncoder(wgpu::Default);
             ScopedRelease<wgpu::CommandEncoder> enc2Release(enc2);
             {
-                // Convolve dispatch: use 1D grid to stay under WebGPU 65535 limit
+                // convolve_crn_kernel also spreads the full slot over nCrnRng threads.
                 const uint64_t chunk_total = (chunkY > 0) ? (pnx * chunkY) : (pnx * pny);
-                const uint32_t convWorkgroups = static_cast<uint32_t>((chunk_total + 255u) / 256u);
+                const uint32_t convWorkgroups = nCrnRng / 256u;
                 SLS_LOG(
                     "[DEBUG] dispatchGrid: convolve dispatching %u workgroups for %llu elements\\n",
                     convWorkgroups,
@@ -1656,14 +1634,6 @@ SlsChanWgpu::generateCRN(float maxX,
                 pass1.setBindGroup(0u, convBg, (size_t)0, nullptr);
                 pass1.dispatchWorkgroups(convWorkgroups, 1u, 1u);
                 pass1.end();
-            }
-            {
-                auto pass2 = enc2.beginComputePass(wgpu::Default);
-                ScopedRelease<wgpu::ComputePassEncoder> pass2Release(pass2);
-                pass2.setPipeline(crnNormPipeline_);
-                pass2.setBindGroup(0u, normBg, (size_t)0, nullptr);
-                pass2.dispatchWorkgroups(1u, 1u, 1u);
-                pass2.end();
             }
             enc2.copyBufferToBuffer(gridBuf, 0, outputBuf, destOffset, gridBytes);
             SubmitAndRelease(queue_, enc2.finish(wgpu::Default));
@@ -1791,7 +1761,6 @@ SlsChanWgpu::generateCRN(float maxX,
     // All dispatches submitted; one sync point flushes the whole pipeline.
     waitIdle();
     slsMemProbe("crn-after-waitIdle");
-
     // (Re)build crnOffsetsBuf_ at every new draw: besides the grid dimensions
     // it carries the field of each site, which may have changed.
     {

@@ -172,13 +172,6 @@ struct CRNGenUniforms {
     chunkY:       u32,  // number of rows in this chunk (0 = full grid)
 };
 
-// Uniforms for normalizeCRNGridsKernel
-struct NormUniforms {
-    totalElements: u32,
-    gridOffset:    u32,   // element offset within the flat buffer
-    _pad0: u32, _pad1: u32,
-}
-
 // RNG state -- xoshiro128** (replaces curandState)
 struct RngState { s0: u32, s1: u32, s2: u32, s3: u32 }
 
@@ -462,12 +455,8 @@ fn convolve_crn_kernel(
         } else {
             // L2 normalization (divide by sqrt(sum w^2) per axis): a
             // weighted sum of iid N(0,1) then has EXACTLY unit variance,
-            // so the filtered field is marginally N(0,1) by construction.
-            // The previous sum-normalization (divide by sum w) collapsed
-            // the variance to ~(sum w^2)^2 in 2D -- the LSP draws came out
-            // 2-6x under-dispersed and normalize_crn's empirical
-            // standardization could not reliably restore it (its sample
-            // std over a spatially-correlated field is itself biased).
+            // so the filtered field is marginally N(0,1) by construction
+            // and needs no empirical standardization.
             var wsum2 = 0.0;
             for (var k = 0u; k < L; k++) {
                 wg_filter[k] = exp(-abs(f32(k) - f32(iD)) / corr_px);
@@ -503,61 +492,6 @@ fn convolve_crn_kernel(
             }
         }
         conv_output[uni.outputGridOffset + ci * stride_nx + cj] = s;
-    }
-}
-
-// -- Bindings -- normalize_crn_kernel  (4, 5) ----------------------------
-@group(0) @binding(4) var<uniform>             norm_uni:    NormUniforms;
-@group(0) @binding(5) var<storage, read_write> norm_buffer: array<f32>;
-
-var<workgroup> wg_sum:  array<f32, 256>;
-var<workgroup> wg_sum2: array<f32, 256>;
-
-// normalizeCRNGridsKernel
-// Dispatch: grid = (1, 1, 1),  workgroup = (256, 1, 1)
-// One dispatch per grid; set gridOffset in the uniform.
-// Note: normalize uses a single workgroup that loops internally, so no 2D change needed.
-@compute @workgroup_size(256, 1, 1)
-fn normalize_crn_kernel(@builtin(local_invocation_id) lid: vec3<u32>) {
-    let tid   = lid.x;
-    let total = norm_uni.totalElements;
-    let base  = norm_uni.gridOffset;
-
-    // Pass 1: accumulate sum and sum-of-squares
-    var local_sum  = 0.0;
-    var local_sum2 = 0.0;
-    for (var i = tid; i < total; i += 256u) {
-        let v = norm_buffer[base + i];
-        local_sum  += v;
-        local_sum2 += v * v;
-    }
-    wg_sum[tid]  = local_sum;
-    wg_sum2[tid] = local_sum2;
-    workgroupBarrier();
-
-    var s = 128u;
-    while (s > 0u) {
-        if tid < s {
-            wg_sum[tid]  += wg_sum[tid + s];
-            wg_sum2[tid] += wg_sum2[tid + s];
-        }
-        workgroupBarrier();
-        s >>= 1u;
-    }
-
-    if tid == 0u {
-        let mean     = wg_sum[0] / f32(total);
-        let variance = wg_sum2[0] / f32(total) - mean * mean;
-        wg_sum[0] = mean;
-        let safeVariance = max(variance, 1e-10);
-        wg_sum[1] = 1.0 / sqrt(safeVariance);
-    }
-    workgroupBarrier();
-
-    let mean    = wg_sum[0];
-    let inv_std = wg_sum[1];
-    for (var i = tid; i < total; i += 256u) {
-        norm_buffer[base + i] = (norm_buffer[base + i] - mean) * inv_std;
     }
 }
 
