@@ -10127,6 +10127,194 @@ ThreeGppGpuElementExactnessTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * The large-scale parameters the device draws from its spatially correlated
+ * random fields (InterUeSpatialConsistency) must have the spread of the CPU
+ * draws. Each parameter reads its own field, and the fields must be N(0,1) and
+ * independent of each other: fields that repeat part of their white noise
+ * correlate parameters that the TR 38.901 cross-correlation matrix then mixes,
+ * which widens some spreads and narrows others. One site serves terminals
+ * spread over a disc several correlation distances wide, all of them indoors,
+ * and the standard deviation of each log10 parameter of the O2I links is
+ * compared between the device and the CPU on the same layout.
+ */
+class ThreeGppGpuLargeScaleFieldTest : public TestCase
+{
+  public:
+    ThreeGppGpuLargeScaleFieldTest();
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Draw the O2I links of the layout with one channel model.
+     *
+     * @param channel the channel model
+     * @return per link, log10 of DS [s], ASD, ASA, ZSD and ZSA [deg]
+     */
+    std::vector<std::array<double, 5>> Draw(Ptr<MatrixBasedChannelModel> channel);
+};
+
+ThreeGppGpuLargeScaleFieldTest::ThreeGppGpuLargeScaleFieldTest()
+    : TestCase("The device's spatially consistent large-scale parameters have the CPU spread")
+{
+}
+
+std::vector<std::array<double, 5>>
+ThreeGppGpuLargeScaleFieldTest::Draw(Ptr<MatrixBasedChannelModel> channel)
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto condModel = CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+        "LinkO2iConditionToAntennaHeight",
+        BooleanValue(true),
+        "InterUeSpatialConsistency",
+        BooleanValue(true));
+    condModel->AssignStreams(1000);
+    if (auto tgpp = DynamicCast<ThreeGppChannelModel>(channel))
+    {
+        tgpp->AssignStreams(2000);
+    }
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(3.5e9));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute("ChannelConditionModel", PointerValue(condModel));
+
+    auto makeArray = [](uint32_t rows, uint32_t cols) {
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        const size_t n = ant->GetNumElems();
+        PhasedArrayModel::ComplexVector w(n);
+        for (size_t e = 0; e < n; ++e)
+        {
+            w[e] = std::complex<double>(1.0 / std::sqrt(double(n)), 0.0);
+        }
+        ant->SetBeamformingVector(w);
+        return ant;
+    };
+    auto siteAnt = makeArray(2, 2);
+    auto siteMob = CreateObject<ConstantPositionMobilityModel>();
+    siteMob->SetPosition(Vector(0.0, 0.0, 25.0));
+    auto siteNode = CreateObject<Node>();
+    siteNode->AggregateObject(siteMob);
+
+    // A disc of 500 m holds about 1500 independent cells of the 11 m O2I ASD
+    // field, enough to resolve its standard deviation to about 0.01.
+    const size_t kTerms = 3000;
+    const double radius = 500.0;
+    std::vector<Ptr<ConstantPositionMobilityModel>> termMob;
+    std::vector<Ptr<UniformPlanarArray>> termAnt;
+    std::vector<MatrixBasedChannelModel::LinkSpec> links;
+    for (size_t j = 0; j < kTerms; ++j)
+    {
+        // A low-discrepancy fill of the disc, the same on both generators.
+        const double r =
+            std::max(20.0, radius * std::sqrt(std::fmod(0.7548777 * double(j + 1), 1.0)));
+        const double az = 2.0 * M_PI * std::fmod(0.5698403 * double(j + 1), 1.0);
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(Vector(r * std::cos(az), r * std::sin(az), 4.5));
+        auto node = CreateObject<Node>();
+        node->AggregateObject(mob);
+        termMob.push_back(mob);
+        termAnt.push_back(makeArray(1, 1));
+        links.push_back({siteMob, mob, siteAnt, termAnt.back()});
+    }
+    channel->PrepareLinks(links);
+
+    SpectrumValue5MhzFactory sf;
+    auto txPsd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+    auto evaluateAll = [&]() {
+        for (size_t j = 0; j < kTerms; ++j)
+        {
+            auto params = Create<SpectrumSignalParameters>();
+            params->psd = txPsd->Copy();
+            spectrumLoss->CalcRxPowerSpectralDensity(params,
+                                                     siteMob,
+                                                     termMob[j],
+                                                     siteAnt,
+                                                     termAnt[j],
+                                                     siteAnt->GetBeamformingVector(),
+                                                     termAnt[j]->GetBeamformingVector());
+        }
+    };
+    // The first evaluation registers each link; a batching back-end serves the
+    // second from its own draw.
+    evaluateAll();
+    std::vector<std::array<double, 5>> rows;
+    Simulator::Schedule(MilliSeconds(1), [&]() {
+        channel->EnsureBatchFresh();
+        evaluateAll();
+        for (size_t j = 0; j < kTerms; ++j)
+        {
+            auto par = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+                channel->GetParams(siteMob, termMob[j]));
+            if (!par || par->m_o2iCondition != ChannelCondition::O2I)
+            {
+                continue;
+            }
+            rows.push_back({std::log10(par->m_DS),
+                            std::log10(par->m_ASD),
+                            std::log10(par->m_ASA),
+                            std::log10(par->m_ZSD),
+                            std::log10(par->m_ZSA)});
+        }
+    });
+    Simulator::Stop(MilliSeconds(2));
+    Simulator::Run();
+    Simulator::Destroy();
+    return rows;
+}
+
+void
+ThreeGppGpuLargeScaleFieldTest::DoRun()
+{
+    const auto cpu = Draw(CreateObject<ThreeGppChannelModel>());
+    const auto dev = Draw(CreateObject<ThreeGppChannelModelWgpuMezzanine>());
+    NS_TEST_ASSERT_MSG_GT(cpu.size(), 2000, "too few O2I links on the CPU");
+    NS_TEST_ASSERT_MSG_GT(dev.size(), 2000, "too few O2I links on the device");
+
+    auto stddev = [](const std::vector<std::array<double, 5>>& rows, size_t k) {
+        double m1 = 0.0;
+        double m2 = 0.0;
+        for (const auto& r : rows)
+        {
+            m1 += r[k];
+            m2 += r[k] * r[k];
+        }
+        m1 /= double(rows.size());
+        return std::sqrt(m2 / double(rows.size()) - m1 * m1);
+    };
+    // Every parameter reads its own field, so a field defect shows in all of
+    // them: the relative difference of the standard deviations is averaged
+    // over the five, which resolves it to about 1%. Fields that repeated
+    // part of each other's noise widened them by 4% on this layout.
+    const char* names[] = {"lgDS", "lgASD", "lgASA", "lgZSD", "lgZSA"};
+    double meanRel = 0.0;
+    for (size_t k = 0; k < 5; ++k)
+    {
+        const double sCpu = stddev(cpu, k);
+        const double sDev = stddev(dev, k);
+        const double rel = sDev / sCpu - 1.0;
+        meanRel += rel / 5.0;
+        NS_LOG_INFO(names[k] << " O2I std: CPU " << sCpu << ", device " << sDev);
+        NS_TEST_EXPECT_MSG_LT(std::abs(rel),
+                              0.075,
+                              "O2I " << names[k] << ": device std " << sDev << ", CPU std "
+                                     << sCpu);
+    }
+    NS_TEST_EXPECT_MSG_LT(std::abs(meanRel),
+                          0.025,
+                          "the device O2I large-scale parameters are " << 100.0 * meanRel
+                                                                       << "% wider than the CPU's");
+}
+#endif // NS3_3GPP_GPU
+
+#ifdef NS3_3GPP_GPU
+/**
+ * @ingroup spectrum-tests
+ *
  * Several sites transmitting at one instant to several terminals, the way a
  * simulation's wave puts a cell layout through the device: every delivered
  * signal, serving or interfering, must carry the power the CPU computes on the
@@ -11882,6 +12070,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     {
         AddTestCase(new ThreeGppGpuElementExactnessTest(scenario), TestCase::Duration::QUICK);
     }
+    AddTestCase(new ThreeGppGpuLargeScaleFieldTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuWraparoundTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuCachedLongTermBeamTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuDeviceErrorTest(), TestCase::Duration::QUICK);
