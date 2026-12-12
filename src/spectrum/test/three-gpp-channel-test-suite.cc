@@ -10127,6 +10127,210 @@ ThreeGppGpuElementExactnessTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * The rays the device draws within a cluster follow TR 38.901 7.5 steps 7
+ * and 8: in each of the four angle dimensions the offsets from the cluster
+ * angle are the signed offsets of Table 7.5-3 scaled by the cluster spread, a
+ * fan balanced about the cluster angle, and the four dimensions are coupled
+ * by independent random permutations. A ray must not carry the same offset
+ * magnitude in every dimension, which would couple a wide azimuth offset with
+ * a wide zenith offset in every cluster. Checked with and without
+ * InterUeSpatialConsistency, which draws the permutations from the spatially
+ * correlated fields.
+ */
+class ThreeGppGpuRayCouplingTest : public TestCase
+{
+  public:
+    /**
+     * Constructor
+     *
+     * @param spatialConsistency whether the channel condition model enables
+     *        InterUeSpatialConsistency
+     */
+    ThreeGppGpuRayCouplingTest(bool spatialConsistency);
+
+  private:
+    void DoRun() override;
+
+    bool m_spatialConsistency; ///< whether InterUeSpatialConsistency is enabled
+};
+
+ThreeGppGpuRayCouplingTest::ThreeGppGpuRayCouplingTest(bool spatialConsistency)
+    : TestCase(std::string("The device couples the rays of a cluster at random") +
+               (spatialConsistency ? " (spatially consistent)" : "")),
+      m_spatialConsistency(spatialConsistency)
+{
+}
+
+void
+ThreeGppGpuRayCouplingTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto condModel = CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+        "InterUeSpatialConsistency",
+        BooleanValue(m_spatialConsistency));
+    auto channelModel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channelModel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(3.5e9));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute("ChannelConditionModel", PointerValue(condModel));
+
+    auto makeArray = [](uint32_t rows, uint32_t cols) {
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        const size_t n = ant->GetNumElems();
+        PhasedArrayModel::ComplexVector w(n);
+        for (size_t e = 0; e < n; ++e)
+        {
+            w[e] = std::complex<double>(1.0 / std::sqrt(double(n)), 0.0);
+        }
+        ant->SetBeamformingVector(w);
+        return ant;
+    };
+    auto siteAnt = makeArray(2, 2);
+    auto siteMob = CreateObject<ConstantPositionMobilityModel>();
+    siteMob->SetPosition(Vector(0.0, 0.0, 25.0));
+    auto siteNode = CreateObject<Node>();
+    siteNode->AggregateObject(siteMob);
+
+    const size_t kTerms = 40;
+    std::vector<Ptr<ConstantPositionMobilityModel>> termMob;
+    std::vector<Ptr<UniformPlanarArray>> termAnt;
+    std::vector<MatrixBasedChannelModel::LinkSpec> links;
+    for (size_t j = 0; j < kTerms; ++j)
+    {
+        const double az = 2.39996 * double(j);
+        const double d = 35.0 + 365.0 * std::fmod(0.618034 * double(j + 1), 1.0);
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(Vector(d * std::cos(az), d * std::sin(az), 1.5));
+        auto node = CreateObject<Node>();
+        node->AggregateObject(mob);
+        termMob.push_back(mob);
+        termAnt.push_back(makeArray(1, 2));
+        links.push_back({siteMob, mob, siteAnt, termAnt.back()});
+    }
+    channelModel->PrepareLinks(links);
+    SpectrumValue5MhzFactory sf;
+    auto txPsd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+    for (size_t j = 0; j < kTerms; ++j)
+    {
+        auto params = Create<SpectrumSignalParameters>();
+        params->psd = txPsd->Copy();
+        spectrumLoss->CalcRxPowerSpectralDensity(params,
+                                                 siteMob,
+                                                 termMob[j],
+                                                 siteAnt,
+                                                 termAnt[j],
+                                                 siteAnt->GetBeamformingVector(),
+                                                 termAnt[j]->GetBeamformingVector());
+    }
+
+    // Table 7.5-3, sorted.
+    std::vector<double> fan =
+        {0.0447, 0.1413, 0.2492, 0.3715, 0.5129, 0.6797, 0.8844, 1.1481, 1.5195, 2.1551};
+    for (size_t i = 0, n = fan.size(); i < n; ++i)
+    {
+        fan.push_back(-fan[i]);
+    }
+    std::sort(fan.begin(), fan.end());
+
+    auto replay = CreateObject<CpuChannelReplay>();
+    replay->SetAttribute("Frequency", DoubleValue(3.5e9));
+    replay->SetAttribute("Scenario", StringValue("UMa"));
+    // Offset of a ray from its cluster, in units of the cluster spread.
+    auto offset = [](double rayRad, double clusterDeg, double spread, bool zenith) {
+        double d = rayRad * 180.0 / M_PI - clusterDeg;
+        if (!zenith)
+        {
+            d = std::remainder(d, 360.0);
+        }
+        return d / spread;
+    };
+    size_t fans = 0;
+    size_t rays = 0;
+    size_t sameMagnitude = 0;
+    for (size_t j = 0; j < kTerms; ++j)
+    {
+        auto par = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+            channelModel->GetParams(siteMob, termMob[j]));
+        NS_TEST_ASSERT_MSG_NE(par, nullptr, "terminal " << j << ": no parameters");
+        NS_TEST_ASSERT_MSG_EQ(par->m_rayAodRadian.empty(),
+                              false,
+                              "terminal " << j << ": no rays published");
+        auto cond = condModel->GetChannelCondition(siteMob, termMob[j]);
+        auto table = replay->GetThreeGppTable(siteMob, termMob[j], cond);
+        const double spread[4] = {table->m_cASA,
+                                  table->m_cZSA,
+                                  table->m_cASD,
+                                  0.375 * std::pow(10.0, table->m_uLgZSD)};
+        for (size_t c = 0; c < par->m_rayAodRadian.size(); ++c)
+        {
+            const MatrixBasedChannelModel::Double2DVector* rayAngles[4] = {&par->m_rayAoaRadian,
+                                                                           &par->m_rayZoaRadian,
+                                                                           &par->m_rayAodRadian,
+                                                                           &par->m_rayZodRadian};
+            std::vector<std::vector<double>> off(4);
+            for (size_t dir = 0; dir < 4; ++dir)
+            {
+                const bool zenith = (dir == 1 || dir == 3);
+                const double center = par->m_angle[dir][c];
+                // A zenith that crosses a pole is folded back and turns the
+                // azimuth of its ray by 180 degrees, so both fans are skipped.
+                const size_t zdir = zenith ? dir : dir + 1;
+                const double zc = par->m_angle[zdir][c];
+                if (zc - 2.2 * spread[zdir] < 0.0 || zc + 2.2 * spread[zdir] > 180.0)
+                {
+                    continue;
+                }
+                for (double ray : (*rayAngles[dir])[c])
+                {
+                    off[dir].push_back(offset(ray, center, spread[dir], zenith));
+                }
+                auto sorted = off[dir];
+                std::sort(sorted.begin(), sorted.end());
+                NS_TEST_ASSERT_MSG_EQ(sorted.size(), fan.size(), "terminal " << j << ": ray count");
+                for (size_t m = 0; m < fan.size(); ++m)
+                {
+                    NS_TEST_ASSERT_MSG_EQ_TOL(sorted[m],
+                                              fan[m],
+                                              1e-3,
+                                              "terminal " << j << ", cluster " << c
+                                                          << ", dimension " << dir
+                                                          << ": the ray offsets are not "
+                                                          << "the balanced fan of Table 7.5-3");
+                }
+                ++fans;
+            }
+            if (off[0].size() == fan.size() && off[2].size() == fan.size())
+            {
+                for (size_t m = 0; m < fan.size(); ++m)
+                {
+                    ++rays;
+                    sameMagnitude += std::abs(std::abs(off[0][m]) - std::abs(off[2][m])) < 1e-3;
+                }
+            }
+        }
+    }
+    NS_TEST_ASSERT_MSG_GT(fans, 400, "too few clusters checked");
+    // Under independent permutations a ray has the same AOA and AOD offset
+    // magnitude with probability 1/10.
+    const double share = double(sameMagnitude) / double(rays);
+    NS_LOG_INFO("fans " << fans << ", rays " << rays << ", same AOA/AOD magnitude " << share);
+    NS_TEST_ASSERT_MSG_LT(share,
+                          0.2,
+                          "the AOA and AOD offsets of a ray have the same magnitude in "
+                              << 100.0 * share << "% of the rays");
+    Simulator::Destroy();
+}
+#endif // NS3_3GPP_GPU
+
+#ifdef NS3_3GPP_GPU
+/**
+ * @ingroup spectrum-tests
+ *
  * The large-scale parameters the device draws from its spatially correlated
  * random fields (InterUeSpatialConsistency) must have the spread of the CPU
  * draws. Each parameter reads its own field, and the fields must be N(0,1) and
@@ -12071,6 +12275,8 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
         AddTestCase(new ThreeGppGpuElementExactnessTest(scenario), TestCase::Duration::QUICK);
     }
     AddTestCase(new ThreeGppGpuLargeScaleFieldTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuRayCouplingTest(false), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuRayCouplingTest(true), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuWraparoundTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuCachedLongTermBeamTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuDeviceErrorTest(), TestCase::Duration::QUICK);

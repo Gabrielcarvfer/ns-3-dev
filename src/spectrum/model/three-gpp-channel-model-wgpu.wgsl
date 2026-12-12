@@ -1870,20 +1870,28 @@ fn cal_cluster_ray_kernel(
     // phi_nm_* / theta_nm_* written directly to flat storage -- no private staging
     let alpha_m = cray_buf_cmn.RayOffsetAngles;
 
+    // Every dimension gets the signed offsets of Table 7.5-3, a fan balanced
+    // about the cluster angle, and step 8 couples the four dimensions by an
+    // independent uniform permutation of the rays of the cluster.
     for (var c = 0u; c < n_cluster; c++) {
+        var perm : array<array<u32, 20>, 4>;
+        for (var d = 0u; d < 4u; d++) {
+            for (var r = 0u; r < n_ray; r++) { perm[d][r] = r; }
+            for (var r = n_ray - 1u; r > 0u; r--) {
+                let j = min(u32(rng_uniform(&rng) * f32(r + 1u)), r);
+                let tmp = perm[d][r];
+                perm[d][r] = perm[d][j];
+                perm[d][j] = tmp;
+            }
+        }
         for (var r = 0u; r < n_ray; r++) {
             let idx = c * MAX_RAYS + r;
-            let s_asa = select(-1.0, 1.0, rng_uniform(&rng) >= 0.5);
-            let s_asd = select(-1.0, 1.0, rng_uniform(&rng) >= 0.5);
-            let s_zsa = select(-1.0, 1.0, rng_uniform(&rng) >= 0.5);
-            let s_zsd = select(-1.0, 1.0, rng_uniform(&rng) >= 0.5);
-
             let link_base = link_idx * PACKED_LINK_STRIDE;
             // ZOD: 3/8 * 10^mu_lgZSD offset (3GPP Eq 7.5-20)
-            let zsd_offset = (3.0 / 8.0) * pow(10.0, lk.mu_lgZSD) * alpha_m[r] * s_zsd;
-            let ra = wrap_ray(phi_n_AoA[c] + C_ASA * alpha_m[r] * s_asa,
-                              theta_n_ZOA[c] + C_ZSA * alpha_m[r] * s_zsa);
-            let rd = wrap_ray(phi_n_AoD[c] + C_ASD * alpha_m[r] * s_asd,
+            let zsd_offset = (3.0 / 8.0) * pow(10.0, lk.mu_lgZSD) * alpha_m[perm[3][r]];
+            let ra = wrap_ray(phi_n_AoA[c] + C_ASA * alpha_m[perm[0][r]],
+                              theta_n_ZOA[c] + C_ZSA * alpha_m[perm[2][r]]);
+            let rd = wrap_ray(phi_n_AoD[c] + C_ASD * alpha_m[perm[1][r]],
                               theta_n_ZOD[c] + zsd_offset);
             cray_packed_out[link_base + PACKED_OFF_AOA + idx] = ra.x;
             cray_packed_out[link_base + PACKED_OFF_ZOA + idx] = ra.y;
