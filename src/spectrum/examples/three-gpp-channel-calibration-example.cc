@@ -201,6 +201,8 @@ main(int argc, char* argv[])
     double downtiltDeg = 0.0;
     double siteVSpacing = 0.5;
     double rbWidth = 180e3;
+    bool termDualPol = false;
+    bool singleElement = false;
 
     CommandLine cmd(__FILE__);
     cmd.AddValue("channelModel", "TypeId of the MatrixBasedChannelModel to exercise", channelModel);
@@ -228,6 +230,11 @@ main(int argc, char* argv[])
     cmd.AddValue("indoorRatio",
                  "share of terminals placed indoors, which produces the O2I classes",
                  indoorRatio);
+    cmd.AddValue("termDualPol", "dual-polarized (0 and 90 degrees) terminal arrays", termDualPol);
+    cmd.AddValue("singleElement",
+                 "weight one element at each end, so that the per-RB gain spread is that of a "
+                 "single element pair",
+                 singleElement);
     cmd.AddValue("output", "CSV file to write", output);
     cmd.Parse(argc, argv);
 
@@ -316,7 +323,7 @@ main(int argc, char* argv[])
             const std::complex<double> v(1.0 / std::sqrt(double(n)), 0.0);
             for (size_t e = 0; e < n; ++e)
             {
-                w[e] = v;
+                w[e] = singleElement ? std::complex<double>(e == 0 ? 1.0 : 0.0, 0.0) : v;
             }
             siteAnt[s]->SetBeamformingVector(w);
         }
@@ -345,14 +352,16 @@ main(int argc, char* argv[])
         termAnt[u] = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
                                                                     UintegerValue(1),
                                                                     "NumColumns",
-                                                                    UintegerValue(2));
+                                                                    UintegerValue(2),
+                                                                    "IsDualPolarized",
+                                                                    BooleanValue(termDualPol));
         {
             const size_t n = termAnt[u]->GetNumElems();
             PhasedArrayModel::ComplexVector w(n);
             const std::complex<double> v(1.0 / std::sqrt(double(n)), 0.0);
             for (size_t e = 0; e < n; ++e)
             {
-                w[e] = v;
+                w[e] = singleElement ? std::complex<double>(e == 0 ? 1.0 : 0.0, 0.0) : v;
             }
             termAnt[u]->SetBeamformingVector(w);
         }
