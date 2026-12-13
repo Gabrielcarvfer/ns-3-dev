@@ -383,7 +383,7 @@ main(int argc, char* argv[])
     std::ofstream out(output);
     NS_ABORT_MSG_IF(!out.is_open(), "Could not open " << output);
     out << "model,cond,site,terminal,DS_ns,K,ASD,ASA,ZSD,ZSA,nCluster,dominant,rmsDelay_ns,"
-           "meanXpr,dist2D_m,elemPow_dB,bfGain_dB,rbSd_dB,rbRange_dB\n";
+           "meanXpr,dist2D_m,elemPow_dB,bfGain_dB,rbSd_dB,rbRange_dB,termX_m,termY_m,termZ_m\n";
 
     // One evaluation of a link is what registers it with the channel model, and
     // a model that generates on a device only has it from the following batch.
@@ -468,7 +468,9 @@ main(int argc, char* argv[])
                     << row.meanXpr << ',' << cp->m_dis2D << ','
                     << MeanElementPowerDb(
                            channel->GetChannel(siteMob[s], termMob[u], siteAnt[s], termAnt[u]))
-                    << ',' << 10.0 * std::log10(gain) << ',' << rbSd << ',' << hi - lo << '\n';
+                    << ',' << 10.0 * std::log10(gain) << ',' << rbSd << ',' << hi - lo;
+                const Vector pos = termMob[u]->GetPosition();
+                out << ',' << pos.x << ',' << pos.y << ',' << pos.z << '\n';
                 ++written;
             }
         }
