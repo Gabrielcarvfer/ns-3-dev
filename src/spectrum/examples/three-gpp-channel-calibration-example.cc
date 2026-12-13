@@ -39,6 +39,7 @@
 #include "ns3/channel-condition-model.h"
 #include "ns3/command-line.h"
 #include "ns3/constant-position-mobility-model.h"
+#include "ns3/constant-velocity-mobility-model.h"
 #include "ns3/double.h"
 #include "ns3/node-container.h"
 #include "ns3/node.h"
@@ -53,10 +54,13 @@
 #include "ns3/uinteger.h"
 #include "ns3/uniform-planar-array.h"
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <vector>
 
 using namespace ns3;
 
@@ -180,6 +184,89 @@ Summarize(Ptr<const ThreeGppChannelModel::ThreeGppChannelParams> params)
     return row;
 }
 
+/**
+ * Eigenvalues of a Hermitian matrix, by the cyclic Jacobi method on its real
+ * symmetric embedding [[Re, -Im], [Im, Re]], which holds every eigenvalue of
+ * the matrix twice.
+ * @param a the matrix, row by row
+ * @param n its dimension
+ * @return the eigenvalues, largest first
+ */
+std::vector<double>
+HermitianEigenvalues(const std::vector<std::complex<double>>& a, size_t n)
+{
+    const size_t m = 2 * n;
+    std::vector<double> b(m * m);
+    for (size_t r = 0; r < n; ++r)
+    {
+        for (size_t c = 0; c < n; ++c)
+        {
+            const auto v = a[r * n + c];
+            b[r * m + c] = v.real();
+            b[(r + n) * m + c + n] = v.real();
+            b[r * m + c + n] = -v.imag();
+            b[(r + n) * m + c] = v.imag();
+        }
+    }
+    for (int sweep = 0; sweep < 50; ++sweep)
+    {
+        double off = 0;
+        for (size_t p = 0; p < m; ++p)
+        {
+            for (size_t q = p + 1; q < m; ++q)
+            {
+                off += b[p * m + q] * b[p * m + q];
+            }
+        }
+        if (off < 1e-24)
+        {
+            break;
+        }
+        for (size_t p = 0; p < m; ++p)
+        {
+            for (size_t q = p + 1; q < m; ++q)
+            {
+                const double apq = b[p * m + q];
+                if (std::abs(apq) < 1e-300)
+                {
+                    continue;
+                }
+                const double theta = (b[q * m + q] - b[p * m + p]) / (2.0 * apq);
+                const double t =
+                    (theta >= 0 ? 1.0 : -1.0) / (std::abs(theta) + std::sqrt(theta * theta + 1.0));
+                const double c = 1.0 / std::sqrt(t * t + 1.0);
+                const double sn = t * c;
+                for (size_t k = 0; k < m; ++k)
+                {
+                    const double bkp = b[k * m + p];
+                    const double bkq = b[k * m + q];
+                    b[k * m + p] = c * bkp - sn * bkq;
+                    b[k * m + q] = sn * bkp + c * bkq;
+                }
+                for (size_t k = 0; k < m; ++k)
+                {
+                    const double bpk = b[p * m + k];
+                    const double bqk = b[q * m + k];
+                    b[p * m + k] = c * bpk - sn * bqk;
+                    b[q * m + k] = sn * bpk + c * bqk;
+                }
+            }
+        }
+    }
+    std::vector<double> ev(m);
+    for (size_t k = 0; k < m; ++k)
+    {
+        ev[k] = b[k * m + k];
+    }
+    std::sort(ev.begin(), ev.end(), std::greater<>());
+    std::vector<double> out(n);
+    for (size_t k = 0; k < n; ++k)
+    {
+        out[k] = std::max(ev[2 * k], 0.0);
+    }
+    return out;
+}
+
 int
 main(int argc, char* argv[])
 {
@@ -203,6 +290,13 @@ main(int argc, char* argv[])
     double rbWidth = 180e3;
     bool termDualPol = false;
     bool singleElement = false;
+    uint32_t termRows = 1;
+    uint32_t termCols = 2;
+    std::string mimoOutput;
+    double speed = 0.0;
+    double durationMs = 0.0;
+    double sampleMs = 1.0;
+    std::string timeOutput;
 
     CommandLine cmd(__FILE__);
     cmd.AddValue("channelModel", "TypeId of the MatrixBasedChannelModel to exercise", channelModel);
@@ -235,6 +329,20 @@ main(int argc, char* argv[])
                  "weight one element at each end, so that the per-RB gain spread is that of a "
                  "single element pair",
                  singleElement);
+    cmd.AddValue("termRows", "rows of the terminal arrays", termRows);
+    cmd.AddValue("termCols", "columns of the terminal arrays", termCols);
+    cmd.AddValue("mimoOutput",
+                 "CSV file for the eigenvalues of the per-RB element channel matrix of every link "
+                 "(empty: not written)",
+                 mimoOutput);
+    cmd.AddValue("speed", "terminal speed [m/s], each terminal in its own direction", speed);
+    cmd.AddValue("durationMs",
+                 "evaluate every link for this long after the snapshot [ms] (0: snapshot only)",
+                 durationMs);
+    cmd.AddValue("sampleMs", "interval between two evaluations of a link [ms]", sampleMs);
+    cmd.AddValue("timeOutput",
+                 "CSV file for the received power of every evaluation of a link over time",
+                 timeOutput);
     cmd.AddValue("output", "CSV file to write", output);
     cmd.Parse(argc, argv);
 
@@ -333,6 +441,8 @@ main(int argc, char* argv[])
     termNodes.Create(numTerminals);
     Ptr<UniformRandomVariable> uniform = CreateObject<UniformRandomVariable>();
     uniform->SetStream(3000);
+    Ptr<UniformRandomVariable> heading = CreateObject<UniformRandomVariable>();
+    heading->SetStream(3001);
     std::vector<Ptr<MobilityModel>> termMob(numTerminals);
     std::vector<Ptr<PhasedArrayModel>> termAnt(numTerminals);
     for (uint32_t u = 0; u < numTerminals; ++u)
@@ -346,13 +456,24 @@ main(int argc, char* argv[])
         const double height = (uniform->GetValue(0.0, 1.0) < indoorRatio)
                                   ? 1.5 + 3.0 * std::floor(uniform->GetValue(0.0, 8.0))
                                   : 1.5;
-        termMob[u] = CreateObject<ConstantPositionMobilityModel>();
+        termMob[u] = (speed > 0.0)
+                         ? Ptr<MobilityModel>(CreateObject<ConstantVelocityMobilityModel>())
+                         : Ptr<MobilityModel>(CreateObject<ConstantPositionMobilityModel>());
         termMob[u]->SetPosition(Vector(r * std::cos(a), r * std::sin(a), height));
+        if (speed > 0.0)
+        {
+            // A separate stream for the directions keeps the layout of the
+            // static runs. The velocity is set after the position, which
+            // resets it.
+            const double dir = heading->GetValue(0.0, 2.0 * M_PI);
+            DynamicCast<ConstantVelocityMobilityModel>(termMob[u])
+                ->SetVelocity(Vector(speed * std::cos(dir), speed * std::sin(dir), 0.0));
+        }
         termNodes.Get(u)->AggregateObject(termMob[u]);
         termAnt[u] = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
-                                                                    UintegerValue(1),
+                                                                    UintegerValue(termRows),
                                                                     "NumColumns",
-                                                                    UintegerValue(2),
+                                                                    UintegerValue(termCols),
                                                                     "IsDualPolarized",
                                                                     BooleanValue(termDualPol));
         {
@@ -429,6 +550,84 @@ main(int argc, char* argv[])
             evaluate(s, u);
         }
     }
+    std::ofstream mimo;
+    if (!mimoOutput.empty())
+    {
+        mimo.open(mimoOutput);
+        NS_ABORT_MSG_IF(!mimo.is_open(), "Could not open " << mimoOutput);
+        mimo << "model,cond,site,terminal,rb,gain_dB,lam1Frac,cond_dB,e2_dB,e3_dB,e4_dB\n";
+    }
+    // The eigenvalues of H(f) H(f)^H of the element channel matrix at every
+    // fourth RB, H(f) = sum_c H_c exp(-j 2 pi (f - fc) tau_c) as the spectrum
+    // model forms it (without the Doppler term, which is a phase per cluster).
+    auto writeMimo = [&](uint32_t s, uint32_t u, const std::string& cond) {
+        auto cm = channel->GetChannel(siteMob[s], termMob[u], siteAnt[s], termAnt[u]);
+        auto cp = channel->GetParams(siteMob[s], termMob[u]);
+        const auto& h = cm->m_channel;
+        const size_t nr = h.GetNumRows();
+        const size_t nc = h.GetNumCols();
+        const size_t nClus = std::min<size_t>(h.GetNumPages(), cp->m_delay.size());
+        const size_t n = std::min(nr, nc);
+        std::vector<std::complex<double>> hf(nr * nc);
+        std::vector<std::complex<double>> g(n * n);
+        for (uint32_t rb = 0; rb < bands.size(); rb += 4)
+        {
+            std::fill(hf.begin(), hf.end(), std::complex<double>(0.0, 0.0));
+            for (size_t c = 0; c < nClus; ++c)
+            {
+                const double ph = -2.0 * M_PI * (bands[rb].fc - frequency) * cp->m_delay[c];
+                const std::complex<double> rot(std::cos(ph), std::sin(ph));
+                for (size_t r = 0; r < nr; ++r)
+                {
+                    for (size_t k = 0; k < nc; ++k)
+                    {
+                        hf[r * nc + k] += h(r, k, c) * rot;
+                    }
+                }
+            }
+            for (size_t i = 0; i < n; ++i)
+            {
+                for (size_t j = 0; j < n; ++j)
+                {
+                    std::complex<double> acc(0.0, 0.0);
+                    if (nr <= nc)
+                    {
+                        for (size_t k = 0; k < nc; ++k)
+                        {
+                            acc += hf[i * nc + k] * std::conj(hf[j * nc + k]);
+                        }
+                    }
+                    else
+                    {
+                        for (size_t k = 0; k < nr; ++k)
+                        {
+                            acc += std::conj(hf[k * nc + i]) * hf[k * nc + j];
+                        }
+                    }
+                    g[i * n + j] = acc;
+                }
+            }
+            const auto ev = HermitianEigenvalues(g, n);
+            double sum = 0;
+            for (const double e : ev)
+            {
+                sum += e;
+            }
+            if (sum <= 0 || ev[0] <= 0)
+            {
+                continue;
+            }
+            auto rel = [&](size_t k) {
+                return k < n ? 10.0 * std::log10(std::max(ev[k], 1e-300) / ev[0])
+                             : std::numeric_limits<double>::quiet_NaN();
+            };
+            mimo << label << ',' << cond << ',' << siteNodes.Get(s)->GetId() << ','
+                 << termNodes.Get(u)->GetId() << ',' << rb << ','
+                 << 10.0 * std::log10(sum / double(nr * nc)) << ',' << ev[0] / sum << ','
+                 << -rel(n - 1) << ',' << rel(1) << ',' << rel(2) << ',' << rel(3) << '\n';
+        }
+    };
+
     uint32_t written = 0;
     auto secondPass = [&]() {
         channel->EnsureBatchFresh();
@@ -461,6 +660,10 @@ main(int argc, char* argv[])
                     continue;
                 }
                 const LinkRow row = Summarize(cp);
+                if (mimo.is_open())
+                {
+                    writeMimo(s, u, row.cond);
+                }
                 out << label << ',' << row.cond << ',' << siteNodes.Get(s)->GetId() << ','
                     << termNodes.Get(u)->GetId() << ',' << row.dsNs << ',' << row.kFactor << ','
                     << row.asd << ',' << row.asa << ',' << row.zsd << ',' << row.zsa << ','
@@ -476,7 +679,68 @@ main(int argc, char* argv[])
         }
     };
     Simulator::Schedule(MilliSeconds(1), secondPass);
-    Simulator::Stop(MilliSeconds(2));
+
+    // The received power of every link over time, at the first and the middle
+    // RB: the temporal correlation of the fading of moving terminals, and its
+    // continuity across the channel updates.
+    std::ofstream timeOut;
+    std::function<void(uint32_t)> sample;
+    if (durationMs > 0.0)
+    {
+        timeOut.open(timeOutput.empty() ? output + ".time.csv" : timeOutput);
+        NS_ABORT_MSG_IF(!timeOut.is_open(), "Could not open the time output");
+        timeOut << "model,cond,site,terminal,t_ms,x_m,y_m,rb0_dB,rb26_dB,DS_ns,nClus,tau1_ns,p0,"
+                   "zoa0,aoa0,pMax,elemPow_dB\n";
+        // Each sample schedules the next, as a radio stack schedules its slots
+        // shortly ahead: a sample scheduled at the start would run before a
+        // channel refresh due at the same instant, which a back-end that
+        // refreshes once per instant then skips.
+        const auto nSamples = static_cast<uint32_t>(durationMs / sampleMs);
+        const Time step = MicroSeconds(static_cast<int64_t>(std::llround(sampleMs * 1000.0)));
+        sample = [&](uint32_t k) {
+            channel->EnsureBatchFresh();
+            for (uint32_t s = 0; s < siteCount; ++s)
+            {
+                for (uint32_t u = 0; u < numTerminals; ++u)
+                {
+                    const auto psd = evaluate(s, u);
+                    auto cp = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+                        channel->GetParams(siteMob[s], termMob[u]));
+                    timeOut << label << ',' << (cp ? ConditionClass(cp) : std::string("?")) << ','
+                            << siteNodes.Get(s)->GetId() << ',' << termNodes.Get(u)->GetId() << ','
+                            << Simulator::Now().GetSeconds() * 1000.0 << ','
+                            << termMob[u]->GetPosition().x << ',' << termMob[u]->GetPosition().y
+                            << ',' << 10.0 * std::log10(std::max((*psd)[0], 1e-300)) << ','
+                            << 10.0 * std::log10(std::max((*psd)[26], 1e-300));
+                    if (cp && cp->m_delay.size() > 1 && !cp->m_clusterPower.empty())
+                    {
+                        timeOut << ',' << cp->m_DS * 1e9 << ',' << cp->m_delay.size() << ','
+                                << cp->m_delay[1] * 1e9 << ',' << cp->m_clusterPower[0] << ','
+                                << cp->m_angle[MatrixBasedChannelModel::ZOA_INDEX][0] << ','
+                                << cp->m_angle[MatrixBasedChannelModel::AOA_INDEX][0] << ','
+                                << *std::max_element(cp->m_clusterPower.begin(),
+                                                     cp->m_clusterPower.end())
+                                << ','
+                                << MeanElementPowerDb(channel->GetChannel(siteMob[s],
+                                                                          termMob[u],
+                                                                          siteAnt[s],
+                                                                          termAnt[u]))
+                                << '\n';
+                    }
+                    else
+                    {
+                        timeOut << ",,,,,,,,\n";
+                    }
+                }
+            }
+            if (k < nSamples)
+            {
+                Simulator::Schedule(step, [&sample, k]() { sample(k + 1); });
+            }
+        };
+        Simulator::Schedule(MilliSeconds(1), [&sample]() { sample(0); });
+    }
+    Simulator::Stop(MicroSeconds(static_cast<int64_t>(std::llround((2.0 + durationMs) * 1000.0))));
     Simulator::Run();
     out.close();
 
