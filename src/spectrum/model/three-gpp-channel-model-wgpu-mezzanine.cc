@@ -10240,14 +10240,26 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
             cs->m_delay.assign(ang.nCluster, 0.0);
             cs->m_clusterPower.assign(ang.nCluster, 0.0);
             cs->m_angle.assign(4, DoubleVector(ang.nCluster, 0.0));
+            // The library folds the zenith angles of its rays into [0, 180] deg
+            // (TR 38.901 step 7) but reports those of its clusters unfolded,
+            // whereas the CPU and WebGPU fold the cluster angles; fold them here
+            // so that the spreads of the trace compare the same quantity.
+            auto foldZenith = [](double deg) {
+                deg = std::fmod(deg, 360.0);
+                if (deg < 0.0)
+                {
+                    deg += 360.0;
+                }
+                return deg > 180.0 ? 360.0 - deg : deg;
+            };
             for (uint16_t c = 0; c < ang.nCluster; ++c)
             {
                 cs->m_delay[c] = static_cast<double>(ang.delaysNs[c]) * 1e-9;
                 cs->m_clusterPower[c] = ang.powers[c];
                 cs->m_angle[AOA_INDEX][c] = ang.aoaDeg[c];
                 cs->m_angle[AOD_INDEX][c] = ang.aodDeg[c];
-                cs->m_angle[ZOA_INDEX][c] = ang.zoaDeg[c];
-                cs->m_angle[ZOD_INDEX][c] = ang.zodDeg[c];
+                cs->m_angle[ZOA_INDEX][c] = foldZenith(ang.zoaDeg[c]);
+                cs->m_angle[ZOD_INDEX][c] = foldZenith(ang.zodDeg[c]);
             }
             // The library folds the Rician scaling (TR 38.901 eq. 7.5-8) into its LOS
             // cluster powers, while ns-3 keeps the 7.5-6 powers and applies K when it
