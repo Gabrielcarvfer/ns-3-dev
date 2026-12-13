@@ -4255,6 +4255,7 @@ ThreeGppChannelModelWgpuMezzanine::BuildWorkspaceFromDescriptors(
         utSs._pad0 = 0;
         utSs.scX = static_cast<float>(ni.pos.x);
         utSs.scY = static_cast<float>(ni.pos.y);
+        utSs.scRegion = m_channelConditionModel->GetSpatialConsistencyRegion(mob, condition);
 
         UtRec rec;
         rec.nodeId = nodeId;
@@ -5171,7 +5172,7 @@ ThreeGppChannelModelWgpuMezzanine::RunLspPipeline(RefreshWorkspace& ws)
     // currently fall back to UMa distances.
     float corrLos[8] = {37.f, 12.f, 30.f, 18.f, 15.f, 15.f, 15.f, 20.f};
     float corrNlos[7] = {50.f, 40.f, 50.f, 50.f, 50.f, 50.f, 25.f};
-    float corrO2i[7] = {10.f, 10.f, 11.f, 17.f, 25.f, 25.f, 20.f};
+    float corrO2i[7] = {7.f, 10.f, 11.f, 17.f, 25.f, 25.f, 20.f};
     if (m_scenario == "UMi-StreetCanyon" || m_scenario == "UMi")
     {
         const float l[8] = {10.f, 15.f, 7.f, 8.f, 8.f, 12.f, 12.f, 12.f};

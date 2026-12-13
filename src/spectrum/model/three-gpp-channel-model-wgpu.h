@@ -159,9 +159,9 @@ struct alignas(16) UtParamSS
     float antPanelOrientation[3]; // [theta_tilt, phi_tilt, zeta_offset]
     float velocity[3];
     uint32_t _pad0;
-    float scX;      ///< terminal x (m), where the small-scale fields are sampled
-    float scY;      ///< terminal y (m)
-    uint32_t _pad1; ///< padding
+    float scX;         ///< terminal x (m), where the small-scale fields are sampled
+    float scY;         ///< terminal y (m)
+    uint32_t scRegion; ///< field region of the terminal (floor of an O2I terminal)
 };
 
 static_assert(sizeof(UtParamSS) == 48, "UtParamSS must be 48 bytes to match WGSL stride");
@@ -228,10 +228,10 @@ struct LinkParamUniforms
     int32_t nX, nY;
     uint32_t nearestLsp; ///< 1 = nearest-pixel CRN sampling (independent LSP draws)
     uint32_t sparse;     ///< 1 = the slots come from the link table (SlotDescGpu)
-    uint32_t pad0;       ///< aligns crnRho to 16 bytes, as WGSL does
-    /// Correlation of neighbouring pixels of each random field (LOS 0-7, NLOS
-    /// 8-14, O2I 15-21), which normalizes the bilinear sample.
-    float crnRho[24];
+    uint32_t lspSeed;    ///< run seed of the spatially consistent large-scale fields
+    /// Correlation distance (m) of each random field (LOS 0-7, NLOS 8-14,
+    /// O2I 15-21).
+    float crnCorr[24];
 };
 
 static_assert(sizeof(LinkParamUniforms) == 160, "LinkParamUniforms size mismatch with WGSL");
@@ -1437,8 +1437,8 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
     // coarser step keeps the per-buffer footprint bounded for spec-sized
     // deployments. Default matches the CUDA reference (10 m).
     float crnStep_ = 10.0f;
-    /// Correlation of neighbouring pixels per random field, for the current step
-    std::array<float, 24> crnRho_{};
+    /// Correlation distance (m) per random field (LOS 0-7, NLOS 8-14, O2I 15-21)
+    std::array<float, 24> crnCorr_{};
 
     // generateCRN cache: every per-tick call to generateCRN spends most of
     // its time inside the convolve_crn_kernel on a grid that, for any

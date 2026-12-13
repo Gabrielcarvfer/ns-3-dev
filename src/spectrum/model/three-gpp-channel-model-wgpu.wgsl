@@ -119,9 +119,10 @@ struct LinkParamUniforms {
                         // inter-UE consistency): bilinear mixing of 4 independent pixels
                         // would leave the marginal variance at ~0.44
     sparse: u32,        // 1 = the slots come from slot_desc (dispatch (1, ceil(nUT/256)))
-    // Correlation of neighbouring pixels per field (LOS 0-7, NLOS 8-14,
-    // O2I 15-21), packed four per vec4 (uniform arrays have a 16-byte stride).
-    crnRho: array<vec4<f32>, 6>,
+    lspSeed: u32,       // run seed of the spatially consistent large-scale fields
+    // Correlation distance (m) per field (LOS 0-7, NLOS 8-14, O2I 15-21),
+    // packed four per vec4 (uniform arrays have a 16-byte stride).
+    crnCorr: array<vec4<f32>, 6>,
 }
 
 // One slot of the link table (SlotDescGpu). ids = (site, ut, crn, seed): the
@@ -533,67 +534,43 @@ fn convolve_crn_kernel(
 // link reads the correlated random fields.
 var<private> lsp_hash_seed: u32 = 0u;
 
-// Sample a random field at (gx, gy) pixels. The bilinear interpolant of four
-// correlated N(0,1) pixels has a variance below one between the pixels; it is
-// divided by its standard deviation, which separates per axis because the field
-// does, so the field is continuous and stays N(0,1) everywhere. Sampling the
-// nearest pixel instead left blocks of one pixel (about 10 m) in every map.
-fn crn_sample(base: u32, gx: f32, gy: f32, nx: i32, ny: i32, rhoIdx: u32) -> f32 {
-    if link_uni.nearestLsp == 1u {
-        return crn_data[base + u32(i32(round(gy)) * nx + i32(round(gx)))];
+// One large-scale variable of a link. Without inter-UE spatial consistency it
+// is the nearest pixel of an independent field. With it, the variable is the
+// field of the CPU (sc_field, SpatialGaussianField) sampled at the terminal:
+// its autocorrelation is exp(-d / corrDist) at every separation, and floors
+// hold independent fields (TR 38.901 Sec. 7.5 step 4), whereas a filtered
+// pixel grid has the autocorrelation of its filter and cannot resolve
+// distances below its pixel. The offsets entry names the field, which
+// co-located cells share, and `field` indexes crnCorr.
+fn crn_lsp(off_idx: u32, field: u32, x: f32, y: f32, region: u32, n_x: i32, n_y: i32) -> f32 {
+    let uni = link_uni;
+    let base = crn_offsets[off_idx];
+    if uni.nearestLsp == 1u {
+        let norm_x = clamp((x - uni.minX) / (uni.maxX - uni.minX), 0.0, 1.0);
+        let norm_y = clamp((y - uni.minY) / (uni.maxY - uni.minY), 0.0, 1.0);
+        let gx = i32(round(norm_x * f32(n_x - 1)));
+        let gy = i32(round(norm_y * f32(n_y - 1)));
+        return crn_data[base + u32(gy * n_x + gx)];
     }
-    let rho = link_uni.crnRho[rhoIdx / 4u][rhoIdx % 4u];
-    let x0 = i32(floor(gx));       let y0 = i32(floor(gy));
-    let x1 = min(x0 + 1, nx - 1);  let y1 = min(y0 + 1, ny - 1);
-    let dx = gx - f32(x0);         let dy = gy - f32(y0);
-    let v00 = crn_data[base + u32(y0 * nx + x0)];
-    let v10 = crn_data[base + u32(y0 * nx + x1)];
-    let v01 = crn_data[base + u32(y1 * nx + x0)];
-    let v11 = crn_data[base + u32(y1 * nx + x1)];
-    let v = mix(mix(v00, v10, dx), mix(v01, v11, dx), dy);
-    let varX = (1.0 - dx) * (1.0 - dx) + dx * dx + 2.0 * dx * (1.0 - dx) * rho;
-    let varY = (1.0 - dy) * (1.0 - dy) + dy * dy + 2.0 * dy * (1.0 - dy) * rho;
-    return v / sqrt(varX * varY);
+    let key = sc_hash(uni.lspSeed ^ sc_hash(base ^ 0x3c6ef372u) ^ sc_hash(region + 0x1b873593u));
+    return sc_field(key, x, y, uni.crnCorr[field / 4u][field % 4u]);
 }
 
-// Bilinear interpolation into the combined CRN buffer. `grid_idx` is
-// the index WITHIN that section's offsets table (0..nSite*8 for LOS,
-// 0..nSite*7 for NLOS/O2I); the section base added below maps it to
-// the correct slot in the concatenated `crn_offsets` array.
-fn lsp_at_loc_los(grid_idx: u32, x: f32, y: f32, n_x: i32, n_y: i32) -> f32 {
-    let uni = link_uni;
+// `grid_idx` is the index within the section of the offsets table (0..nSite*8
+// for LOS, 0..nSite*7 for NLOS and O2I); the section base is added here.
+fn lsp_at_loc_los(grid_idx: u32, x: f32, y: f32, region: u32, n_x: i32, n_y: i32) -> f32 {
     if lsp_hash_seed != 0u { return slot_normal(lsp_hash_seed, grid_idx + 0u); }
-    // LOS section starts at index 0 in crn_offsets.
-    let base = crn_offsets[grid_idx];
-    let nx = n_x; let ny = n_y;
-    let norm_x = clamp((x - uni.minX) / (uni.maxX - uni.minX), 0.0, 1.0);
-    let norm_y = clamp((y - uni.minY) / (uni.maxY - uni.minY), 0.0, 1.0);
-    let gx = norm_x * f32(nx - 1);  let gy = norm_y * f32(ny - 1);
-    return crn_sample(base, gx, gy, nx, ny, grid_idx % 8u);
+    return crn_lsp(grid_idx, grid_idx % 8u, x, y, region, n_x, n_y);
 }
 
-fn lsp_at_loc_nlos(grid_idx: u32, x: f32, y: f32, n_x: i32, n_y: i32) -> f32 {
-    let uni = link_uni;
+fn lsp_at_loc_nlos(grid_idx: u32, x: f32, y: f32, region: u32, n_x: i32, n_y: i32) -> f32 {
     if lsp_hash_seed != 0u { return slot_normal(lsp_hash_seed, grid_idx + 8u); }
-    // NLOS section in crn_offsets starts at nSite*8.
-    let base = crn_offsets[grid_idx + uni.nSite * 8u];
-    let nx = n_x; let ny = n_y;
-    let norm_x = clamp((x - uni.minX) / (uni.maxX - uni.minX), 0.0, 1.0);
-    let norm_y = clamp((y - uni.minY) / (uni.maxY - uni.minY), 0.0, 1.0);
-    let gx = norm_x * f32(nx - 1); let gy = norm_y * f32(ny - 1);
-    return crn_sample(base, gx, gy, nx, ny, 8u + grid_idx % 7u);
+    return crn_lsp(grid_idx + link_uni.nSite * 8u, 8u + grid_idx % 7u, x, y, region, n_x, n_y);
 }
 
-fn lsp_at_loc_o2i(grid_idx: u32, x: f32, y: f32, n_x: i32, n_y: i32) -> f32 {
-    let uni = link_uni;
+fn lsp_at_loc_o2i(grid_idx: u32, x: f32, y: f32, region: u32, n_x: i32, n_y: i32) -> f32 {
     if lsp_hash_seed != 0u { return slot_normal(lsp_hash_seed, grid_idx + 15u); }
-    // O2I section in crn_offsets starts at nSite*(8+7) = nSite*15.
-    let base = crn_offsets[grid_idx + uni.nSite * 15u];
-    let nx = n_x; let ny = n_y;
-    let norm_x = clamp((x - uni.minX) / (uni.maxX - uni.minX), 0.0, 1.0);
-    let norm_y = clamp((y - uni.minY) / (uni.maxY - uni.minY), 0.0, 1.0);
-    let gx = norm_x * f32(nx - 1); let gy = norm_y * f32(ny - 1);
-    return crn_sample(base, gx, gy, nx, ny, 15u + grid_idx % 7u);
+    return crn_lsp(grid_idx + link_uni.nSite * 15u, 15u + grid_idx % 7u, x, y, region, n_x, n_y);
 }
 
 // -- calLinkParamKernel -----------------------------------------------------
@@ -698,6 +675,10 @@ fn cal_link_param_kernel(
         let cl = cmn_link[0];
         let nx = uni.nX;  let ny = uni.nY;
         let ux = ut.loc.x;  let uy = ut.loc.y;
+        // Floor of an O2I terminal (hUT = 3 (nfl - 1) + 1.5), the field region
+        // of the CPU; the K-factor of an indoor LOS link reads the outdoor
+        // LOS field, which has one region.
+        let rg = select(0u, u32(max(round((ut.loc.z - 1.5) / 3.0), 0.0)), is_indoor);
         // The dispatch is (nSite, ceil(nUT/256), 1) -- wg_id.x is already a
         // site index, not a cell index. Dividing by nSectorPerSite was a bug
         // left over from a per-cell dispatch: it (a) made sites 0/1/2 all
@@ -717,34 +698,34 @@ fn cal_link_param_kernel(
             // that penetrates the building -- draw cv[K_IDX] from the LOS grid when is_los, and
             // leave it 0 otherwise. The Cholesky pass below uses O2I_MATRIX_SIZE = 7 and doesn't
             // touch K_IDX, so the raw LOS draw flows through unchanged.
-            ucv[SF_IDX]  = lsp_at_loc_o2i(s7+0u, ux, uy, nx, ny);
-            ucv[K_IDX]   = select(0.0, lsp_at_loc_los(s8+1u, ux, uy, nx, ny), is_los);
-            ucv[DS_IDX]  = lsp_at_loc_o2i(s7+1u, ux, uy, nx, ny);
-            ucv[ASD_IDX] = lsp_at_loc_o2i(s7+2u, ux, uy, nx, ny);
-            ucv[ASA_IDX] = lsp_at_loc_o2i(s7+3u, ux, uy, nx, ny);
-            ucv[ZSD_IDX] = lsp_at_loc_o2i(s7+4u, ux, uy, nx, ny);
-            ucv[ZSA_IDX] = lsp_at_loc_o2i(s7+5u, ux, uy, nx, ny);
-            ucv[D_T_IDX] = lsp_at_loc_o2i(s7+6u, ux, uy, nx, ny);   // delta_tau CRN (O2I col 6)
+            ucv[SF_IDX]  = lsp_at_loc_o2i(s7+0u, ux, uy, rg, nx, ny);
+            ucv[K_IDX]   = select(0.0, lsp_at_loc_los(s8+1u, ux, uy, 0u, nx, ny), is_los);
+            ucv[DS_IDX]  = lsp_at_loc_o2i(s7+1u, ux, uy, rg, nx, ny);
+            ucv[ASD_IDX] = lsp_at_loc_o2i(s7+2u, ux, uy, rg, nx, ny);
+            ucv[ASA_IDX] = lsp_at_loc_o2i(s7+3u, ux, uy, rg, nx, ny);
+            ucv[ZSD_IDX] = lsp_at_loc_o2i(s7+4u, ux, uy, rg, nx, ny);
+            ucv[ZSA_IDX] = lsp_at_loc_o2i(s7+5u, ux, uy, rg, nx, ny);
+            ucv[D_T_IDX] = lsp_at_loc_o2i(s7+6u, ux, uy, rg, nx, ny);   // delta_tau CRN (O2I col 6)
         } else if is_los {
-            ucv[SF_IDX]  = lsp_at_loc_los(s8+0u, ux, uy, nx, ny);
-            ucv[K_IDX]   = lsp_at_loc_los(s8+1u, ux, uy, nx, ny);
-            ucv[DS_IDX]  = lsp_at_loc_los(s8+2u, ux, uy, nx, ny);
-            ucv[ASD_IDX] = lsp_at_loc_los(s8+3u, ux, uy, nx, ny);
-            ucv[ASA_IDX] = lsp_at_loc_los(s8+4u, ux, uy, nx, ny);
-            ucv[ZSD_IDX] = lsp_at_loc_los(s8+5u, ux, uy, nx, ny);
-            ucv[ZSA_IDX] = lsp_at_loc_los(s8+6u, ux, uy, nx, ny);
+            ucv[SF_IDX]  = lsp_at_loc_los(s8+0u, ux, uy, 0u, nx, ny);
+            ucv[K_IDX]   = lsp_at_loc_los(s8+1u, ux, uy, 0u, nx, ny);
+            ucv[DS_IDX]  = lsp_at_loc_los(s8+2u, ux, uy, 0u, nx, ny);
+            ucv[ASD_IDX] = lsp_at_loc_los(s8+3u, ux, uy, 0u, nx, ny);
+            ucv[ASA_IDX] = lsp_at_loc_los(s8+4u, ux, uy, 0u, nx, ny);
+            ucv[ZSD_IDX] = lsp_at_loc_los(s8+5u, ux, uy, 0u, nx, ny);
+            ucv[ZSA_IDX] = lsp_at_loc_los(s8+6u, ux, uy, 0u, nx, ny);
             // delta_tau CRN (LOS col 7) -- contiguous stride 8 grid
-            ucv[D_T_IDX] = lsp_at_loc_los(s8+7u, ux, uy, nx, ny);
+            ucv[D_T_IDX] = lsp_at_loc_los(s8+7u, ux, uy, 0u, nx, ny);
         } else {
             // NLOS grid: nSite * 7 cols (stride-7 contiguous) -- cols 0-5 are SF/DS/ASD/ASA/ZSD/ZSA
-            ucv[SF_IDX]  = lsp_at_loc_nlos(s7+0u, ux, uy, nx, ny);
+            ucv[SF_IDX]  = lsp_at_loc_nlos(s7+0u, ux, uy, 0u, nx, ny);
             ucv[K_IDX]   = 0.0;
-            ucv[DS_IDX]  = lsp_at_loc_nlos(s7+1u, ux, uy, nx, ny);
-            ucv[ASD_IDX] = lsp_at_loc_nlos(s7+2u, ux, uy, nx, ny);
-            ucv[ASA_IDX] = lsp_at_loc_nlos(s7+3u, ux, uy, nx, ny);
-            ucv[ZSD_IDX] = lsp_at_loc_nlos(s7+4u, ux, uy, nx, ny);
-            ucv[ZSA_IDX] = lsp_at_loc_nlos(s7+5u, ux, uy, nx, ny);
-            ucv[D_T_IDX] = lsp_at_loc_nlos(s7+6u, ux, uy, nx, ny);   // delta_tau CRN (NLOS col 6)
+            ucv[DS_IDX]  = lsp_at_loc_nlos(s7+1u, ux, uy, 0u, nx, ny);
+            ucv[ASD_IDX] = lsp_at_loc_nlos(s7+2u, ux, uy, 0u, nx, ny);
+            ucv[ASA_IDX] = lsp_at_loc_nlos(s7+3u, ux, uy, 0u, nx, ny);
+            ucv[ZSD_IDX] = lsp_at_loc_nlos(s7+4u, ux, uy, 0u, nx, ny);
+            ucv[ZSA_IDX] = lsp_at_loc_nlos(s7+5u, ux, uy, 0u, nx, ny);
+            ucv[D_T_IDX] = lsp_at_loc_nlos(s7+6u, ux, uy, 0u, nx, ny);   // delta_tau CRN (NLOS col 6)
         }
 
         // Cholesky multiply: corr_px = sqrtCorrMat * uncorr  (lower-triangular)
@@ -999,7 +980,7 @@ struct SspUtParam {
     _pad0               : u32,
     scX                 : f32,            // terminal x (m), for the small-scale fields
     scY                 : f32,            // terminal y (m)
-    _pad3               : u32,
+    scRegion            : u32,            // field region of the terminal (floor of an O2I terminal)
 }
 
 // Common link parameters (scenario-level, 3 entries: NLOS=0, LOS=1, O2I=2)
@@ -1350,6 +1331,42 @@ fn sc_normal() -> f32 {
     return acc;
 }
 
+// Sample of the field `key` at (x, y), the construction of sc_normal for one
+// draw with its own correlation distance, so the window weights are computed
+// here rather than taken from sc_setup.
+fn sc_field(key: u32, x: f32, y: f32, corrDist: f32) -> f32 {
+    var acc = 0.0;
+    for (var s = 0u; s < SC_SCALES; s++) {
+        let width = SC_WIDTH[s] * corrDist;
+        let ix = i32(floor(x / width)) - 2;
+        let iy = i32(floor(y / width)) - 2;
+        let inv = 1.0 / (2.0 * width * width);
+        var wx: array<f32, 6>;
+        var wy: array<f32, 6>;
+        var sx = 0.0;
+        var sy = 0.0;
+        for (var k = 0u; k < SC_CELLS; k++) {
+            let dx = f32(ix + i32(k)) * width - x;
+            let dy = f32(iy + i32(k)) * width - y;
+            wx[k] = exp(-dx * dx * inv);
+            wy[k] = exp(-dy * dy * inv);
+            sx += wx[k] * wx[k];
+            sy += wy[k] * wy[k];
+        }
+        let prefix = sc_hash(key ^ (0xa24baed4u * (s + 1u)));
+        var scaleAcc = 0.0;
+        for (var j = 0u; j < SC_CELLS; j++) {
+            var rowAcc = 0.0;
+            for (var i = 0u; i < SC_CELLS; i++) {
+                rowAcc += wx[i] * sc_cell(prefix, ix + i32(i), iy + i32(j));
+            }
+            scaleAcc += wy[j] * rowAcc;
+        }
+        acc += sqrt(SC_WEIGHT[s] / (sx * sy)) * scaleAcc;
+    }
+    return acc;
+}
+
 // Standard normal CDF (Abramowitz-Stegun 7.1.26, |error| < 1.5e-7): the
 // probability integral transform of a field sample is a correlated uniform.
 fn sc_phi(z: f32) -> f32 {
@@ -1657,7 +1674,8 @@ fn cal_cluster_ray_kernel(
     if cray_disp.scActive != 0u {
         let corr = select(select(cray_disp.scCorrNlos, cray_disp.scCorrLos, lsp_idx == 0u),
                           cray_disp.scCorrO2i, lsp_idx == 2u);
-        let key = sc_hash(cray_disp.scSeed ^ sc_hash(field_site * 3u + lsp_idx + 1u));
+        let key = sc_hash(cray_disp.scSeed ^ sc_hash(field_site * 3u + lsp_idx + 1u)
+                          ^ sc_hash(ut.scRegion + 0x68e31da4u));
         sc_setup(ut.scX, ut.scY, corr, key);
     }
 

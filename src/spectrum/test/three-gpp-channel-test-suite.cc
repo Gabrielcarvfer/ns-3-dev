@@ -10519,6 +10519,279 @@ ThreeGppGpuLargeScaleFieldTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * The spatially consistent large-scale parameters of the device must correlate
+ * across terminals as those of the CPU do (TR 38.901 Sec. 7.6.3.1): with the
+ * exponential autocorrelation of Table 7.5-6 between terminals of one floor,
+ * and independently between floors (Sec. 7.5 step 4). Terminals come in
+ * triplets: one indoor terminal, a second 10 m away on the same floor and a
+ * third above the first on the next floor. The correlation of each log10
+ * parameter over the same-floor pairs must match that of the CPU on the same
+ * layout, and over the pairs across floors it must vanish. A field filtered on
+ * a pixel grid correlated the same-floor pairs by 0.17 more than the CPU, and a
+ * field without floors correlated the pairs across floors by 0.9.
+ */
+class ThreeGppGpuLargeScaleCorrelationTest : public TestCase
+{
+  public:
+    ThreeGppGpuLargeScaleCorrelationTest();
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Correlations of the O2I large-scale parameters of the triplets.
+     *
+     * @param channel the channel model
+     * @param sameFloor out: per parameter, the correlation over the same-floor pairs
+     * @param otherFloor out: per parameter, the correlation over the pairs across floors
+     */
+    void Correlate(Ptr<MatrixBasedChannelModel> channel,
+                   std::array<double, 5>& sameFloor,
+                   std::array<double, 5>& otherFloor);
+};
+
+ThreeGppGpuLargeScaleCorrelationTest::ThreeGppGpuLargeScaleCorrelationTest()
+    : TestCase("The device's large-scale parameters correlate across terminals as the CPU's")
+{
+}
+
+void
+ThreeGppGpuLargeScaleCorrelationTest::Correlate(Ptr<MatrixBasedChannelModel> channel,
+                                                std::array<double, 5>& sameFloor,
+                                                std::array<double, 5>& otherFloor)
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto condModel = CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+        "LinkO2iConditionToAntennaHeight",
+        BooleanValue(true),
+        "InterUeSpatialConsistency",
+        BooleanValue(true));
+    condModel->AssignStreams(1000);
+    if (auto tgpp = DynamicCast<ThreeGppChannelModel>(channel))
+    {
+        tgpp->AssignStreams(2000);
+    }
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(3.5e9));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute("ChannelConditionModel", PointerValue(condModel));
+
+    auto makeArray = [](uint32_t rows, uint32_t cols) {
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        const size_t n = ant->GetNumElems();
+        PhasedArrayModel::ComplexVector w(n);
+        for (size_t e = 0; e < n; ++e)
+        {
+            w[e] = std::complex<double>(1.0 / std::sqrt(double(n)), 0.0);
+        }
+        ant->SetBeamformingVector(w);
+        return ant;
+    };
+    auto siteAnt = makeArray(2, 2);
+    auto siteMob = CreateObject<ConstantPositionMobilityModel>();
+    siteMob->SetPosition(Vector(0.0, 0.0, 25.0));
+    auto siteNode = CreateObject<Node>();
+    siteNode->AggregateObject(siteMob);
+
+    // 1000 triplets over a disc of 500 m, about 30 m apart, which holds the
+    // 10 to 25 m O2I fields to a residual correlation between triplets of a
+    // few percent.
+    const size_t kTriplets = 1000;
+    const double radius = 500.0;
+    const double separation = 10.0;
+    std::vector<Ptr<ConstantPositionMobilityModel>> termMob;
+    std::vector<Ptr<UniformPlanarArray>> termAnt;
+    std::vector<MatrixBasedChannelModel::LinkSpec> links;
+    auto addTerminal = [&](double x, double y, double z) {
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(Vector(x, y, z));
+        auto node = CreateObject<Node>();
+        node->AggregateObject(mob);
+        termMob.push_back(mob);
+        termAnt.push_back(makeArray(1, 1));
+        links.push_back({siteMob, mob, siteAnt, termAnt.back()});
+    };
+    for (size_t j = 0; j < kTriplets; ++j)
+    {
+        const double r =
+            std::max(40.0, radius * std::sqrt(std::fmod(0.7548777 * double(j + 1), 1.0)));
+        const double az = 2.0 * M_PI * std::fmod(0.5698403 * double(j + 1), 1.0);
+        const double dir = 2.0 * M_PI * std::fmod(0.6180340 * double(j + 1), 1.0);
+        const double x = r * std::cos(az);
+        const double y = r * std::sin(az);
+        addTerminal(x, y, 4.5);
+        addTerminal(x + separation * std::cos(dir), y + separation * std::sin(dir), 4.5);
+        addTerminal(x, y, 7.5);
+    }
+    channel->PrepareLinks(links);
+
+    SpectrumValue5MhzFactory sf;
+    auto txPsd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+    auto evaluateAll = [&]() {
+        for (size_t j = 0; j < termMob.size(); ++j)
+        {
+            auto params = Create<SpectrumSignalParameters>();
+            params->psd = txPsd->Copy();
+            spectrumLoss->CalcRxPowerSpectralDensity(params,
+                                                     siteMob,
+                                                     termMob[j],
+                                                     siteAnt,
+                                                     termAnt[j],
+                                                     siteAnt->GetBeamformingVector(),
+                                                     termAnt[j]->GetBeamformingVector());
+        }
+    };
+    evaluateAll();
+    std::vector<std::array<double, 5>> lsp(termMob.size());
+    std::vector<bool> o2i(termMob.size(), false);
+    Simulator::Schedule(MilliSeconds(1), [&]() {
+        channel->EnsureBatchFresh();
+        evaluateAll();
+        for (size_t j = 0; j < termMob.size(); ++j)
+        {
+            auto par = DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+                channel->GetParams(siteMob, termMob[j]));
+            if (!par || par->m_o2iCondition != ChannelCondition::O2I)
+            {
+                continue;
+            }
+            o2i[j] = true;
+            lsp[j] = {std::log10(par->m_DS),
+                      std::log10(par->m_ASD),
+                      std::log10(par->m_ASA),
+                      std::log10(par->m_ZSD),
+                      std::log10(par->m_ZSA)};
+        }
+    });
+    Simulator::Stop(MilliSeconds(2));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    // Standardize each parameter over the O2I terminals of each floor. The
+    // mean of lgZSD falls with the distance, so lgZSD is taken as the residual
+    // of a linear fit on it.
+    for (size_t k = 0; k < 5; ++k)
+    {
+        for (const double z : {4.5, 7.5})
+        {
+            std::vector<size_t> idx;
+            for (size_t j = 0; j < termMob.size(); ++j)
+            {
+                if (o2i[j] && termMob[j]->GetPosition().z == z)
+                {
+                    idx.push_back(j);
+                }
+            }
+            double sd = 0;
+            double sv = 0;
+            double sdd = 0;
+            double sdv = 0;
+            for (const size_t j : idx)
+            {
+                const Vector p = termMob[j]->GetPosition();
+                const double d = std::hypot(p.x, p.y);
+                sd += d;
+                sv += lsp[j][k];
+                sdd += d * d;
+                sdv += d * lsp[j][k];
+            }
+            const double n = double(idx.size());
+            const double slope = (k == 3) ? (sdv - sd * sv / n) / (sdd - sd * sd / n) : 0.0;
+            const double icpt = (sv - slope * sd) / n;
+            double ss = 0;
+            for (const size_t j : idx)
+            {
+                const Vector p = termMob[j]->GetPosition();
+                lsp[j][k] -= icpt + slope * std::hypot(p.x, p.y);
+                ss += lsp[j][k] * lsp[j][k];
+            }
+            const double sdev = std::sqrt(ss / n);
+            for (const size_t j : idx)
+            {
+                lsp[j][k] /= sdev;
+            }
+        }
+    }
+    for (size_t k = 0; k < 5; ++k)
+    {
+        double same = 0;
+        double other = 0;
+        size_t nSame = 0;
+        size_t nOther = 0;
+        for (size_t t = 0; t < kTriplets; ++t)
+        {
+            const size_t a = 3 * t;
+            if (o2i[a] && o2i[a + 1])
+            {
+                same += lsp[a][k] * lsp[a + 1][k];
+                ++nSame;
+            }
+            if (o2i[a] && o2i[a + 2])
+            {
+                other += lsp[a][k] * lsp[a + 2][k];
+                ++nOther;
+            }
+        }
+        NS_TEST_ASSERT_MSG_GT(nSame, 900u, "too few same-floor O2I pairs");
+        NS_TEST_ASSERT_MSG_GT(nOther, 900u, "too few O2I pairs across floors");
+        sameFloor[k] = same / double(nSame);
+        otherFloor[k] = other / double(nOther);
+    }
+}
+
+void
+ThreeGppGpuLargeScaleCorrelationTest::DoRun()
+{
+    std::array<double, 5> cpuSame{};
+    std::array<double, 5> cpuOther{};
+    std::array<double, 5> devSame{};
+    std::array<double, 5> devOther{};
+    Correlate(CreateObject<ThreeGppChannelModel>(), cpuSame, cpuOther);
+    Correlate(CreateObject<ThreeGppChannelModelWgpuMezzanine>(), devSame, devOther);
+
+    // Over 1000 pairs a correlation is resolved to about 0.03; the mean over
+    // the five parameters, which read independent fields, to about 0.015.
+    const char* names[] = {"lgDS", "lgASD", "lgASA", "lgZSD", "lgZSA"};
+    double meanDiff = 0;
+    double meanOther = 0;
+    for (size_t k = 0; k < 5; ++k)
+    {
+        NS_LOG_INFO(names[k] << " at " << 10 << " m: CPU " << cpuSame[k] << ", device "
+                             << devSame[k] << "; across floors: CPU " << cpuOther[k] << ", device "
+                             << devOther[k]);
+        NS_TEST_EXPECT_MSG_LT(std::abs(devSame[k] - cpuSame[k]),
+                              0.12,
+                              "O2I " << names[k] << " correlation at 10 m: device " << devSame[k]
+                                     << ", CPU " << cpuSame[k]);
+        NS_TEST_EXPECT_MSG_LT(std::abs(cpuOther[k]),
+                              0.12,
+                              "O2I " << names[k] << " correlation across floors on the CPU");
+        NS_TEST_EXPECT_MSG_LT(std::abs(devOther[k]),
+                              0.12,
+                              "O2I " << names[k] << " correlation across floors on the device");
+        meanDiff += (devSame[k] - cpuSame[k]) / 5.0;
+        meanOther += devOther[k] / 5.0;
+    }
+    NS_TEST_EXPECT_MSG_LT(std::abs(meanDiff),
+                          0.06,
+                          "the device O2I large-scale parameters correlate by "
+                              << meanDiff << " more than the CPU's at 10 m");
+    NS_TEST_EXPECT_MSG_LT(std::abs(meanOther),
+                          0.06,
+                          "the device O2I large-scale parameters correlate by "
+                              << meanOther << " across floors");
+}
+#endif // NS3_3GPP_GPU
+
+#ifdef NS3_3GPP_GPU
+/**
+ * @ingroup spectrum-tests
+ *
  * Several sites transmitting at one instant to several terminals, the way a
  * simulation's wave puts a cell layout through the device: every delivered
  * signal, serving or interfering, must carry the power the CPU computes on the
@@ -12275,6 +12548,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
         AddTestCase(new ThreeGppGpuElementExactnessTest(scenario), TestCase::Duration::QUICK);
     }
     AddTestCase(new ThreeGppGpuLargeScaleFieldTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuLargeScaleCorrelationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuRayCouplingTest(false), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuRayCouplingTest(true), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuWraparoundTest(), TestCase::Duration::QUICK);
