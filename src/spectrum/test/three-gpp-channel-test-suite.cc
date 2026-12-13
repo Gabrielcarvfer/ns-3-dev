@@ -8044,6 +8044,117 @@ ThreeGppGpuSubClusterDelayTest::DoRun()
     NS_TEST_EXPECT_MSG_EQ(misplaced, 0, "parameter sets with misplaced sub-cluster delays");
 }
 
+/**
+ * @ingroup spectrum-tests
+ *
+ * The periodic refresh of the device falls on multiples of the update period.
+ * An evaluation of a link at the same instant that was scheduled before the
+ * refresh was armed runs first, and checks the batch without refreshing it,
+ * since the periodic refresh owns the updates; the refresh must still update
+ * the channel at that instant rather than take the check for a refresh already
+ * done. A terminal walks through 41 ms evaluated every millisecond, and its
+ * cluster delays must change across every update.
+ */
+class ThreeGppGpuRefreshAtEvaluationTest : public TestCase
+{
+  public:
+    ThreeGppGpuRefreshAtEvaluationTest()
+        : TestCase("A refresh due at the instant of an earlier evaluation still runs")
+    {
+    }
+
+  private:
+    void DoRun() override;
+};
+
+void
+ThreeGppGpuRefreshAtEvaluationTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute("UpdatePeriod", TimeValue(MilliSeconds(10)));
+    spectrumLoss->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObject<NeverLosChannelConditionModel>()));
+
+    auto makeAntenna = [](uint32_t rows, uint32_t cols) {
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        PhasedArrayModel::ComplexVector w(ant->GetNumElems());
+        for (size_t e = 0; e < ant->GetNumElems(); ++e)
+        {
+            w[e] = 1.0 / std::sqrt(double(ant->GetNumElems()));
+        }
+        ant->SetBeamformingVector(w);
+        return ant;
+    };
+    auto siteMob = CreateObject<ConstantPositionMobilityModel>();
+    siteMob->SetPosition(Vector(0.0, 0.0, 25.0));
+    CreateObject<Node>()->AggregateObject(siteMob);
+    // SetPosition resets the velocity, so it goes first.
+    auto termMob = CreateObject<ConstantVelocityMobilityModel>();
+    termMob->SetPosition(Vector(60.0, 0.0, 1.5));
+    termMob->SetVelocity(Vector(0.0, 8.33, 0.0));
+    CreateObject<Node>()->AggregateObject(termMob);
+    auto siteAnt = makeAntenna(2, 2);
+    auto termAnt = makeAntenna(1, 2);
+    channel->PrepareLinks({{siteMob, termMob, siteAnt, termAnt}});
+
+    Bands bands;
+    for (uint32_t rb = 0; rb < 12; ++rb)
+    {
+        BandInfo bi;
+        bi.fl = 4e9 + rb * 180e3;
+        bi.fc = bi.fl + 90e3;
+        bi.fh = bi.fl + 180e3;
+        bands.push_back(bi);
+    }
+    auto spectrumModel = Create<SpectrumModel>(bands);
+    auto evaluate = [&]() {
+        auto params = Create<SpectrumSignalParameters>();
+        params->psd = Create<SpectrumValue>(spectrumModel);
+        (*params->psd) = 1.0;
+        spectrumLoss->CalcRxPowerSpectralDensity(params,
+                                                 siteMob,
+                                                 termMob,
+                                                 siteAnt,
+                                                 termAnt,
+                                                 siteAnt->GetBeamformingVector(),
+                                                 termAnt->GetBeamformingVector());
+    };
+    // Every evaluation is scheduled before the run starts, so the one at each
+    // multiple of the update period precedes the refresh due there.
+    std::vector<std::vector<double>> delays(42);
+    for (uint32_t ms = 0; ms <= 41; ++ms)
+    {
+        Simulator::Schedule(MilliSeconds(ms), [&, ms]() {
+            evaluate();
+            auto par = channel->GetParams(siteMob, termMob);
+            delays[ms] = par ? par->m_delay : std::vector<double>{};
+        });
+    }
+    Simulator::Stop(MilliSeconds(45));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    for (uint32_t ms : {10u, 20u, 30u, 40u})
+    {
+        NS_TEST_ASSERT_MSG_EQ(delays[ms - 1].empty(),
+                              false,
+                              "no parameters before " << ms << " ms");
+        NS_TEST_EXPECT_MSG_EQ((delays[ms + 1] == delays[ms - 1]),
+                              false,
+                              "the update due at " << ms << " ms did not run");
+    }
+}
+
 #endif // NS3_3GPP_GPU
 
 /**
@@ -12555,6 +12666,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuCachedLongTermBeamTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuDeviceErrorTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuStaticTerminalTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuRefreshAtEvaluationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuGridResizeTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuHostUpdateShapeTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSubClusterDelayTest(), TestCase::Duration::QUICK);

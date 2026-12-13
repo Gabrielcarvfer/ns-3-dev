@@ -3505,10 +3505,12 @@ ThreeGppChannelModelWgpuMezzanine::PeriodicRefresh()
     // RunAllLinks lambda firing at the same tick as this PR event)
     // recognises the work is already done and skips its own UC call.
     // Without this stamp, both PR and EBF would run UC at the same sim
-    // time, doubling GPU work.
+    // time, doubling GPU work. The update is skipped only if one already
+    // ran at this instant: an EnsureBatchFresh call earlier in the instant
+    // stamps m_lastMezBatchTime without updating, since the loop owns the
+    // updates once it is armed.
     const Time now = Simulator::Now();
-    if (!m_channelMatrixMap.empty() &&
-        (!m_lastMezBatchTime.has_value() || *m_lastMezBatchTime != now))
+    if (!m_channelMatrixMap.empty() && m_lastUCSimTime != now)
     {
         m_lastMezBatchTime = now;
         UpdateChannel();
