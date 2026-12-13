@@ -18,6 +18,7 @@
 #include "ns3/angles.h"
 #include "ns3/antenna-model.h"
 #include "ns3/double.h"
+#include "ns3/enum.h"
 #include "ns3/log.h"
 #include "ns3/mobility-model.h"
 #include "ns3/net-device.h"
@@ -93,12 +94,26 @@ MultiModelSpectrumChannel::DoDispose()
 TypeId
 MultiModelSpectrumChannel::GetTypeId()
 {
-    static TypeId tid = TypeId("ns3::MultiModelSpectrumChannel")
-                            .SetParent<SpectrumChannel>()
-                            .SetGroupName("Spectrum")
-                            .AddConstructor<MultiModelSpectrumChannel>()
-
-        ;
+    static TypeId tid =
+        TypeId("ns3::MultiModelSpectrumChannel")
+            .SetParent<SpectrumChannel>()
+            .SetGroupName("Spectrum")
+            .AddConstructor<MultiModelSpectrumChannel>()
+            .AddAttribute("ChannelEvaluation",
+                          "When the channel of a reception is evaluated: at its delivery, "
+                          "as the reference does, or for every receiver when the "
+                          "transmission starts, which lets a channel model compute them "
+                          "together. The deliveries keep their delays and their order "
+                          "either way. FromEnvironment follows MEZ_CHANNEL_HOOK.",
+                          EnumValue(ChannelEvaluation::FROM_ENVIRONMENT),
+                          MakeEnumAccessor<ChannelEvaluation>(
+                              &MultiModelSpectrumChannel::m_channelEvaluation),
+                          MakeEnumChecker(ChannelEvaluation::FROM_ENVIRONMENT,
+                                          "FromEnvironment",
+                                          ChannelEvaluation::AT_DELIVERY,
+                                          "AtDelivery",
+                                          ChannelEvaluation::AT_TRANSMISSION,
+                                          "AtTransmission"));
     return tid;
 }
 
@@ -409,7 +424,7 @@ MultiModelSpectrumChannel::StartTx(Ptr<SpectrumSignalParameters> txParams)
                               .receiver = *rxPhyIterator,
                               .availableConvertedPsds = convertedPsdsShared,
                               .txBeamformingVector = txBeamShared};
-                if (HookEnabled())
+                if (EvaluatesAtTransmission())
                 {
                     // Hooked: compute NOW, so that every receiver of this
                     // transmission batches into one wave; the delivery keeps
@@ -803,6 +818,20 @@ MultiModelSpectrumChannel::DeliverChecked(Ptr<SpectrumSignalParameters> params,
         return;
     }
     receiver->StartRx(params);
+}
+
+bool
+MultiModelSpectrumChannel::EvaluatesAtTransmission() const
+{
+    switch (m_channelEvaluation)
+    {
+    case ChannelEvaluation::AT_DELIVERY:
+        return false;
+    case ChannelEvaluation::AT_TRANSMISSION:
+        return true;
+    default:
+        return HookEnabled();
+    }
 }
 
 bool

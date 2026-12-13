@@ -116,6 +116,21 @@ class MultiModelSpectrumChannel : public SpectrumChannel
      */
     static bool HookEnabled();
 
+    /// When the channel of a reception is evaluated.
+    enum class ChannelEvaluation
+    {
+        FROM_ENVIRONMENT, //!< at transmission if MEZ_CHANNEL_HOOK=1, else at delivery
+        AT_DELIVERY,      //!< at the delivery of each reception, as the reference does
+        AT_TRANSMISSION,  //!< for every receiver when the transmission starts
+    };
+
+    /**
+     * Whether this channel evaluates the receptions of a transmission when it
+     * starts, rather than at their delivery.
+     * @return true when StartTx computes the channel of every receiver
+     */
+    bool EvaluatesAtTransmission() const;
+
     /**
      * Whether wave batching is enabled (env MEZ_WAVE=1, requires the hook):
      * every receiver evaluation of one instant is handed to the phased-array
@@ -279,6 +294,8 @@ class MultiModelSpectrumChannel : public SpectrumChannel
     /// Receive beams of the current wave, one shared copy per antenna: (hash, beam)
     std::unordered_map<uint32_t, std::pair<uint64_t, SharedBeamVector>> m_waveRxBeams;
     bool m_waveFlushScheduled{false}; //!< A FlushWave event is pending at this instant
+    ChannelEvaluation m_channelEvaluation{
+        ChannelEvaluation::FROM_ENVIRONMENT}; //!< when the channel of a reception is evaluated
 
     /**
      * Number of devices connected to the channel.
