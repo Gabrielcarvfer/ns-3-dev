@@ -2093,22 +2093,33 @@ void
 ThreeGppChannelModelWgpuMezzanine::ReleaseIdleWaves() const
 {
     SlsChanDataPlane* gpu = DataPlane();
-    if (!gpu)
+    if (!gpu || m_waveTargets.empty())
     {
+        m_waveTargetsAdded = 0;
         return;
     }
-    for (auto it = m_waveTargets.begin(); it != m_waveTargets.end();)
+    // Twice the targets registered since the last sweep, so the lists shrink
+    // faster than they grow without a flush rechecking every held target; the
+    // floor lets a quiet period finish the work.
+    constexpr size_t kMinChecks = 1024;
+    size_t budget = std::max(2 * m_waveTargetsAdded, kMinChecks);
+    m_waveTargetsAdded = 0;
+    auto it = m_waveTargets.find(m_releaseCursor);
+    for (size_t visited = 0, n = m_waveTargets.size(); visited < n && budget > 0; ++visited)
     {
+        if (it == m_waveTargets.end())
+        {
+            it = m_waveTargets.begin();
+        }
         const uint64_t id = it->first;
         auto& list = it->second;
-        if (!gpu->isWaveAlive(id))
+        bool drop = !gpu->isWaveAlive(id); // evicted by the pool ceiling
+        // One pass over the list at most: idle targets leave it, held ones go
+        // to the back, so the next sweep resumes with the unchecked ones.
+        for (size_t k = list.size(); !drop && k > 0 && budget > 0; --k, --budget)
         {
-            it = m_waveTargets.erase(it); // evicted by the pool ceiling
-            continue;
-        }
-        while (!list.empty())
-        {
-            WaveTarget& t = list.front();
+            WaveTarget t = std::move(list.front());
+            list.pop_front();
             // Held by someone other than this list and the target pool, and
             // not yet read back or reissued to another wave.
             const bool held = t.h->GetReferenceCount() > 1u + (t.pooled ? 1u : 0u);
@@ -2116,28 +2127,22 @@ ThreeGppChannelModelWgpuMezzanine::ReleaseIdleWaves() const
             const bool here = r != nullptr && r->waveId == id;
             if (held && here)
             {
-                if (list.size() > 1)
-                {
-                    list.push_back(std::move(t));
-                    list.pop_front();
-                }
-                break;
+                list.push_back(std::move(t));
             }
-            if (here)
+            else if (here)
             {
                 m_residentH.Erase(PeekPointer(t.h));
             }
-            list.pop_front();
         }
-        if (!list.empty())
+        if (!drop && list.empty())
         {
-            ++it;
-            continue;
+            gpu->releaseWave(id);
+            ++m_idleWaveReleases;
+            drop = true;
         }
-        gpu->releaseWave(id);
-        ++m_idleWaveReleases;
-        it = m_waveTargets.erase(it);
+        it = drop ? m_waveTargets.erase(it) : std::next(it);
     }
+    m_releaseCursor = (it == m_waveTargets.end()) ? 0 : it->first;
 }
 
 bool
@@ -2550,6 +2555,7 @@ ThreeGppChannelModelWgpuMezzanine::FinishDeferredChunk(std::vector<DeferredSpecR
                 PeekPointer(req.h),
                 ResidentH{waveId, uint64_t(hOffs[k]) * sizeof(std::complex<float>), numRb, rq});
             m_waveTargets[waveId].push_back({req.h, req.pooled});
+            ++m_waveTargetsAdded;
         }
         req.h = nullptr; // mark served for the CPU loop below
         served.push_back(idxs[k]);
@@ -3076,6 +3082,7 @@ ThreeGppChannelModelWgpuMezzanine::SubmitDeferredWave() const
                                       numRb,
                                       uint32_t(req.numRxPorts) * req.numTxPorts});
                         m_waveTargets[waveId].push_back({req.h, req.pooled});
+                        ++m_waveTargetsAdded;
                     }
                     pendingChunks.push_back(std::move(pc));
                     continue;

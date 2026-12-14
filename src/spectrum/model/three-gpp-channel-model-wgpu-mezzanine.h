@@ -1950,6 +1950,8 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     /// wave is released once none is held.
     mutable std::unordered_map<uint64_t, std::deque<WaveTarget>> m_waveTargets;
     mutable uint64_t m_idleWaveReleases{0};  ///< waves released once no receiver held them
+    mutable size_t m_waveTargetsAdded{0};    ///< targets registered since the last sweep
+    mutable uint64_t m_releaseCursor{0};     ///< wave the next sweep starts from
     mutable uint64_t m_evictionReadbacks{0}; ///< targets read back ahead of an eviction
     mutable uint64_t m_deadResidentH{0};     ///< resident targets found evicted unsaved when read
 
@@ -1963,9 +1965,9 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     /**
      * Release the device waves no receiver will read again, and the host
      * targets their lists hold, so that the wave pool and the host matrices
-     * follow what the receivers hold rather than the pool ceiling. Each list
-     * drops its idle targets from the front and moves the first held one to
-     * the back, so a flush costs one check per wave plus the targets dropped.
+     * follow what the receivers hold rather than the pool ceiling. A sweep
+     * checks about twice the targets registered since the previous one,
+     * resuming where that one stopped, so its cost follows the request rate.
      */
     void ReleaseIdleWaves() const;
     mutable bool m_deferredFlushScheduled{false}; ///< a flush event is queued
