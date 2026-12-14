@@ -24,6 +24,7 @@ class ThreeGppGpuMatrixRegistrationTest; // reads the matrix registrations
 class ThreeGppGpuWaveSplitTest;          // caps the long-term ring
 class ThreeGppGpuPrecodedCovarianceTest; // reads the resident channels
 class ThreeGppGpuSubWaveTest;            // lowers the sub-wave length
+class ThreeGppGpuIdleWaveReleaseTest;    // reads the wave target lists
 class ThreeGppGpuGridResizeTest;         // reads the grid stamp
 class ThreeGppGpuHostUpdateShapeTest;    // reads the parameter tables
 class ThreeGppGpuSubClusterDelayTest;    // reads the parameter tables
@@ -1905,6 +1906,7 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     friend class ::ThreeGppGpuWaveSplitTest;
     friend class ::ThreeGppGpuPrecodedCovarianceTest;
     friend class ::ThreeGppGpuSubWaveTest;
+    friend class ::ThreeGppGpuIdleWaveReleaseTest;
     friend class ::ThreeGppGpuGridResizeTest;
     friend class ::ThreeGppGpuHostUpdateShapeTest;
     friend class ::ThreeGppGpuSubClusterDelayTest;
@@ -1944,9 +1946,10 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     };
 
     /// Per device wave: the targets it serves, so that the ones a receiver
-    /// still holds are read back before the wave pool evicts the wave.
-    mutable std::unordered_map<uint64_t, std::vector<WaveTarget>> m_waveTargets;
-    mutable uint64_t m_waveTargetFlushes{0}; ///< flushes since the last list compaction
+    /// still holds are read back before the wave pool evicts the wave, and the
+    /// wave is released once none is held.
+    mutable std::unordered_map<uint64_t, std::deque<WaveTarget>> m_waveTargets;
+    mutable uint64_t m_idleWaveReleases{0};  ///< waves released once no receiver held them
     mutable uint64_t m_evictionReadbacks{0}; ///< targets read back ahead of an eviction
     mutable uint64_t m_deadResidentH{0};     ///< resident targets found evicted unsaved when read
 
@@ -1956,6 +1959,15 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
      * @param victims the waves the next dispatch evicts
      */
     void SaveEvictedTargets(const std::vector<uint64_t>& victims) const;
+
+    /**
+     * Release the device waves no receiver will read again, and the host
+     * targets their lists hold, so that the wave pool and the host matrices
+     * follow what the receivers hold rather than the pool ceiling. Each list
+     * drops its idle targets from the front and moves the first held one to
+     * the back, so a flush costs one check per wave plus the targets dropped.
+     */
+    void ReleaseIdleWaves() const;
     mutable bool m_deferredFlushScheduled{false}; ///< a flush event is queued
 
     mutable uint64_t m_slotRegCount{0};   ///< pairs registered by the scheduler

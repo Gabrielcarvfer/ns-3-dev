@@ -314,6 +314,16 @@ class SlsChanDataPlane
     }
 
     /**
+     * Return a wave buffer to the pool ahead of its eviction, once nothing
+     * will read it again. Unknown or already evicted ids are ignored.
+     *
+     * @param waveId id returned by deferredContract
+     */
+    virtual void releaseWave(uint64_t waveId)
+    {
+    }
+
+    /**
      * Batched on-demand readback of resident H slabs.
      * @param slabs slabs to fetch (any evicted wave fails the whole call)
      * @param out receives the concatenated slab payloads in request order

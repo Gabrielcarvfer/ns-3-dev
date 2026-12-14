@@ -7241,6 +7241,158 @@ ThreeGppGpuSubWaveTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * A device wave stays in the pool while a receiver still holds a channel it
+ * serves, and that channel reads back intact; at the first sweep after the
+ * last receiver lets go, the wave returns to the pool and its host targets are
+ * dropped, with nothing read back. The pool and the host matrices then follow
+ * what the receivers hold, not the pool ceiling.
+ */
+class ThreeGppGpuIdleWaveReleaseTest : public TestCase
+{
+  public:
+    ThreeGppGpuIdleWaveReleaseTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppGpuIdleWaveReleaseTest::ThreeGppGpuIdleWaveReleaseTest()
+    : TestCase("A device wave is released once no receiver holds its channels")
+{
+}
+
+void
+ThreeGppGpuIdleWaveReleaseTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto mez = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    auto splm = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    splm->SetChannelModel(mez);
+    splm->SetChannelModelAttribute("Frequency", DoubleValue(4e9));
+    splm->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    auto condition = CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+        "LinkO2iConditionToAntennaHeight",
+        BooleanValue(true));
+    condition->AssignStreams(100);
+    mez->AssignStreams(200);
+    splm->SetChannelModelAttribute("ChannelConditionModel", PointerValue(condition));
+
+    SpectrumValue5MhzFactory sf;
+    auto txPsd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+    auto channel = CreateObject<MultiModelSpectrumChannel>();
+    channel->SetPropagationDelayModel(CreateObject<ConstantSpeedPropagationDelayModel>());
+    channel->AddPhasedArraySpectrumPropagationLossModel(splm);
+
+    auto makePhy = [&](const Vector& pos, uint32_t rows, uint32_t cols) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(pos);
+        node->AggregateObject(mob);
+        auto phy = CreateObject<DeliveredSignalPhy>();
+        phy->m_mobility = mob;
+        phy->m_antenna = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                        UintegerValue(rows),
+                                                                        "NumColumns",
+                                                                        UintegerValue(cols));
+        phy->m_model = txPsd->GetSpectrumModel();
+        channel->AddRx(phy);
+        return phy;
+    };
+    auto site = makePhy(Vector(0.0, 0.0, 25.0), 2, 2);
+    auto siteAnt = DynamicCast<PhasedArrayModel>(site->m_antenna);
+    std::vector<Ptr<DeliveredSignalPhy>> terms;
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (uint32_t u = 0; u < 6; ++u)
+    {
+        const double a = 2.0 * M_PI * u / 6;
+        terms.push_back(makePhy(Vector(60.0 * std::cos(a), 60.0 * std::sin(a), 1.5), 1, 2));
+        auto termAnt = DynamicCast<PhasedArrayModel>(terms.back()->m_antenna);
+        termAnt->SetBeamformingVector(termAnt->GetBeamformingVector(
+            Angles(site->m_mobility->GetPosition(), terms.back()->m_mobility->GetPosition())));
+        specs.push_back({site->m_mobility, terms.back()->m_mobility, siteAnt, termAnt});
+    }
+    siteAnt->SetBeamformingVector(siteAnt->GetBeamformingVector(
+        Angles(terms[0]->m_mobility->GetPosition(), site->m_mobility->GetPosition())));
+    mez->PrepareLinks(specs);
+
+    Simulator::Schedule(MilliSeconds(10), [&]() {
+        auto p = Create<SpectrumSignalParameters>();
+        p->psd = txPsd->Copy();
+        p->duration = MilliSeconds(1);
+        p->txPhy = site;
+        channel->StartTx(p);
+    });
+    Simulator::Schedule(MilliSeconds(11), [&]() {
+        mez->FlushDeferredSpec();
+        SlsChanDataPlane* gpu = mez->DataPlane();
+        NS_TEST_ASSERT_MSG_NE(gpu, nullptr, "no device data plane");
+        std::vector<const void*> delivered;
+        for (const auto& t : terms)
+        {
+            NS_TEST_ASSERT_MSG_NE(t->m_rx, nullptr, "a terminal received nothing");
+            NS_TEST_ASSERT_MSG_NE(t->m_rx->spectrumChannelMatrix,
+                                  nullptr,
+                                  "a delivery carries no channel matrix");
+            delivered.push_back(PeekPointer(t->m_rx->spectrumChannelMatrix));
+        }
+        const auto* first = mez->m_residentH.Find(delivered[0]);
+        NS_TEST_ASSERT_MSG_NE(first, nullptr, "the delivered channel is not resident");
+        const uint64_t wave = first->waveId;
+        NS_TEST_ASSERT_MSG_EQ(gpu->isWaveAlive(wave), true, "the wave is not in the pool");
+
+        mez->ReleaseIdleWaves();
+        NS_TEST_EXPECT_MSG_EQ(gpu->isWaveAlive(wave),
+                              true,
+                              "a wave whose channels are all held was released");
+
+        Ptr<const MatrixBasedChannelModel::Complex3DVector> kept =
+            terms[0]->m_rx->spectrumChannelMatrix;
+        for (const auto& t : terms)
+        {
+            t->m_rx = nullptr;
+            t->m_all.clear();
+        }
+        mez->ReleaseIdleWaves();
+        NS_TEST_EXPECT_MSG_EQ(gpu->isWaveAlive(wave),
+                              true,
+                              "a wave was released while a receiver holds one of its channels");
+        NS_TEST_EXPECT_MSG_EQ(mez->m_idleWaveReleases, 0, "a wave was released early");
+
+        NS_TEST_EXPECT_MSG_EQ(mez->MaterializeResidentHBatch({kept}),
+                              true,
+                              "the held channel did not read back");
+        double norm = 0.0;
+        for (size_t i = 0; i < kept->GetSize(); ++i)
+        {
+            norm += std::norm(kept->GetValues()[i]);
+        }
+        NS_TEST_EXPECT_MSG_GT(norm, 0.0, "the held channel read back empty");
+
+        mez->ReleaseIdleWaves();
+        NS_TEST_EXPECT_MSG_EQ(gpu->isWaveAlive(wave),
+                              false,
+                              "the wave stayed in the pool after its last channel was read");
+        NS_TEST_EXPECT_MSG_EQ(mez->m_idleWaveReleases, 1, "the idle wave was not released");
+        NS_TEST_EXPECT_MSG_EQ(mez->m_waveTargets.count(wave),
+                              0,
+                              "the released wave still pins its host targets");
+        NS_TEST_EXPECT_MSG_EQ(mez->m_evictionReadbacks, 0, "an idle wave was read back");
+        for (const void* m : delivered)
+        {
+            NS_TEST_EXPECT_MSG_EQ(mez->m_residentH.Find(m),
+                                  nullptr,
+                                  "a dropped channel is still registered as resident");
+        }
+    });
+    Simulator::Stop(MilliSeconds(20));
+    Simulator::Run();
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * The out-of-cell covariance formed on the device from the interferers' raw
  * channels and precoders matches the host's sum of (H P)(H P)^H, for channels
  * still resident on the device and channels held on the host, with and without
@@ -12688,6 +12840,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppGpuWaveSplitTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuPrecodedCovarianceTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppGpuSubWaveTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppGpuIdleWaveReleaseTest(), TestCase::Duration::QUICK);
 #endif
 #ifdef NS3_CU3GPPCHAN
     AddTestCase(new ThreeGppCudaHostEvaluationTest(), TestCase::Duration::QUICK);

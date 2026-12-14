@@ -1079,22 +1079,7 @@ SlsChanCuda::deferredContract(uint32_t nReq,
         im.waveBytes += w.bytes;
         while (im.waveBytes > im.poolBudget && im.waveOrder.size() > 1)
         {
-            const uint64_t victim = im.waveOrder.front();
-            im.waveOrder.pop_front();
-            auto it = im.waves.find(victim);
-            if (it != im.waves.end())
-            {
-                im.waveBytes -= it->second.bytes;
-                if (im.waveFree.size() < 16)
-                {
-                    im.waveFree.push_back(it->second);
-                }
-                else
-                {
-                    cudaFree(it->second.p);
-                }
-                im.waves.erase(it);
-            }
+            releaseWave(im.waveOrder.front());
         }
         outP = w.p;
     }
@@ -1151,6 +1136,32 @@ bool
 SlsChanCuda::isWaveAlive(uint64_t waveId) const
 {
     return m_impl->waves.count(waveId) != 0;
+}
+
+void
+SlsChanCuda::releaseWave(uint64_t waveId)
+{
+    Impl& im = *m_impl;
+    auto pos = std::find(im.waveOrder.begin(), im.waveOrder.end(), waveId);
+    if (pos != im.waveOrder.end())
+    {
+        im.waveOrder.erase(pos);
+    }
+    auto it = im.waves.find(waveId);
+    if (it == im.waves.end())
+    {
+        return;
+    }
+    im.waveBytes -= it->second.bytes;
+    if (im.waveFree.size() < 16)
+    {
+        im.waveFree.push_back(it->second);
+    }
+    else
+    {
+        cudaFree(it->second.p);
+    }
+    im.waves.erase(it);
 }
 
 std::vector<uint64_t>

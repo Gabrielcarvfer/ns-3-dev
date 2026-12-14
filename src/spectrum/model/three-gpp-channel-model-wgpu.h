@@ -948,8 +948,15 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
 
     std::vector<uint64_t> wavesEvictedBy(uint64_t outBytes) const override;
 
+    void releaseWave(uint64_t waveId) override;
+
     /**
-     * @return the byte budget of the resident wave pool (MEZ_DH_POOL_MB, 768 MB)
+     * The pool holds only the waves a receiver may still read, which the
+     * channel model releases as they go idle; this is the ceiling that
+     * protects the device when that set grows larger.
+     *
+     * @return the byte ceiling of the resident wave pool (MEZ_DH_POOL_MB
+     * overrides a twelfth of the device-local memory, within 768 MB to 4 GB)
      */
     static uint64_t WavePoolBudget();
 

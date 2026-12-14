@@ -4740,9 +4740,9 @@ SlsChanWgpu::WavePoolBudget()
         {
             return uint64_t(v) << 20;
         }
-        // Receivers read back whatever an evicted wave still holds, so a pool
-        // the GPU can afford pays for itself; the gain levels off near 4 GB
-        // at 554 terminals.
+        // Idle waves are released as they go idle, so this only binds when
+        // the waves receivers still hold outgrow it; those are then read back
+        // to the host before their eviction.
         constexpr uint64_t kMin = 768ull << 20;
         constexpr uint64_t kMax = 4096ull << 20;
         return std::clamp<uint64_t>(createDevice().deviceLocalBytes / 12, kMin, kMax);
@@ -4807,6 +4807,32 @@ SlsChanWgpu::wavesEvictedBy(uint64_t outBytes) const
         --remaining;
     }
     return victims;
+}
+
+void
+SlsChanWgpu::releaseWave(uint64_t waveId)
+{
+    auto pos = std::find(dhWaveOrder_.begin(), dhWaveOrder_.end(), waveId);
+    if (pos != dhWaveOrder_.end())
+    {
+        dhWaveOrder_.erase(pos);
+    }
+    auto it = dhWaves_.find(waveId);
+    if (it == dhWaves_.end())
+    {
+        return;
+    }
+    dhWaveBytes_ -= it->second.getSize();
+    // Recycle rather than destroy (bounded free list).
+    if (dhWaveFree_.size() < 16)
+    {
+        dhWaveFree_.push_back(it->second);
+    }
+    else
+    {
+        it->second.destroy();
+    }
+    dhWaves_.erase(it);
 }
 
 bool
@@ -4963,23 +4989,7 @@ SlsChanWgpu::deferredContract(uint32_t nReq,
         dhWaveBytes_ += allocBytes;
         while (dhWaveBytes_ > poolBudget && dhWaveOrder_.size() > 1)
         {
-            const uint64_t victim = dhWaveOrder_.front();
-            dhWaveOrder_.pop_front();
-            auto it = dhWaves_.find(victim);
-            if (it != dhWaves_.end())
-            {
-                dhWaveBytes_ -= it->second.getSize();
-                // Recycle rather than destroy (bounded free list).
-                if (dhWaveFree_.size() < 16)
-                {
-                    dhWaveFree_.push_back(it->second);
-                }
-                else
-                {
-                    it->second.destroy();
-                }
-                dhWaves_.erase(it);
-            }
+            releaseWave(dhWaveOrder_.front());
         }
     }
     else

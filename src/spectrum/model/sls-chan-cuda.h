@@ -90,6 +90,7 @@ class SlsChanCuda : public SlsChanDataPlane
                           std::vector<float>* psdOut = nullptr) override;
     bool isWaveAlive(uint64_t waveId) const override;
     std::vector<uint64_t> wavesEvictedBy(uint64_t outBytes) const override;
+    void releaseWave(uint64_t waveId) override;
     using SlsChanDataPlane::readWaveSlabs;
     bool readWaveSlabs(const std::vector<SlabReadSpec>& slabs,
                        std::vector<std::complex<float>>& out) override;

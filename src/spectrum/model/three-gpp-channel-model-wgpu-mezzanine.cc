@@ -2058,7 +2058,6 @@ ThreeGppChannelModelWgpuMezzanine::IsDeferredSpecPending(const void* mat) const
 void
 ThreeGppChannelModelWgpuMezzanine::SaveEvictedTargets(const std::vector<uint64_t>& victims) const
 {
-    SlsChanDataPlane* gpu = DataPlane();
     std::vector<Ptr<const Complex3DVector>> live;
     for (uint64_t v : victims)
     {
@@ -2088,28 +2087,56 @@ ThreeGppChannelModelWgpuMezzanine::SaveEvictedTargets(const std::vector<uint64_t
     {
         m_waveTargets.erase(v);
     }
-    // The lists of waves gone by other routes, and entries already read or
-    // recycled, are dropped now and then so they do not pin the targets.
-    if (gpu && (++m_waveTargetFlushes % 64) == 0)
+}
+
+void
+ThreeGppChannelModelWgpuMezzanine::ReleaseIdleWaves() const
+{
+    SlsChanDataPlane* gpu = DataPlane();
+    if (!gpu)
     {
-        for (auto it = m_waveTargets.begin(); it != m_waveTargets.end();)
+        return;
+    }
+    for (auto it = m_waveTargets.begin(); it != m_waveTargets.end();)
+    {
+        const uint64_t id = it->first;
+        auto& list = it->second;
+        if (!gpu->isWaveAlive(id))
         {
-            if (!gpu->isWaveAlive(it->first))
-            {
-                it = m_waveTargets.erase(it);
-                continue;
-            }
-            auto& list = it->second;
-            const uint64_t id = it->first;
-            list.erase(std::remove_if(list.begin(),
-                                      list.end(),
-                                      [&](const WaveTarget& t) {
-                                          const ResidentH* r = m_residentH.Find(PeekPointer(t.h));
-                                          return r == nullptr || r->waveId != id;
-                                      }),
-                       list.end());
-            ++it;
+            it = m_waveTargets.erase(it); // evicted by the pool ceiling
+            continue;
         }
+        while (!list.empty())
+        {
+            WaveTarget& t = list.front();
+            // Held by someone other than this list and the target pool, and
+            // not yet read back or reissued to another wave.
+            const bool held = t.h->GetReferenceCount() > 1u + (t.pooled ? 1u : 0u);
+            const ResidentH* r = m_residentH.Find(PeekPointer(t.h));
+            const bool here = r != nullptr && r->waveId == id;
+            if (held && here)
+            {
+                if (list.size() > 1)
+                {
+                    list.push_back(std::move(t));
+                    list.pop_front();
+                }
+                break;
+            }
+            if (here)
+            {
+                m_residentH.Erase(PeekPointer(t.h));
+            }
+            list.pop_front();
+        }
+        if (!list.empty())
+        {
+            ++it;
+            continue;
+        }
+        gpu->releaseWave(id);
+        ++m_idleWaveReleases;
+        it = m_waveTargets.erase(it);
     }
 }
 
@@ -2540,6 +2567,10 @@ ThreeGppChannelModelWgpuMezzanine::FlushDeferredSpec() const
 void
 ThreeGppChannelModelWgpuMezzanine::SubmitDeferredWave() const
 {
+    if (HResidentEnabled())
+    {
+        ReleaseIdleWaves();
+    }
     {
         // Cohort sweep for the H-target pool: retire released targets from
         // the oldest end of the issue queue into per-dims freelists. Bounded
