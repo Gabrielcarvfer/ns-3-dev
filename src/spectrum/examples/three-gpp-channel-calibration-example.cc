@@ -82,6 +82,10 @@ struct LinkRow
     double dominant{0};   ///< power fraction of the strongest cluster
     double rmsDelayNs{0}; ///< RMS delay spread of the realized cluster powers [ns]
     double meanXpr{0};    ///< mean cross-polarization power ratio [dB]
+    double aodSpread{0};  ///< power-weighted spread of the cluster AODs [deg]
+    double aoaSpread{0};  ///< power-weighted spread of the cluster AOAs [deg]
+    double zodSpread{0};  ///< power-weighted spread of the cluster ZODs [deg]
+    double zoaSpread{0};  ///< power-weighted spread of the cluster ZOAs [deg]
 };
 
 /**
@@ -181,6 +185,38 @@ Summarize(Ptr<const ThreeGppChannelModel::ThreeGppChannelParams> params)
         }
     }
     row.meanXpr = xprCount ? xprSum / double(xprCount) : 0.0;
+
+    // Circular angular spread of TR 38.901 Annex A.1 over the clusters of step 6,
+    // each weighted by its power: weak clusters, which an unweighted spread
+    // counts like the strongest one, barely move it.
+    auto spread = [&](uint8_t index) {
+        if (params->m_angle.size() <= index)
+        {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        const auto& angles = params->m_angle[index];
+        // Only the N clusters of step 6: a back-end may append the sub-cluster
+        // copies of the two strongest clusters after them.
+        const size_t count = std::min({n, angles.size(), size_t(params->m_reducedClusterNumber)});
+        std::complex<double> acc{0.0, 0.0};
+        double total = 0;
+        for (size_t c = 0; c < count; ++c)
+        {
+            const double p = params->m_clusterPower[c];
+            acc += p * std::polar(1.0, angles[c] * M_PI / 180.0);
+            total += p;
+        }
+        if (total <= 0)
+        {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        const double r = std::min(1.0, std::abs(acc) / total);
+        return std::sqrt(-2.0 * std::log(std::max(r, 1e-300))) * 180.0 / M_PI;
+    };
+    row.aodSpread = spread(MatrixBasedChannelModel::AOD_INDEX);
+    row.aoaSpread = spread(MatrixBasedChannelModel::AOA_INDEX);
+    row.zodSpread = spread(MatrixBasedChannelModel::ZOD_INDEX);
+    row.zoaSpread = spread(MatrixBasedChannelModel::ZOA_INDEX);
     return row;
 }
 
@@ -504,7 +540,8 @@ main(int argc, char* argv[])
     std::ofstream out(output);
     NS_ABORT_MSG_IF(!out.is_open(), "Could not open " << output);
     out << "model,cond,site,terminal,DS_ns,K,ASD,ASA,ZSD,ZSA,nCluster,dominant,rmsDelay_ns,"
-           "meanXpr,dist2D_m,elemPow_dB,bfGain_dB,rbSd_dB,rbRange_dB,termX_m,termY_m,termZ_m\n";
+           "meanXpr,dist2D_m,elemPow_dB,bfGain_dB,rbSd_dB,rbRange_dB,termX_m,termY_m,termZ_m,"
+           "aodSpread_deg,aoaSpread_deg,zodSpread_deg,zoaSpread_deg\n";
 
     // One evaluation of a link is what registers it with the channel model, and
     // a model that generates on a device only has it from the following batch.
@@ -673,7 +710,8 @@ main(int argc, char* argv[])
                            channel->GetChannel(siteMob[s], termMob[u], siteAnt[s], termAnt[u]))
                     << ',' << 10.0 * std::log10(gain) << ',' << rbSd << ',' << hi - lo;
                 const Vector pos = termMob[u]->GetPosition();
-                out << ',' << pos.x << ',' << pos.y << ',' << pos.z << '\n';
+                out << ',' << pos.x << ',' << pos.y << ',' << pos.z << ',' << row.aodSpread << ','
+                    << row.aoaSpread << ',' << row.zodSpread << ',' << row.zoaSpread << '\n';
                 ++written;
             }
         }

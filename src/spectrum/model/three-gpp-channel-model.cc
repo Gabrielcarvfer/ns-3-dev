@@ -6026,7 +6026,8 @@ ThreeGppChannelModel::LogParamRow(const char* gen,
     static std::ofstream s_csv(s_path, std::ios::out | std::ios::trunc);
     static const bool s_header = [] {
         s_csv << "gen,cond,a,b,t,DS_ns,K,nCluster,concFrac,herf,dsRms_ns,aodStd,aoaStd,zodStd,"
-                 "zoaStd,meanXpr,ASD,ASA,ZSD,ZSA,p0,psum,tau1_ns,tauMax_ns,d2D,d3D,hTx,hRx\n";
+                 "zoaStd,meanXpr,ASD,ASA,ZSD,ZSA,p0,psum,tau1_ns,tauMax_ns,d2D,d3D,hTx,hRx,"
+                 "aodPw,aoaPw,zodPw,zoaPw\n";
         return true;
     }();
     (void)s_header;
@@ -6107,6 +6108,28 @@ ThreeGppChannelModel::LogParamRow(const char* gen,
     auto st = [&](uint8_t i) {
         return (p->m_angle.size() > i && !p->m_angle[i].empty()) ? angStd(p->m_angle[i]) : -1.0;
     };
+    // Circular angular spread of TR 38.901 Annex A.1 over the N clusters, each
+    // weighted by its power, so that weak clusters barely move it.
+    auto pwSpread = [&](uint8_t i) {
+        if (p->m_angle.size() <= i || sp <= 0)
+        {
+            return -1.0;
+        }
+        const size_t count = std::min(pw.size(), p->m_angle[i].size());
+        std::complex<double> acc{0.0, 0.0};
+        double total = 0;
+        for (size_t c = 0; c < count; ++c)
+        {
+            acc += pw[c] * std::polar(1.0, DegreesToRadians(p->m_angle[i][c]));
+            total += pw[c];
+        }
+        if (total <= 0)
+        {
+            return -1.0;
+        }
+        const double r = std::min(1.0, std::abs(acc) / total);
+        return RadiansToDegrees(std::sqrt(-2.0 * std::log(std::max(r, 1e-300))));
+    };
     const bool los = cond && cond->IsLos();
     const bool o2i = cond && cond->GetO2iCondition() == ChannelCondition::O2I;
     s_csv << gen << ',' << (los ? 'L' : 'N') << (o2i ? "i" : "") << ',' << nodeA << ',' << nodeB
@@ -6121,7 +6144,8 @@ ThreeGppChannelModel::LogParamRow(const char* gen,
           // Geometry that feeds mu_lgZSD, the one large-scale parameter whose
           // mean depends on the link rather than on the scenario alone.
           << p->m_dis2D << ',' << p->m_dis3D << ',' << p->m_lastPositionFirst.z << ','
-          << p->m_lastPositionSecond.z << '\n';
+          << p->m_lastPositionSecond.z << ',' << pwSpread(AOD_INDEX) << ',' << pwSpread(AOA_INDEX)
+          << ',' << pwSpread(ZOD_INDEX) << ',' << pwSpread(ZOA_INDEX) << '\n';
 }
 
 void
