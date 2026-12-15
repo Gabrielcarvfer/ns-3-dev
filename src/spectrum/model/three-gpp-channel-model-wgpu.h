@@ -431,6 +431,8 @@ static_assert(sizeof(DriftEntryGpu) == 336, "DriftEntryGpu must match the WGSL s
 constexpr uint32_t kSlotDead = 0xFFFFFFFFu;
 /// Marks a site without a correlated random field (WGSL CRN_NONE).
 constexpr uint32_t kCrnNone = 0xFFFFFFFFu;
+/// Marks a slot without a host shadow fading variate (WGSL NO_SF_VARIATE).
+constexpr float kNoSfVariate = 1e30f;
 
 /**
  * One entry of the link table (WGSL SlotDesc). The large-scale, cluster and
@@ -445,7 +447,10 @@ struct SlotDescGpu
     uint32_t crn{kCrnNone};   //!< random-field index of the site, kCrnNone to hash per link
     uint32_t seed{0};         //!< per-link seed of the hashed large-scale draws
     float txLoc[4]{};         //!< transmitter position; used when txLoc[3] > 0.5 (wraparound)
-    float vTx[4]{};           //!< transmitter velocity (m/s); zero for a base station
+    /// Transmitter velocity (m/s) in [0..2], zero for a base station; [3] holds
+    /// the variate of the shadow fading applied to the link (see
+    /// ThreeGppChannelModel::GetAppliedShadowingVariate), kNoSfVariate if none
+    float vTx[4]{0.0f, 0.0f, 0.0f, kNoSfVariate};
 };
 
 static_assert(sizeof(SlotDescGpu) == 48, "SlotDescGpu must match the WGSL stride");
@@ -464,6 +469,7 @@ using ns3::slswgpu::ClusterParamsGpu;
 using ns3::slswgpu::CmnLinkParamsGPU;
 using ns3::slswgpu::DriftEntryGpu;
 using ns3::slswgpu::kCrnNone;
+using ns3::slswgpu::kNoSfVariate;
 using ns3::slswgpu::kSlotDead;
 using ns3::slswgpu::LinkParams;
 using ns3::slswgpu::LinkParamsHdf5;

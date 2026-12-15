@@ -137,6 +137,8 @@ struct SlotDesc {
 }
 const SLOT_DEAD : u32 = 0xFFFFFFFFu;
 const CRN_NONE  : u32 = 0xFFFFFFFFu;
+// SlotDesc.vTx.w of a slot without a host shadow fading variate (kNoSfVariate).
+const NO_SF_VARIATE : f32 = 1e30;
 
 fn slot_hash(x: u32) -> u32 {
     var h = x * 747796405u + 2891336453u;
@@ -726,6 +728,15 @@ fn cal_link_param_kernel(
             ucv[ZSD_IDX] = lsp_at_loc_nlos(s7+4u, ux, uy, 0u, nx, ny);
             ucv[ZSA_IDX] = lsp_at_loc_nlos(s7+5u, ux, uy, 0u, nx, ny);
             ucv[D_T_IDX] = lsp_at_loc_nlos(s7+6u, ux, uy, 0u, nx, ny);   // delta_tau CRN (NLOS col 6)
+        }
+
+        // With inter-UE spatial consistency the host supplies the variate of
+        // the shadow fading the propagation loss model applies: as row 0 of
+        // every sqrtCorrMat is (1, 0, ...), the other LSPs then carry their
+        // Table 7.5-6 correlation with the shadowing actually applied.
+        if link_idx < arrayLength(&slot_desc) {
+            let sf_var = slot_desc[link_idx].vTx.w;
+            if abs(sf_var) < 0.5 * NO_SF_VARIATE { ucv[SF_IDX] = sf_var; }
         }
 
         // Cholesky multiply: corr_px = sqrtCorrMat * uncorr  (lower-triangular)

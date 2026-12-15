@@ -2900,6 +2900,31 @@ ThreeGppChannelModel::ScUniform01(uint32_t varId) const
     return std::clamp(u, 1e-12, 1.0 - 1e-12);
 }
 
+double
+ThreeGppChannelModel::GetAppliedShadowingVariate(Ptr<const ChannelCondition> channelCondition,
+                                                 Ptr<const MobilityModel> siteMob,
+                                                 Ptr<const MobilityModel> termMob) const
+{
+    std::array<double, 7> corrLos;
+    std::array<double, 7> corrNlos;
+    std::array<double, 7> corrO2i;
+    GetLspCorrelationDistances(corrLos, corrNlos, corrO2i);
+    const bool isO2i = channelCondition->GetO2iCondition() == ChannelCondition::O2I;
+    const bool isLos = channelCondition->GetLosCondition() == ChannelCondition::LOS;
+    const uint8_t condSlot = isO2i ? 2 : (isLos ? 0 : 1);
+    const auto& corrDist = isO2i ? corrO2i : (isLos ? corrLos : corrNlos);
+    // ThreeGppPropagationLossModel samples the same field with the same Table
+    // 7.5-6 correlation distance. It subtracts its shadowing value from the
+    // received power, whereas the SF of the LSP vector is a received power
+    // gain, hence the sign change.
+    return -ThreeGppPropagationLossModel::SampleSpatiallyCorrelatedNormal(
+        m_channelConditionModel->GetSiteFieldKey(siteMob),
+        condSlot,
+        m_channelConditionModel->GetSpatialConsistencyRegion(termMob, channelCondition),
+        termMob->GetPosition(),
+        corrDist[0]);
+}
+
 ThreeGppChannelModel::LargeScaleParameters
 ThreeGppChannelModel::GenerateLSPs(Ptr<const ChannelCondition> channelCondition,
                                    Ptr<const ParamsTable> table3gpp,
@@ -2941,20 +2966,10 @@ ThreeGppChannelModel::GenerateLSPs(Ptr<const ChannelCondition> channelCondition,
         // UTs on different floors have independent fields (TR 38.901 Sec. 7.5 Step 4)
         const uint32_t region =
             m_channelConditionModel->GetSpatialConsistencyRegion(termMob, channelCondition);
-        // The SF variate is the one of the shadow fading applied by
-        // ThreeGppPropagationLossModel, which samples the same field with the
-        // same Table 7.5-6 correlation distance. As the first row of every
-        // m_sqrtC is (1, 0, ..., 0), the other LSPs then hold their Table 7.5-6
-        // cross-correlations with the shadow fading actually applied. The SF of
-        // the LSP vector is a received power gain, whereas the propagation loss
-        // model subtracts its shadowing value from the received power, hence the
-        // sign change.
-        lspIndepRandomVar[0] =
-            -ThreeGppPropagationLossModel::SampleSpatiallyCorrelatedNormal(siteNodeId,
-                                                                           condSlot,
-                                                                           region,
-                                                                           termPos,
-                                                                           corrDist[0]);
+        // As the first row of every m_sqrtC is (1, 0, ..., 0), the other LSPs
+        // hold their Table 7.5-6 cross-correlations with the shadow fading
+        // actually applied.
+        lspIndepRandomVar[0] = GetAppliedShadowingVariate(channelCondition, siteMob, termMob);
         for (uint8_t paramId = 1; paramId < numLsps; paramId++)
         {
             // The K-factor belongs to the LOS path, so its variate always comes

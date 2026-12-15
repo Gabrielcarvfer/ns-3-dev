@@ -4976,7 +4976,24 @@ ThreeGppChannelModelWgpuMezzanine::AssignSparseSlots(RefreshWorkspace& ws,
             sd.vTx[1] = static_cast<float>(v.y);
             sd.vTx[2] = static_cast<float>(v.z);
         }
+        else
+        {
+            sd.vTx[3] = AppliedShadowingVariate(ctx.condition, ctx.sMob, ctx.uMob);
+        }
     }
+}
+
+float
+ThreeGppChannelModelWgpuMezzanine::AppliedShadowingVariate(Ptr<const ChannelCondition> condition,
+                                                           Ptr<const MobilityModel> siteMob,
+                                                           Ptr<const MobilityModel> termMob) const
+{
+    if (!m_channelConditionModel->IsInterUeSpatialConsistencyEnabled() || !condition || !siteMob ||
+        !termMob)
+    {
+        return kNoSfVariate;
+    }
+    return static_cast<float>(GetAppliedShadowingVariate(condition, siteMob, termMob));
 }
 
 bool
@@ -5327,10 +5344,10 @@ ThreeGppChannelModelWgpuMezzanine::RunLspPipeline(RefreshWorkspace& ws)
             gpu->uploadLosOverride(losInd);
         }
         // The link table. The dense grid needs one only for per-link
-        // transmitter positions: only links whose transmitter was wrapped carry
-        // one, and when no link is wrapped nothing is uploaded and the kernel
-        // keeps using the cell's own position, so a scenario without wraparound
-        // is unaffected.
+        // transmitter positions and, with inter-UE spatial consistency, for
+        // the shadow fading variate of each link; otherwise nothing is
+        // uploaded and the kernel keeps using the cell's own position and its
+        // own SF field.
         if (ws.sparse)
         {
             gpu->setSlotTable(ws.slots, true);
@@ -5340,7 +5357,8 @@ ThreeGppChannelModelWgpuMezzanine::RunLspPipeline(RefreshWorkspace& ws)
             std::vector<SlotDescGpu> table;
             for (const auto& ctx : runtimeLinks)
             {
-                if (!ctx.sLocPerLinkValid)
+                const float sf = AppliedShadowingVariate(ctx.condition, ctx.sMob, ctx.uMob);
+                if (!ctx.sLocPerLinkValid && sf == kNoSfVariate)
                 {
                     continue;
                 }
@@ -5349,10 +5367,14 @@ ThreeGppChannelModelWgpuMezzanine::RunLspPipeline(RefreshWorkspace& ws)
                     table.resize(ws.nSlots);
                 }
                 SlotDescGpu& sd = table.at(ctx.lspReadIdx);
-                sd.txLoc[0] = static_cast<float>(ctx.sLocPerLink.x);
-                sd.txLoc[1] = static_cast<float>(ctx.sLocPerLink.y);
-                sd.txLoc[2] = static_cast<float>(ctx.sLocPerLink.z);
-                sd.txLoc[3] = 1.0f;
+                sd.vTx[3] = sf;
+                if (ctx.sLocPerLinkValid)
+                {
+                    sd.txLoc[0] = static_cast<float>(ctx.sLocPerLink.x);
+                    sd.txLoc[1] = static_cast<float>(ctx.sLocPerLink.y);
+                    sd.txLoc[2] = static_cast<float>(ctx.sLocPerLink.z);
+                    sd.txLoc[3] = 1.0f;
+                }
             }
             gpu->setSlotTable(table, false);
         }

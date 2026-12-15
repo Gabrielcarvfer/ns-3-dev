@@ -164,7 +164,6 @@ class ThreeGppChannelModel : public MatrixBasedChannelModel
     {
     }
 
-
     /**
      * @brief Assign a fixed random variable stream number to the random variables
      * used by this model.
@@ -361,7 +360,6 @@ class ThreeGppChannelModel : public MatrixBasedChannelModel
      * @param channelCondition the channel condition
      * @return the parameters table
      */
-
 
     virtual Ptr<const ParamsTable> GetThreeGppTable(
         Ptr<const MobilityModel> aMob,
@@ -597,6 +595,25 @@ class ThreeGppChannelModel : public MatrixBasedChannelModel
                                            uint32_t varId,
                                            const Vector& position,
                                            double corrDist) const;
+
+    /**
+     * @brief Standard normal variate of the shadow fading of a link under
+     *        inter-UE spatial consistency, as the SF entry of its large-scale
+     *        parameter vector.
+     *
+     * It is the variate of the shadowing that ThreeGppPropagationLossModel
+     * applies to the link, with the sign of a received power gain, so that the
+     * other large-scale parameters, correlated with it through Table 7.5-6, are
+     * correlated with the shadowing actually applied.
+     *
+     * @param channelCondition The channel condition of the link.
+     * @param siteMob The mobility model of the site endpoint.
+     * @param termMob The mobility model of the terminal endpoint.
+     * @return The SF variate, N(0,1) distributed.
+     */
+    double GetAppliedShadowingVariate(Ptr<const ChannelCondition> channelCondition,
+                                      Ptr<const MobilityModel> siteMob,
+                                      Ptr<const MobilityModel> termMob) const;
 
     /**
      * @brief Correlation distance of the cluster and ray specific random
@@ -1444,8 +1461,6 @@ class ThreeGppChannelModel : public MatrixBasedChannelModel
                                              Ptr<const ParamsTable> table3gpp,
                                              Ptr<const MobilityModel> siteMob,
                                              Ptr<const MobilityModel> termMob) const;
-
-
 
     /**
      * map containing the channel realizations per a pair of

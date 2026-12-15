@@ -868,6 +868,20 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     bool RunStaticFastPaths(RefreshWorkspace& ws);
 
     /**
+     * Shadow fading variate of a link for the device large-scale parameters,
+     * see ThreeGppChannelModel::GetAppliedShadowingVariate.
+     *
+     * @param condition The channel condition of the link.
+     * @param siteMob The mobility model of the site endpoint.
+     * @param termMob The mobility model of the terminal endpoint.
+     * @return The variate, or kNoSfVariate without inter-UE spatial consistency,
+     *         when the device draws it from its own field.
+     */
+    float AppliedShadowingVariate(Ptr<const ChannelCondition> condition,
+                                  Ptr<const MobilityModel> siteMob,
+                                  Ptr<const MobilityModel> termMob) const;
+
+    /**
      * Stage 3: LSP pipeline (CRN generation + calLinkParam dispatch).
      *
      * Uploads cell/UT params and the scenario-correct TR 38.901
