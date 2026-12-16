@@ -66,6 +66,17 @@ using namespace ns3;
 
 NS_LOG_COMPONENT_DEFINE("ThreeGppChannelCalibrationExample");
 
+/**
+ * Gives the calibration output access to the shadow fading variate of a link,
+ * the one the propagation loss model applies and the SF entry of the
+ * large-scale parameter vector under inter-UE spatial consistency.
+ */
+class SfProbe : public ThreeGppChannelModel
+{
+  public:
+    using ThreeGppChannelModel::GetAppliedShadowingVariate;
+};
+
 /// Statistics of one channel realization, as written to one row of the output.
 struct LinkRow
 {
@@ -410,6 +421,15 @@ main(int argc, char* argv[])
         "LinkO2iConditionToAntennaHeight",
         BooleanValue(true));
     spectrumLoss->SetChannelModelAttribute("ChannelConditionModel", PointerValue(conditionModel));
+    // sfVar: with inter-UE spatial consistency the SF entry of the large-scale
+    // parameter vector is the shadowing the propagation loss model applies, so
+    // the correlation of the other parameters with it can be checked against
+    // Table 7.5-6. Without it the shadowing is drawn independently and the
+    // column is nan.
+    Ptr<SfProbe> sfProbe = CreateObject<SfProbe>();
+    sfProbe->SetAttribute("Frequency", DoubleValue(frequency));
+    sfProbe->SetAttribute("Scenario", StringValue(scenario));
+    sfProbe->SetAttribute("ChannelConditionModel", PointerValue(conditionModel));
     // Fixed streams: the models of different generators construct a different
     // number of random variables, so automatic stream numbers would give each
     // generator other terminal positions and other condition draws, and the
@@ -541,7 +561,7 @@ main(int argc, char* argv[])
     NS_ABORT_MSG_IF(!out.is_open(), "Could not open " << output);
     out << "model,cond,site,terminal,DS_ns,K,ASD,ASA,ZSD,ZSA,nCluster,dominant,rmsDelay_ns,"
            "meanXpr,dist2D_m,elemPow_dB,bfGain_dB,rbSd_dB,rbRange_dB,termX_m,termY_m,termZ_m,"
-           "aodSpread_deg,aoaSpread_deg,zodSpread_deg,zoaSpread_deg\n";
+           "aodSpread_deg,aoaSpread_deg,zodSpread_deg,zoaSpread_deg,sfVar\n";
 
     // One evaluation of a link is what registers it with the channel model, and
     // a model that generates on a device only has it from the following batch.
@@ -711,7 +731,19 @@ main(int argc, char* argv[])
                     << ',' << 10.0 * std::log10(gain) << ',' << rbSd << ',' << hi - lo;
                 const Vector pos = termMob[u]->GetPosition();
                 out << ',' << pos.x << ',' << pos.y << ',' << pos.z << ',' << row.aodSpread << ','
-                    << row.aoaSpread << ',' << row.zodSpread << ',' << row.zoaSpread << '\n';
+                    << row.aoaSpread << ',' << row.zodSpread << ',' << row.zoaSpread << ',';
+                if (conditionModel->IsInterUeSpatialConsistencyEnabled())
+                {
+                    out << sfProbe->GetAppliedShadowingVariate(
+                        conditionModel->GetChannelCondition(siteMob[s], termMob[u]),
+                        siteMob[s],
+                        termMob[u]);
+                }
+                else
+                {
+                    out << "nan";
+                }
+                out << '\n';
                 ++written;
             }
         }
