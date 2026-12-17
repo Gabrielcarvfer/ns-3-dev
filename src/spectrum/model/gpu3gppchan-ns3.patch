@@ -1,0 +1,2641 @@
+From 59955944cd188eee52c45b7b71e8891dffbc9f79 Mon Sep 17 00:00:00 2001
+From: Gabriel Ferreira <gabrielcarvfer@gmail.com>
+Date: Thu, 17 Dec 2026 16:06:28 +0100
+Subject: [PATCH 1/5] gpu3GPPChan: Place the site of each link explicitly for
+ wraparound
+
+ns-3 5G-LENA uses gpu3GPPChan as the generation stage of its system-level TR 38.901 channel, and its hexagonal layouts can use wraparound: the layout is replicated around itself, and each terminal is served and interfered by the closest copy of every site. That copy differs from link to link, so a single position per site cannot give the right distance, angles, LOS probability and pathloss for every link at the layout edge.
+
+setLinkSiteLocations() takes one (x, y) site position per site-UT link, in link order, and the large-scale and cluster geometry of the next regeneration uses it instead of the cell position. Positions equal to the current ones leave the realization untouched; a null pointer with zero links clears the override. Without the override nothing changes.
+---
+ testBenches/gpu3GPPChan/src/gpu3gppchan.cpp   |  8 +++
+ .../gpu3GPPChan/src/gpu3gppchanApi.hpp        | 23 +++++++++
+ .../gpu3GPPChan/src/sls_chan_src/sls_chan.cu  |  5 ++
+ .../gpu3GPPChan/src/sls_chan_src/sls_chan.cuh | 42 ++++++++++++++++
+ .../src/sls_chan_src/sls_chan_large_scale.cu  | 12 ++++-
+ .../sls_chan_src/sls_chan_large_scale_GPU.cu  | 50 +++++++++++++++++--
+ 6 files changed, 133 insertions(+), 7 deletions(-)
+
+diff --git a/testBenches/gpu3GPPChan/src/gpu3gppchan.cpp b/testBenches/gpu3GPPChan/src/gpu3gppchan.cpp
+index f6bc713..4513f06 100644
+--- a/testBenches/gpu3GPPChan/src/gpu3gppchan.cpp
++++ b/testBenches/gpu3GPPChan/src/gpu3gppchan.cpp
+@@ -658,6 +658,14 @@ setStatisChanModelLosOverride(StatisChanModelFloat* model,
+     return model != nullptr && model->setLosOverride(losInd, nLinks);
+ }
+ 
++bool
++setStatisChanModelLinkSiteLocations(StatisChanModelFloat* model,
++                                    const float* siteXy,
++                                    size_t nLinks)
++{
++    return model != nullptr && model->setLinkSiteLocations(siteXy, nLinks);
++}
++
+ const LinkParams*
+ getStatisChanModelLinkParamsHost(const StatisChanModelFloat* model) noexcept
+ {
+diff --git a/testBenches/gpu3GPPChan/src/gpu3gppchanApi.hpp b/testBenches/gpu3GPPChan/src/gpu3gppchanApi.hpp
+index 1a581f6..53c9e9a 100644
+--- a/testBenches/gpu3GPPChan/src/gpu3gppchanApi.hpp
++++ b/testBenches/gpu3GPPChan/src/gpu3gppchanApi.hpp
+@@ -184,6 +184,17 @@ public:
+     [[nodiscard]] bool setLosOverride(const uint8_t* losInd, size_t nLinks) {
+         return m_sls_chan && m_sls_chan->setLosOverride(losInd, nLinks);
+     }
++    /**
++     * Override the site position (x, y) per site-UT link (wraparound).
++     *
++     * @param[in] siteXy Two floats per link, site-major. A null pointer with
++     *     zero links clears the override.
++     * @param[in] nLinks Number of links.
++     * @return `true` when accepted or cleared; otherwise `false`.
++     */
++    [[nodiscard]] bool setLinkSiteLocations(const float* siteXy, size_t nLinks) {
++        return m_sls_chan && m_sls_chan->setLinkSiteLocations(siteXy, nLinks);
++    }
+     /** @brief CFR on PRBG for cellIdx (nullptr if run_mode does not include PRBG) */
+     [[nodiscard]] Tcomplex* getFreqChanPrbg(uint32_t cellIdx = 0) {
+         return m_sls_chan ? m_sls_chan->getFreqChanPrbg(cellIdx) : nullptr;
+@@ -317,6 +328,18 @@ void destroyStatisChanModelFloat(StatisChanModelFloat* model) noexcept;
+ [[nodiscard]] bool setStatisChanModelLosOverride(
+     StatisChanModelFloat* model, const uint8_t* losInd, size_t nLinks);
+ 
++/**
++ * Override the site position (x, y) per site-UT link, for a wraparound layout.
++ *
++ * @param[in,out] model Channel-model instance.
++ * @param[in] siteXy Two floats per link, site-major. A null pointer with zero
++ *     links clears the override.
++ * @param[in] nLinks Number of links.
++ * @return `true` when accepted or cleared; otherwise `false`.
++ */
++[[nodiscard]] bool setStatisChanModelLinkSiteLocations(
++    StatisChanModelFloat* model, const float* siteXy, size_t nLinks);
++
+ /**
+  * Return host-side per-link large-scale parameters.
+  *
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
+index cb3c179..4b2d992 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
+@@ -2430,6 +2430,10 @@ slsChan<Tscalar, Tcomplex>::~slsChan()
+             CHECK_CURESULT_NOEXCEPT(cuMemFree(
+                 reinterpret_cast<CUdeviceptr>(m_d_losOverride)));
+         }
++        if (m_d_linkSiteXy) {
++            CHECK_CURESULT_NOEXCEPT(cuMemFree(
++                reinterpret_cast<CUdeviceptr>(m_d_linkSiteXy)));
++        }
+         if (m_d_antPanelConfigs) cudaFree(m_d_antPanelConfigs);
+         if (m_d_activeLinkParams) cudaFree(m_d_activeLinkParams);
+         // Clean up CRN arrays
+@@ -2535,6 +2539,7 @@ void slsChan<Tscalar, Tcomplex>::allocateStaticGpuMem()
+         m_d_linkParams = nullptr;
+         m_d_clusterParams = nullptr;
+         m_d_losOverride = nullptr;
++        m_d_linkSiteXy = nullptr;
+         m_d_antPanelConfigs = nullptr;
+         m_d_activeLinkParams = nullptr;
+         m_d_crnLos = nullptr;
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
+index ad0da4e..d5eacf9 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
+@@ -457,6 +457,42 @@ public:
+         return true;
+     }
+ 
++    /**
++     * Override the site position (x, y) per site-UT link for the geometry of
++     * the next regeneration: under wraparound a terminal sees one of the
++     * site's wrapped copies, which differs from link to link. Two floats per
++     * link, in link order (site-major). A null pointer with zero links clears
++     * the override. Positions equal to the current ones leave the realization
++     * untouched.
++     */
++    [[nodiscard]] bool setLinkSiteLocations(const float* siteXy, size_t nLinks) {
++        if (siteXy == nullptr && nLinks == 0) {
++            if (!m_linkSiteXy.empty()) {
++                m_linkSiteXy.clear();
++                m_linkSiteXyDirty = false;
++                m_updateAllLSPs = true;
++                m_updatePLAndPenetrationLoss = true;
++            }
++            return true;
++        }
++        if (siteXy == nullptr || nLinks != m_linkParams.size()) {
++            std::fprintf(stderr,
++                         "setLinkSiteLocations: nLinks=%zu does not match nSite*nUT=%zu -- "
++                         "override ignored\n",
++                         nLinks, m_linkParams.size());
++            return false;
++        }
++        if (m_linkSiteXy.size() == 2 * nLinks &&
++            std::equal(siteXy, siteXy + 2 * nLinks, m_linkSiteXy.begin())) {
++            return true;
++        }
++        m_linkSiteXy.assign(siteXy, siteXy + 2 * nLinks);
++        m_linkSiteXyDirty = true;
++        m_updateAllLSPs = true;
++        m_updatePLAndPenetrationLoss = true;
++        return true;
++    }
++
+     /** Remove a previously configured LOS override. */
+     void clearLosOverride() {
+         const bool hadOverride = !m_losOverride.empty();
+@@ -1206,6 +1242,12 @@ private:
+     size_t m_losOverrideCapacity{};
+     bool m_losOverrideDirty{};
+ 
++    // Per-link site position (x, y) for wraparound; empty when unused.
++    std::vector<float> m_linkSiteXy;
++    float* m_d_linkSiteXy{};
++    size_t m_linkSiteXyCapacity{};
++    bool m_linkSiteXyDirty{};
++
+     // Additional pointers for small-scale functions
+     AntPanelConfig* m_d_antPanelConfigs;
+     activeLink<Tcomplex>* m_d_activeLinkParams;
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale.cu
+index f72769a..1703228 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale.cu
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale.cu
+@@ -1397,9 +1397,17 @@ void slsChan<Tscalar, Tcomplex>::calLinkParam()
+         for(uint16_t ueIdx = 0; ueIdx < m_topology.nUT; ueIdx++) {
+             uint32_t linkIdx = siteIdx * m_topology.nUT + ueIdx;
+             
++            // The site's first sector stands for the co-sited link; under
++            // wraparound at the wrapped copy this terminal sees.
++            CellParam site = m_topology.cellParams[siteIdx * m_topology.n_sector_per_site];
++            if (m_linkSiteXy.size() == 2 * m_linkParams.size()) {
++                site.loc.x = m_linkSiteXy[2 * linkIdx];
++                site.loc.y = m_linkSiteXy[2 * linkIdx + 1];
++            }
++
+             // Calculate distances using the site's first sector (sector 0) for co-sited calculation
+             float d_2d, d_3d, d_2d_in, d_2d_out, d_3d_in, d_3d_out;
+-            calDist(m_topology.cellParams[siteIdx * m_topology.n_sector_per_site], m_topology.utParams[ueIdx], 
++            calDist(site, m_topology.utParams[ueIdx], 
+                    d_2d, d_3d, d_2d_in, d_2d_out, d_3d_in, d_3d_out);
+ 
+             // Store distances in link parameters
+@@ -1412,7 +1420,7 @@ void slsChan<Tscalar, Tcomplex>::calLinkParam()
+ 
+             // Calculate LOS angles
+             float phi_los_aod, phi_los_aoa, theta_los_zod, theta_los_zoa;
+-            calLosAngle(m_topology.cellParams[siteIdx * m_topology.n_sector_per_site], m_topology.utParams[ueIdx], d_3d,
++            calLosAngle(site, m_topology.utParams[ueIdx], d_3d,
+                        phi_los_aod, phi_los_aoa, theta_los_zod, theta_los_zoa);
+ 
+             // Store LOS angles in link parameters
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu
+index 902933d..8c0ba3f 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu
+@@ -83,7 +83,8 @@ __global__ void calLinkParamKernel(
+     bool updateAllLSPs,
+     bool updateLosState,
+     curandState* curandStates,
+-    const uint8_t* losOverride
++    const uint8_t* losOverride,
++    const float* linkSiteXy
+ )
+ {
+     // Calculate thread index for site-UT pairs (co-sited sectors share link parameters)
+@@ -93,9 +94,17 @@ __global__ void calLinkParamKernel(
+ 
+     if (ueIdx >= nUT) return;
+ 
++    // The site's first sector (sector 0) stands for the co-sited link; under
++    // wraparound at the wrapped copy this terminal sees.
++    CellParam site = cellParams[siteIdx * nSectorPerSite];
++    if (linkSiteXy != nullptr) {
++        site.loc.x = linkSiteXy[2 * linkIdx];
++        site.loc.y = linkSiteXy[2 * linkIdx + 1];
++    }
++
+     // Calculate distances using the site's first sector (sector 0) for co-sited calculation
+     float d_2d, d_3d, d_2d_in, d_2d_out, d_3d_in, d_3d_out;
+-    calDistGPU(cellParams[siteIdx * nSectorPerSite], utParams[ueIdx], 
++    calDistGPU(site, utParams[ueIdx], 
+                d_2d, d_3d, d_2d_in, d_2d_out, d_3d_in, d_3d_out);
+ 
+     // Store distances in link parameters
+@@ -108,7 +117,7 @@ __global__ void calLinkParamKernel(
+ 
+     // Calculate LOS angles
+     float phi_los_aod, phi_los_aoa, theta_los_zod, theta_los_zoa;
+-    calLosAngleGPU(cellParams[siteIdx * nSectorPerSite], utParams[ueIdx], d_3d,
++    calLosAngleGPU(site, utParams[ueIdx], d_3d,
+                    phi_los_aod, phi_los_aoa, theta_los_zod, theta_los_zoa);
+ 
+     // Store LOS angles in link parameters
+@@ -145,7 +154,7 @@ __global__ void calLinkParamKernel(
+     // Calculate path loss (always needed for mode 1 and 2)
+     // For aerial UEs, use 3GPP TR 36.777 Table B-2 path loss models
+     if (updatePLAndPenetrationLoss || updateAllLSPs) {
+-        float pl = calPLGPU(cellParams[siteIdx * nSectorPerSite], utParams[ueIdx], sysConfig->scenario,
++        float pl = calPLGPU(site, utParams[ueIdx], sysConfig->scenario,
+                             simConfig->center_freq_hz / 1e9, linkParams[linkIdx].losInd,
+                             sysConfig->optional_pl_ind != 0, &localState,
+                             &linkParams[linkIdx].h_e, is_aerial);
+@@ -1199,13 +1208,44 @@ void slsChan<Tscalar, Tcomplex>::calLinkParamGPU()
+     const uint8_t* deviceLosOverride =
+         m_losOverride.empty() ? nullptr : m_d_losOverride;
+ 
++    // Per-link site positions (wraparound): same lifecycle as the LOS override.
++    if (!m_linkSiteXy.empty() && m_linkSiteXy.size() != 2 * m_linkParams.size()) {
++        std::fprintf(stderr,
++                     "link site positions have %zu entries but the active link list has %zu; "
++                     "disabling them\n",
++                     m_linkSiteXy.size() / 2, m_linkParams.size());
++        m_linkSiteXy.clear();
++        m_linkSiteXyDirty = false;
++    }
++    if (m_linkSiteXyDirty) {
++        if (!m_linkSiteXy.empty()) {
++            if (m_d_linkSiteXy == nullptr || m_linkSiteXyCapacity != m_linkParams.size()) {
++                if (m_d_linkSiteXy != nullptr) {
++                    CHECK_CURESULT(cuMemFree(reinterpret_cast<CUdeviceptr>(m_d_linkSiteXy)));
++                    m_d_linkSiteXy = nullptr;
++                    m_linkSiteXyCapacity = 0;
++                }
++                CUdeviceptr allocation{};
++                CHECK_CURESULT(cuMemAlloc(&allocation, m_linkSiteXy.size() * sizeof(float)));
++                m_d_linkSiteXy = reinterpret_cast<float*>(allocation);
++                m_linkSiteXyCapacity = m_linkParams.size();
++            }
++            CHECK_CURESULT(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(m_d_linkSiteXy),
++                                             m_linkSiteXy.data(),
++                                             m_linkSiteXy.size() * sizeof(float),
++                                             m_strm));
++        }
++        m_linkSiteXyDirty = false;
++    }
++    const float* deviceLinkSiteXy = m_linkSiteXy.empty() ? nullptr : m_d_linkSiteXy;
++
+     void* kernelArgs[] = {
+         &m_d_cellParams, &m_d_utParams, &m_d_sysConfig, &m_d_simConfig,
+         &m_d_cmnLinkParams, &m_d_crnLos, &m_d_crnNlos, &m_d_crnO2i,
+         &m_maxX, &m_minX, &m_maxY, &m_minY,
+         &m_topology.nSite, &m_topology.nUT, &nSectorPerSite,
+         &m_d_linkParams, &m_updatePLAndPenetrationLoss, &m_updateAllLSPs,
+-        &m_updateLosState, &m_d_curandStates, &deviceLosOverride};
++        &m_updateLosState, &m_d_curandStates, &deviceLosOverride, &deviceLinkSiteXy};
+     CHECK_CURESULT(cuLaunchKernel(
+         m_calLinkParamFunction,
+         gridDim.x, gridDim.y, gridDim.z,
+-- 
+2.43.0
+
+
+From dcdc134b568c6667f97e7247eda3f37c47ae4f02 Mon Sep 17 00:00:00 2001
+From: Gabriel Ferreira <gabrielcarvfer@gmail.com>
+Date: Fri, 30 Oct 2026 15:54:21 +0100
+Subject: [PATCH 2/5] gpu3GPPChan: Share per-ray CIR terms across BS antennas
+ and separate the CRN filter
+
+In a system-level simulation the channel of every site-UT link is regenerated at every update period, so the generator's cost is paid many times per run, and both changes remove repeated work without changing the result beyond float summation order.
+
+CIR: generateCIRKernel runs one thread per BS antenna, and every thread recomputed the parts of each ray coefficient that do not depend on the BS antenna: the GCS to LCS rotations, the UT and BS field patterns, the UT array phases and the Doppler phasor, nCellAnt times per ray. These are now built once per block into per-cluster ray tables in shared memory, and each thread adds only its BS array phase, exp(j 2 pi r_tx . d_tx / lambda) of eq 7.5-22. Each thread also keeps a single [nUtAnt] tap slot, which is flushed into the sparse taps after each cluster, instead of an [nUtAnt][N_MAX_TAPS] slice, so the shared memory per thread no longer scales with the tap count and more BS-antenna threads fit in a block. The launch sizes the block from the same shared-memory budget as before, now net of the ray tables.
+
+CRN: the spatially correlated random grids are white noise filtered with h(x) h(y), h(k) = exp(-|k|/d). The filter is separable, but the convolution was done in 2D, with L^2 taps per output point (L = 6d + 1, so 520 thousand taps at d = 120 m). It now runs as a pass along x and a pass along y, 2L taps per point, through an intermediate row buffer. The grids are drawn for every site and every LSP when the model is created and at every reset, so at least once per simulation run.
+---
+ .../sls_chan_src/sls_chan_large_scale_GPU.cu  | 120 +++--
+ .../sls_chan_src/sls_chan_small_scale_GPU.cu  | 443 ++++++++++--------
+ 2 files changed, 320 insertions(+), 243 deletions(-)
+
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu
+index 8c0ba3f..375afcb 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu
+@@ -60,8 +60,13 @@ __device__ float getLspAtLocationGPU(float x, float y, float maxX, float minX, f
+ // Forward declarations for the two-stage CRN generation (noise fill, then convolution)
+ __global__ void fillCRNNoiseKernel(float* tempCRN, uint32_t totalPaddedElements,
+                                    curandState* curandStates, uint32_t maxCurandStates);
+-__global__ void convolveCRNKernel(
+-    const float* tempCRN, float* outputCRN,
++__global__ void convolveCRNRowsKernel(
++    const float* tempCRN, float* rowCRN,
++    float maxX, float minX, float maxY, float minY,
++    float correlationDist
++);
++__global__ void convolveCRNColsKernel(
++    const float* rowCRN, float* outputCRN,
+     float maxX, float minX, float maxY, float minY,
+     float correlationDist
+ );
+@@ -1487,6 +1492,11 @@ void slsChan<Tscalar, Tcomplex>::generateCRNGPU() {
+     CUdeviceptr tempCrnAllocation{};
+     CHECK_CURESULT(cuMemAlloc(&tempCrnAllocation, tempCrnSize * sizeof(float)));
+     float* d_tempCRN = reinterpret_cast<float*>(tempCrnAllocation);
++    // Row-pass output of the separable convolution (every padded row, final columns); the
++    // padded grid of the largest correlation distance bounds it
++    CUdeviceptr rowCrnAllocation{};
++    CHECK_CURESULT(cuMemAlloc(&rowCrnAllocation, tempCrnSize * sizeof(float)));
++    float* d_rowCRN = reinterpret_cast<float*>(rowCrnAllocation);
+     
+     // Use fixed thread configuration matching the curandState allocation
+     const int maxCrnBlocks = 128;  // Must match allocation in sls_chan.cu
+@@ -1557,11 +1567,14 @@ void slsChan<Tscalar, Tcomplex>::generateCRNGPU() {
+         o2iCrnGrids.size() * sizeof(float*)));
+ 
+     CUfunction fillCRNNoiseFunction;
+-    CUfunction convolveCRNFunction;
++    CUfunction convolveCRNRowsFunction;
++    CUfunction convolveCRNColsFunction;
+     CHECK_CUDAERROR(cudaGetFuncBySymbol(
+         &fillCRNNoiseFunction, reinterpret_cast<const void*>(fillCRNNoiseKernel)));
+     CHECK_CUDAERROR(cudaGetFuncBySymbol(
+-        &convolveCRNFunction, reinterpret_cast<const void*>(convolveCRNKernel)));
++        &convolveCRNRowsFunction, reinterpret_cast<const void*>(convolveCRNRowsKernel)));
++    CHECK_CUDAERROR(cudaGetFuncBySymbol(
++        &convolveCRNColsFunction, reinterpret_cast<const void*>(convolveCRNColsKernel)));
+     
+     // Two-stage launch per grid: fill the padded noise buffer, then convolve. Sequential
+     // launches on one stream give the device-wide ordering a block-local barrier cannot.
+@@ -1578,13 +1591,21 @@ void slsChan<Tscalar, Tcomplex>::generateCRNGPU() {
+             threadsPerBlockDim.x, threadsPerBlockDim.y, threadsPerBlockDim.z,
+             0, m_strm, fillArgs, nullptr));
+ 
+-        void* convolveArgs[] = {
+-            &d_tempCRN, &outputGrid, &m_maxX, &m_minX, &m_maxY, &m_minY, &corrDist};
++        void* rowArgs[] = {
++            &d_tempCRN, &d_rowCRN, &m_maxX, &m_minX, &m_maxY, &m_minY, &corrDist};
+         CHECK_CURESULT(cuLaunchKernel(
+-            convolveCRNFunction,
++            convolveCRNRowsFunction,
+             numBlocks.x, numBlocks.y, numBlocks.z,
+             threadsPerBlockDim.x, threadsPerBlockDim.y, threadsPerBlockDim.z,
+-            maxSharedMemSize, m_strm, convolveArgs, nullptr));
++            maxSharedMemSize, m_strm, rowArgs, nullptr));
++
++        void* colArgs[] = {
++            &d_rowCRN, &outputGrid, &m_maxX, &m_minX, &m_maxY, &m_minY, &corrDist};
++        CHECK_CURESULT(cuLaunchKernel(
++            convolveCRNColsFunction,
++            numBlocks.x, numBlocks.y, numBlocks.z,
++            threadsPerBlockDim.x, threadsPerBlockDim.y, threadsPerBlockDim.z,
++            maxSharedMemSize, m_strm, colArgs, nullptr));
+     };
+ 
+     // Generate LOS grids - one two-stage generation per site per LSP
+@@ -1626,6 +1647,7 @@ void slsChan<Tscalar, Tcomplex>::generateCRNGPU() {
+ 
+     // Free temp memory
+     CHECK_CURESULT(cuMemFree(reinterpret_cast<CUdeviceptr>(d_tempCRN)));
++    CHECK_CURESULT(cuMemFree(reinterpret_cast<CUdeviceptr>(d_rowCRN)));
+     
+ #ifdef SLS_DEBUG_
+     printf("DEBUG: Generated O2I grids with spatial correlation\n");
+@@ -1775,55 +1797,79 @@ __global__ void fillCRNNoiseKernel(float* tempCRN, uint32_t totalPaddedElements,
+ // Stage 2 of CRN generation: 2D separable exponential filter (7.4.4 / eq 7.4-5) applied to
+ // the pre-filled noise grid. Output layout matches getLspAtLocationGPU: element (ix, iy)
+ // lives at outputCRN[iy * finalNX + ix].
+-__global__ void convolveCRNKernel(
+-    const float* tempCRN, float* outputCRN,
++// Filter taps of the separable exponential CRN filter, written by thread 0 of each block
++__device__ void fillCRNFilter(float* h, float correlationDist, float D, uint32_t L)
++{
++    if (threadIdx.x == 0) {
++        if (correlationDist == 0.0f) {
++            h[0] = 1.0f;
++        } else {
++            for (uint32_t k = 0; k < L; k++) {
++                // NOTE: compute the offset in float; (k - (uint32_t)D) in unsigned arithmetic
++                // wraps for k < D and silently zeroed the left half of the filter
++                h[k] = expf(-fabsf((float)k - D) / correlationDist);
++            }
++        }
++    }
++    __syncthreads();
++}
++
++// The filter h(x) * h(y) is separable, so the "valid" 2D convolution runs as a pass along
++// x (every padded row, output columns only) and a pass along y: 2L taps per output point
++// instead of L^2. Layout of every grid: row = y, fast index = x.
++__global__ void convolveCRNRowsKernel(
++    const float* tempCRN, float* rowCRN,
+     float maxX, float minX, float maxY, float minY,
+     float correlationDist
+ ) {
+-    int tid = threadIdx.x;  // Local thread ID within block
+-
+-    // Grid dimensions (must match the host-side padded allocation for this correlationDist)
+     float D = 3.0f * correlationDist;
+     uint32_t paddedNX = (uint32_t)roundf(maxX - minX + 1.0f + 2.0f * D);
+     uint32_t paddedNY = (uint32_t)roundf(maxY - minY + 1.0f + 2.0f * D);
+     uint32_t L = (correlationDist == 0.0f) ? 1 : 2 * (uint32_t)D + 1;
+-
+-    // Filter coefficients in shared memory (one thread per block fills them)
+     extern __shared__ float dynamicShared[];
+     float* h = dynamicShared;
+-    if (tid == 0) {
+-        if (correlationDist == 0.0f) {
+-            h[0] = 1.0f;
+-        } else {
+-            for (uint32_t k = 0; k < L; k++) {
+-                // NOTE: compute the offset in float; (k - (uint32_t)D) in unsigned arithmetic
+-                // wraps for k < D and silently zeroed the left half of the filter
+-                h[k] = expf(-fabsf((float)k - D) / correlationDist);
+-            }
++    fillCRNFilter(h, correlationDist, D, L);
++
++    uint32_t finalNX = paddedNX - L + 1;
++    uint32_t totalElements = finalNX * paddedNY;
++    uint32_t totalThreads = gridDim.x * blockDim.x;
++    for (uint32_t linearIdx = blockIdx.x * blockDim.x + threadIdx.x; linearIdx < totalElements;
++         linearIdx += totalThreads) {
++        uint32_t ix = linearIdx % finalNX;
++        uint32_t y = linearIdx / finalNX;
++        const float* row = tempCRN + y * paddedNX + ix;
++        float sum = 0.0f;
++        for (uint32_t di = 0; di < L; di++) {
++            sum += h[di] * row[di];
+         }
++        rowCRN[linearIdx] = sum;
+     }
+-    __syncthreads();  // Ensure all threads have filter ready
++}
++
++__global__ void convolveCRNColsKernel(
++    const float* rowCRN, float* outputCRN,
++    float maxX, float minX, float maxY, float minY,
++    float correlationDist
++) {
++    float D = 3.0f * correlationDist;
++    uint32_t paddedNX = (uint32_t)roundf(maxX - minX + 1.0f + 2.0f * D);
++    uint32_t paddedNY = (uint32_t)roundf(maxY - minY + 1.0f + 2.0f * D);
++    uint32_t L = (correlationDist == 0.0f) ? 1 : 2 * (uint32_t)D + 1;
++    extern __shared__ float dynamicShared[];
++    float* h = dynamicShared;
++    fillCRNFilter(h, correlationDist, D, L);
+ 
+-    // Final output dimensions after "valid" convolution
+     uint32_t finalNX = paddedNX - L + 1;  // = maxX - minX + 1
+     uint32_t finalNY = paddedNY - L + 1;  // = maxY - minY + 1
+     uint32_t totalElements = finalNX * finalNY;
+     uint32_t totalThreads = gridDim.x * blockDim.x;
+-    uint32_t globalThreadId = blockIdx.x * blockDim.x + threadIdx.x;
+-
+-    // Grid-stride loop over output elements
+-    for (uint32_t linearIdx = globalThreadId; linearIdx < totalElements; linearIdx += totalThreads) {
++    for (uint32_t linearIdx = blockIdx.x * blockDim.x + threadIdx.x; linearIdx < totalElements;
++         linearIdx += totalThreads) {
+         uint32_t ix = linearIdx % finalNX;
+         uint32_t iy = linearIdx / finalNX;
+-
+         float sum = 0.0f;
+-        // Separable 2D filter h(x) * h(y); tempCRN uses the same (row = y, fast index = x) layout
+         for (uint32_t dj = 0; dj < L; dj++) {
+-            const float hj = h[dj];
+-            uint32_t rowBase = (iy + dj) * paddedNX + ix;
+-            for (uint32_t di = 0; di < L; di++) {
+-                sum += h[di] * hj * tempCRN[rowBase + di];
+-            }
++            sum += h[dj] * rowCRN[(iy + dj) * finalNX + ix];
+         }
+         outputCRN[linearIdx] = sum;
+     }
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_small_scale_GPU.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_small_scale_GPU.cu
+index 6c9a3a0..e6d8195 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_small_scale_GPU.cu
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_small_scale_GPU.cu
+@@ -29,6 +29,14 @@
+ #include <stdexcept>
+ #include <string>
+ 
++namespace
++{
++
++// BS polarizations held in the per-cluster ray table of generateCIRKernel
++constexpr uint32_t CIR_MAX_POL = 2;
++
++} // namespace
++
+ // Helper device function to wrap azimuth angle to [-180, 180] degrees
+ __device__ __forceinline__ float wrapAzimuthGPU(const float phi) {
+     float wrapped = fmodf(phi + 180.0f, 360.0f);
+@@ -710,8 +718,8 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
+                                   const CmnLinkParams* cmnLinkParams, const SimConfig* simConfig,
+                                   const AntPanelConfig* antPanelConfigs, const SystemLevelConfig* sysConfig,
+                                   uint32_t nActiveLinks, float refTime, curandState* curandStates) {
+-    // Dynamic shared memory: layout [blockDim.x][nUtAnt][N_MAX_TAPS] Tcomplex
+-    // Sized at launch as: nCellAnt * nUtAnt * N_MAX_TAPS * sizeof(Tcomplex)
++    // Dynamic shared memory: the per-cluster ray tables, then one [nUtAnt] tap slot per
++    // thread. Antennas beyond blockDim.x are covered by the strided BS-antenna loop.
+     extern __shared__ Tcomplex H_link_ue_shared[];
+     uint32_t activeLinkIdx = blockIdx.x;
+     uint32_t snapshotIdx = blockIdx.y;
+@@ -873,13 +881,6 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
+         return;  // Skip the complex small scale fading calculations
+     }
+     
+-    // Robust BS-antenna parallelization via a strided loop (below): this decouples the
+-    // thread count from the antenna count, so nCellAnt may exceed blockDim.x (e.g. 128/256
+-    // massive-MIMO configs). Each thread owns ONE fixed shared-memory slice indexed by
+-    // threadIdx.x and reuses it across every BS antenna it processes, so total shared memory
+-    // is bounded by blockDim.x rather than by nCellAnt.
+-    Tcomplex* H_link_ue = H_link_ue_shared + threadIdx.x * nUtAnt * N_MAX_TAPS;
+-
+     // Pre-calculate K_R for LOS power adjustment
+     float K_R = 0.0f;
+     float losPower = 0.0f;
+@@ -948,147 +949,227 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
+         }
+     }
+ 
+-    // Strided loop over BS antennas: thread t processes antennas t, t+blockDim.x, ...
+-    // For nCellAnt <= blockDim.x this runs exactly once per thread (bsAntIdx == threadIdx.x),
+-    // i.e. identical to the one-thread-per-antenna scheme; for larger nCellAnt each thread
+-    // handles several antennas sequentially, reusing its shared slice. No __syncthreads() may
+-    // appear inside this loop (per-thread trip counts differ) — the only barrier is after it.
+-    for (uint16_t bsAntIdx = (uint16_t)threadIdx.x; bsAntIdx < nCellAnt; bsAntIdx += (uint16_t)blockDim.x) {
+-        // Initialize H_link_ue to zero for this BS antenna's thread
+-        for (int i = 0; i < N_MAX_TAPS * nUtAnt; i++) {
+-            H_link_ue[i] = make_cuComplex(0.0f, 0.0f);
++    // Per-cluster ray tables, built once per block and shared by every BS-antenna thread:
++    // everything in a ray coefficient except the BS array phase (term5) is independent of
++    // the BS antenna, so computing it per thread repeated the GCS->LCS rotations, the field
++    // patterns, the UT array phases and the Doppler phasor nCellAnt times. The per-thread
++    // arithmetic below is the same as computeTxRayTermsGPU + computeRxRayContribGPU.
++    //   rxTab[r][u] = {F_rx_theta, F_rx_phi, term4.x, term4.y}
++    //   t6Tab[r]    = term6 (Doppler)
++    //   txTab[r][p] = {s0.x, s0.y, s1.x, s1.y} (polarization matrix * F_tx, before term5)
++    //   dirTab[r]   = {sin_zod, cos_zod, sin_aod}
++    //   acc         = one dense tap slot [nUtAnt] per thread
++    const uint32_t utP = utAntPanelConfig.antSize[4];
++    const uint32_t cellP = cellAntPanelConfig.antSize[4];
++    float* rxTab = reinterpret_cast<float*>(H_link_ue_shared);
++    float* t6Tab = rxTab + ClusterParams::MAX_RAYS * nUtAnt * 4;
++    float* txTab = t6Tab + ClusterParams::MAX_RAYS * 2;
++    float* dirTab = txTab + ClusterParams::MAX_RAYS * CIR_MAX_POL * 4;
++    Tcomplex* acc = reinterpret_cast<Tcomplex*>(dirTab + ClusterParams::MAX_RAYS * 3) +
++                    threadIdx.x * nUtAnt;
++    const float d2r = M_PI / 180.0f;
++    const uint32_t sectorBase = ((sysConfig->n_sector_per_site > 0 ? cid % sysConfig->n_sector_per_site : 0) %
++                                 ClusterParams::MAX_SECTORS) * ClusterParams::PHASE_SECTOR_STRIDE;
++
++    // Strided loop over BS antennas. The trip count is uniform across the block (inactive
++    // threads only help build the tables) so the per-cluster barriers are legal.
++    for (uint32_t bsBase = 0; bsBase < nCellAnt; bsBase += blockDim.x) {
++        const uint32_t bsAntIdx = bsBase + threadIdx.x;
++        const bool active = bsAntIdx < nCellAnt;
++        Tcomplex* cirCoeBase = &cirCoe[snapshotOffset];
++
++        // BS element position (38.901 Fig 7.3-1: panel in the y-z plane)
++        const int txM = cellAntPanelConfig.antSize[2];
++        const int txN = cellAntPanelConfig.antSize[3];
++        const uint32_t p_tx = active ? bsAntIdx % cellP : 0;
++        const float d_bar_tx_y = ((bsAntIdx / cellP) % txN) * cellAntPanelConfig.antSpacing[2];
++        const float d_bar_tx_z = ((bsAntIdx / (txN * cellP)) % txM) * cellAntPanelConfig.antSpacing[3];
++
++        if (active) {
++            for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
++                for (uint16_t tap = 0; tap < N_MAX_TAPS; tap++) {
++                    cirCoeBase[(utAntIdx * nCellAnt + bsAntIdx) * N_MAX_TAPS + tap] = make_cuComplex(0.0f, 0.0f);
++                }
++            }
+         }
+-        uint16_t denseSlot = 0;  // walks the precomputed dense tap table in the same order
+ 
+-        // Process all clusters for this specific BS antenna
++        uint16_t denseSlot = 0;  // walks the precomputed dense tap table in the same order
+         for (uint16_t clusterIdx = 0; clusterIdx < nCluster; clusterIdx++) {
+-            // Check if this is one of the two strongest clusters for sub-clustering
+-            bool isStrongestCluster = (clusterIdx == clusterParams[lspReadIdx].strongest2clustersIdx[0] ||
+-                                    clusterIdx == clusterParams[lspReadIdx].strongest2clustersIdx[1]);
++            __syncthreads();  // previous cluster's tables are no longer read
++            const uint32_t rayBase = clusterIdx * nRayPerCluster;
++
++            // UT side: one item per (ray, UT antenna)
++            for (uint32_t k = threadIdx.x; k < nRayPerCluster * nUtAnt; k += blockDim.x) {
++                const uint32_t r = k / nUtAnt;
++                const uint32_t utAntIdx = k % nUtAnt;
++                const float theta_ZOA_gcs = clusterParams[lspReadIdx].theta_n_m_ZOA[rayBase + r];
++                const float phi_AOA_gcs = clusterParams[lspReadIdx].phi_n_m_AoA[rayBase + r];
++                float theta_ZOA, phi_AOA, psi_rx;
++                gcsToLcs(utAntPanelOrientation[1], utAntPanelOrientation[0] - 90.0f, utAntPanelOrientation[2],
++                         theta_ZOA_gcs, phi_AOA_gcs, theta_ZOA, phi_AOA, psi_rx);
++
++                const int rxM = utAntPanelConfig.antSize[2];
++                const int rxN = utAntPanelConfig.antSize[3];
++                const float d_bar_rx_y = ((utAntIdx / utP) % rxN) * utAntPanelConfig.antSpacing[2];
++                const float d_bar_rx_z = ((utAntIdx / (rxN * utP)) % rxM) * utAntPanelConfig.antSpacing[3];
++
++                float F_rx_theta, F_rx_phi;
++                calculateFieldComponentsGPU(utAntPanelConfig, theta_ZOA, phi_AOA,
++                                            utAntPanelConfig.antPolarAngles[utAntIdx % utP],
++                                            F_rx_theta, F_rx_phi);
++                {
++                    float c_psi = cosf(psi_rx), s_psi = sinf(psi_rx);
++                    float Ft = c_psi * F_rx_theta - s_psi * F_rx_phi;
++                    float Fp = s_psi * F_rx_theta + c_psi * F_rx_phi;
++                    F_rx_theta = Ft;
++                    F_rx_phi = Fp;
++                }
++                const float theta_ZOA_rad = theta_ZOA * d2r;
++                const float phi_AOA_rad = phi_AOA * d2r;
++                const float sin_zoa = sinf(theta_ZOA_rad), cos_zoa = cosf(theta_ZOA_rad);
++                const float sin_aoa = sinf(phi_AOA_rad);
++                const float dot_rx = sin_zoa * sin_aoa * d_bar_rx_y + cos_zoa * d_bar_rx_z;
++                float* e = &rxTab[(r * nUtAnt + utAntIdx) * 4];
++                e[0] = F_rx_theta;
++                e[1] = F_rx_phi;
++                e[2] = cosf(2.0f * M_PI * dot_rx);
++                e[3] = sinf(2.0f * M_PI * dot_rx);
++
++                if (utAntIdx == 0) {
++                    // Doppler per eq 7.5-25: r_rx (from GCS ray angles) dot GCS velocity
++                    const float theta_gcs_rad = theta_ZOA_gcs * d2r;
++                    const float phi_gcs_rad = phi_AOA_gcs * d2r;
++                    const float sin_zoa_gcs = sinf(theta_gcs_rad);
++                    const float doppler_phase = 2.0f * M_PI
++                        * (sin_zoa_gcs * cosf(phi_gcs_rad) * utVelocityPolar[0]
++                         + sin_zoa_gcs * sinf(phi_gcs_rad) * utVelocityPolar[1]
++                         + cosf(theta_gcs_rad)             * utVelocityPolar[2])
++                        / cmnLinkParams->lambda_0 * snapshotTime;
++                    t6Tab[r * 2] = cosf(doppler_phase);
++                    t6Tab[r * 2 + 1] = sinf(doppler_phase);
++                }
++            }
+ 
++            // BS side: one item per (ray, BS polarization)
++            for (uint32_t k = threadIdx.x; k < nRayPerCluster * cellP; k += blockDim.x) {
++                const uint32_t r = k / cellP;
++                const uint32_t p = k % cellP;
++                float theta_ZOD, phi_AOD, psi_tx;
++                gcsToLcs(cellAntPanelOrientation[1], cellAntPanelOrientation[0], cellAntPanelOrientation[2],
++                         clusterParams[lspReadIdx].theta_n_m_ZOD[rayBase + r],
++                         clusterParams[lspReadIdx].phi_n_m_AoD[rayBase + r],
++                         theta_ZOD, phi_AOD, psi_tx);
++                float F_tx_theta, F_tx_phi;
++                calculateFieldComponentsGPU(cellAntPanelConfig, theta_ZOD, phi_AOD,
++                                            cellAntPanelConfig.antPolarAngles[p],
++                                            F_tx_theta, F_tx_phi);
++                {
++                    float c_psi = cosf(psi_tx), s_psi = sinf(psi_tx);
++                    float Ft = c_psi * F_tx_theta - s_psi * F_tx_phi;
++                    float Fp = s_psi * F_tx_theta + c_psi * F_tx_phi;
++                    F_tx_theta = Ft;
++                    F_tx_phi = Fp;
++                }
++                const float* randomPhase = &clusterParams[lspReadIdx].randomPhases[sectorBase + (rayBase + r) * 4];
++                const float sqrt_kappa = sqrtf(clusterParams[lspReadIdx].xpr[rayBase + r]);
++                const Tcomplex t00 = make_cuComplex( cosf(randomPhase[0]),               sinf(randomPhase[0]));
++                const Tcomplex t01 = make_cuComplex( cosf(randomPhase[1]) / sqrt_kappa,  sinf(randomPhase[1]) / sqrt_kappa);
++                const Tcomplex t10 = make_cuComplex( cosf(randomPhase[2]) / sqrt_kappa,  sinf(randomPhase[2]) / sqrt_kappa);
++                const Tcomplex t11 = make_cuComplex( cosf(randomPhase[3]),               sinf(randomPhase[3]));
++                float* e = &txTab[(r * CIR_MAX_POL + p) * 4];
++                e[0] = t00.x * F_tx_theta + t01.x * F_tx_phi;
++                e[1] = t00.y * F_tx_theta + t01.y * F_tx_phi;
++                e[2] = t10.x * F_tx_theta + t11.x * F_tx_phi;
++                e[3] = t10.y * F_tx_theta + t11.y * F_tx_phi;
++                if (p == 0) {
++                    const float theta_ZOD_rad = theta_ZOD * d2r;
++                    const float phi_AOD_rad = phi_AOD * d2r;
++                    dirTab[r * 3] = sinf(theta_ZOD_rad);
++                    dirTab[r * 3 + 1] = cosf(theta_ZOD_rad);
++                    dirTab[r * 3 + 2] = sinf(phi_AOD_rad);
++                }
++            }
++            __syncthreads();
++
++            if (!active) {
++                continue;
++            }
++
++            float clusterPower = clusterParams[lspReadIdx].powers[clusterIdx];
++            if (losInd && !isO2I && clusterIdx == 0) {
++                clusterPower -= losPower;
++                clusterPower = fmaxf(clusterPower, 0.0f);
++            }
++            const float power = sqrtf(clusterPower / nRayPerCluster);
++
++            // Accumulate rays[0..nRays) of this cluster into one dense slot, then add the
++            // slot to its sparse (sorted-unique) tap so cirCoe rows stay aligned with
++            // cirNormDelay; colliding raster taps accumulate into the same sparse slot.
++            auto accumulateSlot = [&](const uint16_t* rays, int nRays) {
++                for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
++                    acc[utAntIdx] = make_cuComplex(0.0f, 0.0f);
++                }
++                for (int i = 0; i < nRays; ++i) {
++                    const uint32_t r = rays ? rays[i] : i;
++                    const float* dir = &dirTab[r * 3];
++                    const float dot_tx = dir[0] * dir[2] * d_bar_tx_y + dir[1] * d_bar_tx_z;
++                    const Tcomplex term5 = make_cuComplex(cosf(2.0f * M_PI * dot_tx), sinf(2.0f * M_PI * dot_tx));
++                    const float* s = &txTab[(r * CIR_MAX_POL + p_tx) * 4];
++                    const Tcomplex tx0 = cuCmulf(make_cuComplex(s[0], s[1]), term5);
++                    const Tcomplex tx1 = cuCmulf(make_cuComplex(s[2], s[3]), term5);
++                    const Tcomplex term6 = make_cuComplex(t6Tab[r * 2], t6Tab[r * 2 + 1]);
++                    for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
++                        const float* e = &rxTab[(r * nUtAnt + utAntIdx) * 4];
++                        const Tcomplex dot_pol = make_cuComplex(tx0.x * e[0] + tx1.x * e[1],
++                                                                tx0.y * e[0] + tx1.y * e[1]);
++                        const Tcomplex rayCoeff = cuCmulf(cuCmulf(dot_pol, make_cuComplex(e[2], e[3])), term6);
++                        acc[utAntIdx] = cuCaddf(acc[utAntIdx],
++                            make_cuComplex(rayCoeff.x * power, rayCoeff.y * power));
++                    }
++                }
++                if (denseSlot < tapCount) {
++                    const uint16_t sparseIdx = denseToSparse[denseSlot];
++                    for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
++                        Tcomplex& dst = cirCoeBase[(utAntIdx * nCellAnt + bsAntIdx) * N_MAX_TAPS + sparseIdx];
++                        dst = cuCaddf(dst, acc[utAntIdx]);
++                    }
++                }
++                denseSlot++;
++            };
++
++            const bool isStrongestCluster = (clusterIdx == clusterParams[lspReadIdx].strongest2clustersIdx[0] ||
++                                             clusterIdx == clusterParams[lspReadIdx].strongest2clustersIdx[1]);
+             if (isStrongestCluster) {
+                 // Two strongest clusters: Table 7.5-5 sub-clusters, one dense tap slot each.
+                 // Each ray keeps the plain eq 7.5-28 amplitude sqrt(P_n/M); the 10/20-6/20-4/20
+-                // sub-cluster power split arises from the ray-set sizes alone, so no extra
+-                // per-sub-cluster amplitude factor may be applied.
++                // sub-cluster power split arises from the ray-set sizes alone.
+                 for (int subClusterIdx = 0; subClusterIdx < cmnLinkParams->nSubCluster; subClusterIdx++) {
+-                    const uint16_t* rays = nullptr;
+-                    int nRays = 0;
+-
+-                    // Use subcluster ray arrays from cmnLinkParams struct
+                     if (subClusterIdx == 0) {
+-                        rays = cmnLinkParams->raysInSubCluster0;
+-                        nRays = cmnLinkParams->raysInSubClusterSizes[0];
++                        accumulateSlot(cmnLinkParams->raysInSubCluster0, cmnLinkParams->raysInSubClusterSizes[0]);
+                     } else if (subClusterIdx == 1) {
+-                        rays = cmnLinkParams->raysInSubCluster1;
+-                        nRays = cmnLinkParams->raysInSubClusterSizes[1];
++                        accumulateSlot(cmnLinkParams->raysInSubCluster1, cmnLinkParams->raysInSubClusterSizes[1]);
+                     } else if (subClusterIdx == 2) {
+-                        rays = cmnLinkParams->raysInSubCluster2;
+-                        nRays = cmnLinkParams->raysInSubClusterSizes[2];
+-                    }
+-
+-                    // Process rays in this subcluster using defined ray indices
+-                    for (uint16_t rayIdx = 0; rayIdx < nRays; ++rayIdx) {
+-                        // Get ray parameters using specific ray indices from defined arrays
+-                        int rayGlobalIdx = clusterIdx * nRayPerCluster + rays[rayIdx];
+-                        float theta_ZOA_gcs = clusterParams[lspReadIdx].theta_n_m_ZOA[rayGlobalIdx];
+-                        float phi_AOA_gcs = clusterParams[lspReadIdx].phi_n_m_AoA[rayGlobalIdx];
+-                        // eq 7.1-7/-8/-15: map GCS ray angles into each panel's LCS
+-                        // (orientation: [1]=bearing alpha, [0]=downtilt beta, [2]=roll gamma)
+-                        float theta_ZOA, phi_AOA, psi_rx;
+-                        gcsToLcs(utAntPanelOrientation[1], utAntPanelOrientation[0] - 90.0f, utAntPanelOrientation[2],
+-                                 theta_ZOA_gcs, phi_AOA_gcs, theta_ZOA, phi_AOA, psi_rx);
+-                        float theta_ZOD, phi_AOD, psi_tx;
+-                        gcsToLcs(cellAntPanelOrientation[1], cellAntPanelOrientation[0], cellAntPanelOrientation[2],
+-                                 clusterParams[lspReadIdx].theta_n_m_ZOD[rayGlobalIdx],
+-                                 clusterParams[lspReadIdx].phi_n_m_AoD[rayGlobalIdx],
+-                                 theta_ZOD, phi_AOD, psi_tx);
+-                        float xpr = clusterParams[lspReadIdx].xpr[rayGlobalIdx];
+-                        const float* randomPhase = &clusterParams[lspReadIdx].randomPhases[((sysConfig->n_sector_per_site > 0 ? cid % sysConfig->n_sector_per_site : 0) % ClusterParams::MAX_SECTORS) * ClusterParams::PHASE_SECTOR_STRIDE + rayGlobalIdx * 4];
+-
+-                        // Precompute Tx-side terms once per (ray, bsAnt), reuse across utAnts
+-                        Tcomplex tx_pol[2];
+-                        computeTxRayTermsGPU<Tcomplex>(
+-                            cellAntPanelConfig, bsAntIdx, theta_ZOD, phi_AOD,
+-                            psi_tx, xpr, randomPhase, tx_pol);
+-
+-                        float clusterPower = clusterParams[lspReadIdx].powers[clusterIdx];
+-                        if (losInd && !isO2I && clusterIdx == 0) {
+-                            clusterPower -= losPower;
+-                            clusterPower = fmaxf(clusterPower, 0.0f);
+-                        }
+-                        float power = sqrtf(clusterPower / nRayPerCluster);
+-
+-                        for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
+-                            Tcomplex rayCoeff = computeRxRayContribGPU<Tcomplex>(
+-                                utAntPanelConfig, utAntIdx, theta_ZOA, phi_AOA,
+-                                theta_ZOA_gcs, phi_AOA_gcs,
+-                                psi_rx, snapshotTime, utVelocityPolar,
+-                                cmnLinkParams->lambda_0, tx_pol);
+-                            int hlinkIndex = utAntIdx * N_MAX_TAPS + denseSlot;
+-                            H_link_ue[hlinkIndex] = cuCaddf(H_link_ue[hlinkIndex],
+-                                make_cuComplex(rayCoeff.x * power, rayCoeff.y * power));
+-                        }
++                        accumulateSlot(cmnLinkParams->raysInSubCluster2, cmnLinkParams->raysInSubClusterSizes[2]);
++                    } else {
++                        accumulateSlot(nullptr, 0);
+                     }
+-                    denseSlot++;  // one dense tap slot per sub-cluster
+                 }
++            } else {
++                accumulateSlot(nullptr, nRayPerCluster);
+             }
+-            else {
+-                // Process regular cluster (one dense tap slot)
+-                for (uint16_t rayIdx = 0; rayIdx < nRayPerCluster; rayIdx++) {
+-                    int rayGlobalIdx = clusterIdx * nRayPerCluster + rayIdx;
+-                    float theta_ZOA_gcs = clusterParams[lspReadIdx].theta_n_m_ZOA[rayGlobalIdx];
+-                    float phi_AOA_gcs = clusterParams[lspReadIdx].phi_n_m_AoA[rayGlobalIdx];
+-                    // eq 7.1-7/-8/-15: map GCS ray angles into each panel's LCS
+-                    // (orientation: [1]=bearing alpha, [0]=downtilt beta, [2]=roll gamma)
+-                    float theta_ZOA, phi_AOA, psi_rx;
+-                    gcsToLcs(utAntPanelOrientation[1], utAntPanelOrientation[0] - 90.0f, utAntPanelOrientation[2],
+-                             theta_ZOA_gcs, phi_AOA_gcs, theta_ZOA, phi_AOA, psi_rx);
+-                    float theta_ZOD, phi_AOD, psi_tx;
+-                    gcsToLcs(cellAntPanelOrientation[1], cellAntPanelOrientation[0], cellAntPanelOrientation[2],
+-                             clusterParams[lspReadIdx].theta_n_m_ZOD[rayGlobalIdx],
+-                             clusterParams[lspReadIdx].phi_n_m_AoD[rayGlobalIdx],
+-                             theta_ZOD, phi_AOD, psi_tx);
+-                    float xpr = clusterParams[lspReadIdx].xpr[rayGlobalIdx];
+-                    const float* randomPhase = &clusterParams[lspReadIdx].randomPhases[((sysConfig->n_sector_per_site > 0 ? cid % sysConfig->n_sector_per_site : 0) % ClusterParams::MAX_SECTORS) * ClusterParams::PHASE_SECTOR_STRIDE + rayGlobalIdx * 4];
+-
+-                    // Precompute Tx-side terms once per (ray, bsAnt)
+-                    Tcomplex tx_pol[2];
+-                    computeTxRayTermsGPU<Tcomplex>(
+-                        cellAntPanelConfig, bsAntIdx, theta_ZOD, phi_AOD,
+-                        psi_tx, xpr, randomPhase, tx_pol);
+-
+-                    float clusterPower = clusterParams[lspReadIdx].powers[clusterIdx];
+-                    if (losInd && !isO2I && clusterIdx == 0) {
+-                        clusterPower -= losPower;
+-                        clusterPower = fmaxf(clusterPower, 0.0f);
+-                    }
+-                    float power = sqrtf(clusterPower / nRayPerCluster);
++        }
+ 
+-                    for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
+-                        Tcomplex rayCoeff = computeRxRayContribGPU<Tcomplex>(
+-                            utAntPanelConfig, utAntIdx, theta_ZOA, phi_AOA,
+-                            theta_ZOA_gcs, phi_AOA_gcs,
+-                            psi_rx, snapshotTime, utVelocityPolar,
+-                            cmnLinkParams->lambda_0, tx_pol);
+-                        int hlinkIndex = utAntIdx * N_MAX_TAPS + denseSlot;
+-                        H_link_ue[hlinkIndex] = cuCaddf(H_link_ue[hlinkIndex],
+-                            make_cuComplex(rayCoeff.x * power, rayCoeff.y * power));
+-                    }
+-                }
+-                denseSlot++;
+-            }
++        if (!active) {
++            continue;
+         }
+ 
+-        // Handle LOS case if present (like CPU reference)
+-        if (losInd && !isO2I) {
++        // LOS component, added to the first dense slot (like CPU reference); NLOS already
++        // has its power reduced by K/(K+1) on the first cluster
++        if (losInd && !isO2I && tapCount > 0) {
+             float K = linkParams[lspReadIdx].K;
+             float K_R = powf(10.0f, K / 10.0f);
+             float los_scale = sqrtf(K_R / (K_R + 1.0f));
+-            // NLOS already been scaled by subtracting K/(K+1) from first cluster power
+-            
+-            // eq 7.1-7/-8/-15: map GCS LOS angles into each panel's LCS
+-            // (orientation: [1]=bearing alpha, [0]=downtilt beta, [2]=roll gamma)
++
+             float theta_LOS_ZOA, phi_LOS_AOA, psi_rx_los;
+             gcsToLcs(utAntPanelOrientation[1], utAntPanelOrientation[0] - 90.0f, utAntPanelOrientation[2],
+                      linkParams[lspReadIdx].theta_LOS_ZOA, linkParams[lspReadIdx].phi_LOS_AOA,
+@@ -1097,99 +1178,36 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
+             gcsToLcs(cellAntPanelOrientation[1], cellAntPanelOrientation[0], cellAntPanelOrientation[2],
+                      linkParams[lspReadIdx].theta_LOS_ZOD, linkParams[lspReadIdx].phi_LOS_AOD,
+                      theta_LOS_ZOD, phi_LOS_AOD, psi_tx_los);
+-            // Uncorrected GCS arrival angles for the Doppler term (same frame as UT velocity)
+             float theta_LOS_ZOA_gcs = linkParams[lspReadIdx].theta_LOS_ZOA;
+             float phi_LOS_AOA_gcs = linkParams[lspReadIdx].phi_LOS_AOA;
+             float d_3d = linkParams[lspReadIdx].d3d;
+ 
+-            // Calculate LOS component for each antenna pair
++            const uint16_t sparse0 = denseToSparse[0];
+             for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
+-                // Calculate LOS coefficient with proper antenna orientations
+                 Tcomplex H_LOS = calculateLOSCoefficientGPU<Tcomplex>(
+                     utAntPanelConfig, utAntIdx, theta_LOS_ZOA, phi_LOS_AOA, psi_rx_los,
+                     cellAntPanelConfig, bsAntIdx, theta_LOS_ZOD, phi_LOS_AOD, psi_tx_los,
+                     theta_LOS_ZOA_gcs, phi_LOS_AOA_gcs,
+                     snapshotTime, utVelocityPolar, cmnLinkParams->lambda_0, d_3d
+                 );
+-                
+-                // Combine LOS and NLOS components at first tap (like CPU reference)
+-                int tap0Idx = utAntIdx * N_MAX_TAPS + 0;  // only UE antenna dimension
+-                Tcomplex nlos_component = H_link_ue[tap0Idx];
+-                
+-#ifdef SLS_DEBUG_
+-                // NaN detection for LOS and NLOS components
+-                if (isnan(H_LOS.x) || isnan(H_LOS.y) || 
+-                    isinf(H_LOS.x) || isinf(H_LOS.y)) {
+-                    printf("ERROR: Invalid LOS component - Real: %f, Imag: %f (activeLinkIdx=%u, utAnt=%u, bsAnt=%u)\n",
+-                           H_LOS.x, H_LOS.y, activeLinkIdx, utAntIdx, bsAntIdx);
+-                    printf("  K_R: %f, d_3d: %f\n", K_R, d_3d);
+-                }
+-                if (isnan(nlos_component.x) || isnan(nlos_component.y) || 
+-                    isinf(nlos_component.x) || isinf(nlos_component.y)) {
+-                    printf("ERROR: Invalid NLOS component - Real: %f, Imag: %f (activeLinkIdx=%u, utAnt=%u, bsAnt=%u)\n",
+-                           nlos_component.x, nlos_component.y, activeLinkIdx, utAntIdx, bsAntIdx);
+-                }
+-#endif
+-                
+-                // Combine LOS and NLOS (NLOS already has correct power from cluster processing)
+-                Tcomplex combined = make_cuComplex(
+-                    los_scale * H_LOS.x + nlos_component.x,
+-                    los_scale * H_LOS.y + nlos_component.y
+-                );
+-                
+-#ifdef SLS_DEBUG_
+-                // NaN detection for final combined coefficient
+-                if (isnan(combined.x) || isnan(combined.y) || 
+-                    isinf(combined.x) || isinf(combined.y)) {
+-                    printf("ERROR: Invalid combined LOS+NLOS coefficient - Real: %f, Imag: %f (activeLinkIdx=%u, utAnt=%u, bsAnt=%u)\n",
+-                           combined.x, combined.y, activeLinkIdx, utAntIdx, bsAntIdx);
+-                    printf("  K_R: %f, los_scale: %f\n", K_R, los_scale);
+-                }
+-#endif
+-                H_link_ue[tap0Idx] = combined;
++                Tcomplex& dst = cirCoeBase[(utAntIdx * nCellAnt + bsAntIdx) * N_MAX_TAPS + sparse0];
++                dst = make_cuComplex(los_scale * H_LOS.x + dst.x, los_scale * H_LOS.y + dst.y);
+             }
+         }
+ 
+         // Apply large scale fading (like CPU reference) if not disabled
+         if (sysConfig->disable_pl_shadowing != 1) {
+-            // The sign of the shadow fading is defined so that positive SF means more received power at UT than predicted by the path loss model
++            // Positive SF means more received power at UT than predicted by the path loss model
+             float pathGain = -(linkParams[lspReadIdx].pathloss - linkParams[lspReadIdx].SF);
+             float path_scale = powf(10.0f, pathGain / 20.0f);
+-            
+-            // Apply path scaling to current BS antenna's coefficients
+             for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
+-                for (uint16_t tap = 0; tap < N_MAX_TAPS; tap++) {
+-                    int hlinkIndex = utAntIdx * N_MAX_TAPS + tap;
+-                    H_link_ue[hlinkIndex] = make_cuComplex(
+-                        H_link_ue[hlinkIndex].x * path_scale,
+-                        H_link_ue[hlinkIndex].y * path_scale);
++                for (uint16_t tap = 0; tap < numUniqueTaps; tap++) {
++                    Tcomplex& dst = cirCoeBase[(utAntIdx * nCellAnt + bsAntIdx) * N_MAX_TAPS + tap];
++                    dst = make_cuComplex(dst.x * path_scale, dst.y * path_scale);
+                 }
+             }
+         }
+-
+-        // Step 3: Initialize cirCoe to zero and combine H_link coefficients (like CPU reference)
+-        // Access cirCoe directly from activeLinkParams - it already points to the correct memory location
+-        Tcomplex* cirCoeBase = &cirCoe[snapshotOffset];
+-        
+-        // Initialize cirCoe to zero
+-        for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
+-            for (uint16_t tap = 0; tap < N_MAX_TAPS; tap++) {
+-                cirCoeBase[(utAntIdx * nCellAnt + bsAntIdx) * N_MAX_TAPS + tap] = make_cuComplex(0.0f, 0.0f);
+-            }
+-        }
+-    
+-        // Step 4: Combine H_link dense slots into cirCoe at their sparse (sorted-unique) tap
+-        // positions so cirCoe rows stay aligned with cirNormDelay; coefficients whose raster
+-        // taps collide accumulate into the same sparse slot
+-        for (uint16_t denseIdx = 0; denseIdx < tapCount; denseIdx++) {
+-            uint16_t sparseIdx = denseToSparse[denseIdx];
+-            for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
+-                int hlinkSrcIdx = utAntIdx * N_MAX_TAPS + denseIdx;  // Source from H_link_ue
+-                int cirCoeDstIdx = (utAntIdx * nCellAnt + bsAntIdx) * N_MAX_TAPS + sparseIdx;  // Destination in full layout
+-                cirCoeBase[cirCoeDstIdx] = cuCaddf(cirCoeBase[cirCoeDstIdx], H_link_ue[hlinkSrcIdx]);
+-            }
+-        }
+-    } // End of strided BS-antenna loop (bounded shared memory; supports nCellAnt > blockDim.x)
++    } // End of strided BS-antenna loop
+ 
+     __syncthreads();
+ 
+@@ -1313,6 +1331,12 @@ void slsChan<Tscalar, Tcomplex>::generateCIRGPU()
+         return;
+     }
+ 
++    for (const auto& panel : *m_antPanelConfig) {
++        if (panel.antSize[4] > CIR_MAX_POL) {
++            throw std::runtime_error("generateCIRKernel supports at most two polarizations");
++        }
++    }
++
+     // Launch kernel: parallelize the BS-antenna loop across threads, capped at
+     // CIR_MAX_THREADS. Antennas beyond the cap are covered by the kernel's strided loop,
+     // so nBsAnt > CIR_MAX_THREADS (massive MIMO) still launches and shared-memory usage
+@@ -1322,16 +1346,23 @@ void slsChan<Tscalar, Tcomplex>::generateCIRGPU()
+     uint32_t threadsPerBlock = m_cmnLinkParams.nBsAnt;
+     if (threadsPerBlock > CIR_MAX_THREADS) threadsPerBlock = CIR_MAX_THREADS;
+     if (threadsPerBlock == 0) threadsPerBlock = 1;
+-    // Shared memory: each thread owns one H_link_ue slice = nUtAnt * N_MAX_TAPS * sizeof(Tcomplex)
+-    const size_t perThreadSharedBytes = (size_t)m_cmnLinkParams.nUeAnt * N_MAX_TAPS * sizeof(Tcomplex);
++    // Shared memory: the per-cluster ray tables of the block, then one [nUtAnt] tap slot
++    // per thread
++    const size_t perThreadSharedBytes = (size_t)m_cmnLinkParams.nUeAnt * sizeof(Tcomplex);
++    const size_t rayTableBytes =
++        ClusterParams::MAX_RAYS *
++        ((size_t)m_cmnLinkParams.nUeAnt * 4 + 2 + CIR_MAX_POL * 4 + 3) * sizeof(float);
++    const size_t slotBudget = static_cast<size_t>(m_cirSharedBudget) > rayTableBytes
++                                  ? static_cast<size_t>(m_cirSharedBudget) - rayTableBytes
++                                  : 0;
+ 
+     // Cap the block so the launch fits the achieved shared-memory budget; the kernel's
+     // strided BS-antenna loop covers the antennas a smaller block no longer owns 1:1.
+     const uint32_t maxThreadsBySharedMem =
+-        static_cast<uint32_t>(static_cast<size_t>(m_cirSharedBudget) / perThreadSharedBytes);
++        static_cast<uint32_t>(slotBudget / perThreadSharedBytes);
+     if (maxThreadsBySharedMem == 0) {
+         fprintf(stderr,
+-                "ERROR: generateCIRKernel H_link_ue slice (%zu bytes/thread, nUeAnt=%u) exceeds "
++                "ERROR: generateCIRKernel tap slot (%zu bytes/thread, nUeAnt=%u) and ray tables exceed "
+                 "the dynamic shared-memory budget (%d bytes); not launching\n",
+                 perThreadSharedBytes, m_cmnLinkParams.nUeAnt, m_cirSharedBudget);
+         throw std::runtime_error(
+@@ -1339,7 +1370,7 @@ void slsChan<Tscalar, Tcomplex>::generateCIRGPU()
+     } else if (threadsPerBlock > maxThreadsBySharedMem) {
+         threadsPerBlock = maxThreadsBySharedMem;
+     }
+-    const size_t sharedMemBytes = (size_t)threadsPerBlock * perThreadSharedBytes;
++    const size_t sharedMemBytes = rayTableBytes + (size_t)threadsPerBlock * perThreadSharedBytes;
+ 
+     dim3 blockDim(threadsPerBlock);
+     dim3 gridDim(numActiveLinks, m_simConfig->n_snapshot_per_slot);
+-- 
+2.43.0
+
+
+From 04c088b28d81d19e32a3205e6194f70de6f5056b Mon Sep 17 00:00:00 2001
+From: Gabriel Ferreira <gabrielcarvfer@gmail.com>
+Date: Sun, 1 Nov 2026 10:03:16 +0100
+Subject: [PATCH 3/5] gpu3GPPChan: Add TR 38.901 procedure A spatial
+ consistency to the system-level channel
+
+ns-3 evolves the channel of a moving terminal with Procedure A of TR 38.901 Sec. 7.6.3.2 on the CPU, and needs the GPU generator to do the same so that the two can be used interchangeably and compared. gpu3GPPChan offered two behaviours under mobility, neither of which is Procedure A: redrawing the LSPs and clusters at each update (enable_per_tti_lsp = 2), which turns the channel into an independent realization at every update, or keeping the drop (enable_per_tti_lsp = 0), where the cluster delays and angles stay where they were drawn however far the terminal travels and only the Doppler phases rotate.
+
+With enable_procedure_a = 1 (requires enable_per_tti_lsp = 0 and GPU mode), run() first moves the drop's clusters from the previous snapshot to the new one, for a UT moving at its velocity with static BSs: cluster delays follow (7.6-9) to (7.6-10a); powers are re-derived from the moved delays as in Step 6, keeping each cluster's shadowing term; angles follow (7.6-11) to (7.6-14), with the NLOS velocity rotation sign X_n drawn once per cluster from a hash so that the drop's random streams are untouched; and the rays keep their offsets to the moved cluster means. utNewLoc becomes the UT's trajectory, so the LOS state stays with the drop instead of being redrawn at every move.
+
+The Doppler phase of eq 7.5-25 is now integrated across updates with the angles that held over each interval. Evaluated as 2 pi (r . v) t / lambda with the absolute time, it jumps by 2 pi (delta r . v) t / lambda whenever an update moves a ray, a jump that grows with simulation time. At the drop the accumulated phase is zero with reference time zero, which reproduces the plain term. The Doppler term then carries the LOS phase change of the moving UT, so the distance phase of eq 7.5-29 stays at the drop's distance and the change is not counted twice.
+
+Three details keep the update consistent with the geometry. The cluster zeniths stay in the generator's representation, which (7.5-19) can put outside [0, 180] deg: (7.6-11) to (7.6-14) give the same direction in either representation, whereas folding a zenith without moving its azimuth by 180 deg mirrors the cluster, so only the NLOS velocity rotation of (7.6-10b) is evaluated on the canonical direction. The y term of the ZOD update has the sign of the spherical unit vector theta_hat = (cos theta cos phi, cos theta sin phi, -sin theta), with which the LOS cluster follows the geometric LOS direction (the ns-3 CPU and WebGPU models had the same sign and are fixed in the same way). The absolute delays in the denominators of (7.6-11) to (7.6-14) carry the renormalization shifts of (7.6-10a), so they remain the propagation delays of the clusters when another cluster becomes the zero-delay one.
+
+The option is read from the system-level YAML configuration as enable_procedure_a and defaults to off, which leaves every existing configuration unchanged.
+---
+ testBenches/gpu3GPPChan/src/config_reader.hpp |   3 +
+ .../gpu3GPPChan/src/gpu3gppchanDataset.hpp    |   1 +
+ .../gpu3GPPChan/src/sls_chan_src/sls_chan.cu  |  16 +-
+ .../gpu3GPPChan/src/sls_chan_src/sls_chan.cuh |  17 ++
+ .../sls_chan_src/sls_chan_small_scale_GPU.cu  | 236 +++++++++++++++++-
+ 5 files changed, 269 insertions(+), 4 deletions(-)
+
+diff --git a/testBenches/gpu3GPPChan/src/config_reader.hpp b/testBenches/gpu3GPPChan/src/config_reader.hpp
+index 80de9e8..c0b5401 100644
+--- a/testBenches/gpu3GPPChan/src/config_reader.hpp
++++ b/testBenches/gpu3GPPChan/src/config_reader.hpp
+@@ -133,6 +133,9 @@ public:
+                 system_config.disable_pl_shadowing = sl["disable_pl_shadowing"].as<std::uint8_t>();
+                 system_config.disable_small_scale_fading = sl["disable_small_scale_fading"].as<std::uint8_t>();
+                 system_config.enable_per_tti_lsp = sl["enable_per_tti_lsp"].as<std::uint8_t>();
++                if (sl["enable_procedure_a"]) {
++                    system_config.enable_procedure_a = sl["enable_procedure_a"].as<std::uint8_t>();
++                }
+                 system_config.enable_propagation_delay = sl["enable_propagation_delay"].as<uint8_t>();
+                 
+                 // ISAC Configuration (optional, defaults to communication-only mode)
+diff --git a/testBenches/gpu3GPPChan/src/gpu3gppchanDataset.hpp b/testBenches/gpu3GPPChan/src/gpu3gppchanDataset.hpp
+index 4433a66..f4fd786 100644
+--- a/testBenches/gpu3GPPChan/src/gpu3gppchanDataset.hpp
++++ b/testBenches/gpu3GPPChan/src/gpu3gppchanDataset.hpp
+@@ -378,6 +378,7 @@ struct SystemLevelConfig {
+     uint8_t disable_pl_shadowing = 0;  // 0: calculate, 1: disable
+     uint8_t disable_small_scale_fading = 0;  // 0: calculate, 1: disable
+     uint8_t enable_per_tti_lsp = 1;  // 0: disable, 1: update PL/O2I/shadowing, 2: update all
++    uint8_t enable_procedure_a = 0;  // 1: evolve the drop's clusters between run() calls per TR 38.901 7.6.3.2 Procedure A (requires enable_per_tti_lsp = 0, GPU mode)
+     uint8_t enable_propagation_delay = 1;  // 0: disable propagation delay in CIR generation, 1: enable propagation delay in CIR generation. Propagation delay is link-specific, distance / speed of light
+     
+     // UE Mobility and Wrap-Around configuration
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
+index 4b2d992..b88ff45 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
+@@ -21,6 +21,7 @@
+ #include <curand_kernel.h>
+ #include <curand.h>
+ #include <cassert>
++#include <stdexcept>
+ #include <cstdint>
+ #include <hdf5.h>
+ #include <limits>
+@@ -249,6 +250,7 @@ void slsChan<Tscalar, Tcomplex>::run(const float refTime,
+     // Use previous refTime to compute mobility delta_t.
+     // This prevents integrating mobility from time 0 on every run().
+     float mobilityRefTime = refTime;
++    const bool hadPrevRefTime = m_hasPrevRefTime;
+     if (m_hasPrevRefTime) {
+         mobilityRefTime = m_prevRefTime;
+         // Guard against non-monotonic time to avoid negative delta_t in mobility helpers.
+@@ -276,7 +278,11 @@ void slsChan<Tscalar, Tcomplex>::run(const float refTime,
+         // point inherits that first condition (observed: 100% LOS across a REM map).
+         // Scoped to the teleport path only: the continuous-mobility branch below must
+         // keep its spatially-consistent LOS state rather than redraw it each TTI.
+-        m_updateLosState = true;
++        // Under Procedure A, utNewLoc is the UT's trajectory instead: the LOS state stays
++        // with the drop.
++        if (!(m_sysConfig && m_sysConfig->enable_procedure_a)) {
++            m_updateLosState = true;
++        }
+     }
+ 
+     // Update UT velocities if provided
+@@ -537,6 +543,14 @@ void slsChan<Tscalar, Tcomplex>::run(const float refTime,
+         CHECK_CUDAERROR(cudaStreamSynchronize(m_strm));
+     }
+ 
++    // Procedure A moves the drop's clusters before the link geometry moves to refTime
++    if (m_sysConfig && m_sysConfig->enable_procedure_a && hadPrevRefTime) {
++        if (m_sysConfig->enable_per_tti_lsp != 0 || m_simConfig->cpu_only_mode != 0) {
++            throw std::runtime_error("enable_procedure_a requires enable_per_tti_lsp = 0 and GPU mode");
++        }
++        procedureAUpdateGPU(refTime, refTime - mobilityRefTime);
++    }
++
+     // Regenerate large scale parameters if not in continuous fading mode or location changed
+     if (needLinkUpdate) {
+         m_updatePLAndPenetrationLoss = m_sysConfig->enable_per_tti_lsp >= 1;
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
+index d5eacf9..08d7bdd 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
+@@ -246,6 +246,16 @@ struct ClusterParams {
+     float phi_n_m_AoD[MAX_CLUSTERS * MAX_RAYS];
+     float theta_n_m_ZOD[MAX_CLUSTERS * MAX_RAYS];
+     float theta_n_m_ZOA[MAX_CLUSTERS * MAX_RAYS];
++
++    // Procedure A state (enable_procedure_a). The Doppler phase of eq 7.5-25 is integrated
++    // across updates so that drifting ray angles do not make it jump; at the drop it is zero
++    // with phaseRefTime = 0, which reproduces the plain 2*pi*(r.v)*t/lambda term.
++    float dopplerPhase[MAX_CLUSTERS * MAX_RAYS];  // accumulated ray Doppler phase [rad]
++    float losDopplerPhase;  // accumulated LOS ray Doppler phase [rad]
++    float phaseRefTime;  // time the accumulated phases refer to [s]
++    float losPhaseD3d;  // d3d of the eq 7.5-29 LOS phase; the drop's distance under Procedure A
++    int8_t xnSign[MAX_CLUSTERS];  // NLOS velocity rotation signs X_n of 7.6.3.2; 0 = not drawn
++    float absDelayRef;  // absolute delay [s] of the zero-delay cluster under Procedure A; < 0 = not set
+ };
+ 
+ // Active link parameters
+@@ -1097,6 +1107,13 @@ private:
+      * driver handles and precomputed launch limits.
+      */
+     void initializeSmallScaleGpuKernels();
++    /**
++     * Moves the drop's clusters to tNow with TR 38.901 7.6.3.2 Procedure A (GPU mode).
++     *
++     * @param tNow time of the new snapshot [s]
++     * @param dt time since the previous snapshot [s]
++     */
++    void procedureAUpdateGPU(float tNow, float dt);
+     
+     /**
+      * @brief Generate Channel Impulse Response using GPU
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_small_scale_GPU.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_small_scale_GPU.cu
+index e6d8195..a9371ac 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_small_scale_GPU.cu
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_small_scale_GPU.cu
+@@ -706,10 +706,217 @@ __global__ void calClusterRayKernel(
+         }
+     }
+     
++    for (uint32_t i = 0; i < ClusterParams::MAX_CLUSTERS * ClusterParams::MAX_RAYS; ++i) {
++        clusterParams[linkIdx].dopplerPhase[i] = 0.0f;
++    }
++    for (uint32_t i = 0; i < ClusterParams::MAX_CLUSTERS; ++i) {
++        clusterParams[linkIdx].xnSign[i] = 0;
++    }
++    clusterParams[linkIdx].losDopplerPhase = 0.0f;
++    clusterParams[linkIdx].phaseRefTime = 0.0f;
++    clusterParams[linkIdx].losPhaseD3d = linkParams[linkIdx].d3d;
++    clusterParams[linkIdx].absDelayRef = -1.0f;
++
+     // Store updated curandState back to global memory
+     curandStates[globalThreadId] = localState;
+ }
+ 
++// Velocity rotation of TR 38.901 7.6.3.2 (7.6-10b/c) for an NLOS cluster; only the horizontal
++// components are produced, as in the ns-3 reference implementation.
++__device__ float2 procARotateVelocity(float alpha, float beta, float gamma, float eta,
++                                      float vx, float vy, int xn)
++{
++    const float sa = sinf(alpha), ca = cosf(alpha);
++    const float sb = sinf(beta), cb = cosf(beta);
++    const float sg = sinf(gamma), cg = cosf(gamma);
++    const float se = sinf(eta), ce = cosf(eta);
++    float2 r;
++    r.x = (ca * cb * cg * ce - sa * se * xn - ca * sb * sg * ce) * vx +
++          (-ca * cb * cg * se - sa * ce * xn + ca * sb * sg * se) * vy;
++    r.y = (sa * cb * cg * ce + ca * se * xn - sa * sb * sg * ce) * vx +
++          (-sa * cb * cg * se + ca * ce * xn + sa * sb * sg * se) * vy;
++    return r;
++}
++
++__device__ float procAWrapAzimuth(float deg)
++{
++    deg = fmodf(deg + 180.0f, 360.0f);
++    return (deg < 0.0f ? deg + 360.0f : deg) - 180.0f;
++}
++
++// Direction (azimuth, zenith) in radians with the zenith brought into [0, pi]: a zenith
++// mirrored across a pole moves the azimuth by pi, so the direction itself is unchanged
++__device__ void procACanonicalDirection(float az, float zen, float& azOut, float& zenOut)
++{
++    const float twoPi = 2.0f * M_PI;
++    zen = fmodf(zen, twoPi);
++    if (zen < 0.0f) zen += twoPi;
++    if (zen > M_PI) {
++        zen = twoPi - zen;
++        az += M_PI;
++    }
++    azOut = az;
++    zenOut = zen;
++}
++
++// TR 38.901 7.6.3.2 Procedure A: moves the drop's clusters from tPrev to tNow for a UT moving
++// at its (constant) velocity with static BSs. Cluster delays follow (7.6-9)-(7.6-10a), powers
++// are re-derived from the moved delays as in Step 6 keeping each cluster's shadowing term,
++// angles follow (7.6-11)-(7.6-14) and the rays keep their offsets to the moved cluster means.
++// Zeniths stay in the generator's representation, which can lie outside [0, 180] deg: the
++// updates of (7.6-11)-(7.6-14) give the same direction in either representation, whereas
++// folding a zenith without moving its azimuth by 180 deg would mirror the cluster.
++// Must run before the link geometry is moved to tNow: the accumulated Doppler phases are
++// integrated with the angles that held over [tPrev, tNow].
++__global__ void procedureAKernel(
++    const UtParam* utParams,
++    const LinkParams* linkParams,
++    const CmnLinkParams* cmnLinkParams,
++    ClusterParams* clusterParams,
++    uint32_t nUT,
++    float tNow,
++    float dt,
++    uint32_t seed)
++{
++    const uint32_t siteIdx = blockIdx.x;
++    const uint32_t ueIdx = blockIdx.y * blockDim.x + threadIdx.x;
++    if (ueIdx >= nUT) return;
++    const uint32_t linkIdx = siteIdx * nUT + ueIdx;
++
++    ClusterParams& cp = clusterParams[linkIdx];
++    const LinkParams& link = linkParams[linkIdx];
++    const float d2r = M_PI / 180.0f;
++    const float r2d = 180.0f / M_PI;
++    const float c0 = 3.0e8f;
++    const float vx = utParams[ueIdx].velocity[0];
++    const float vy = utParams[ueIdx].velocity[1];
++    const float vz = utParams[ueIdx].velocity[2];
++    const float k = 2.0f * M_PI / cmnLinkParams->lambda_0;
++    const float twoPi = 2.0f * M_PI;
++    const uint16_t nCluster = cp.nCluster;
++    const uint16_t nRay = cp.nRayPerCluster;
++
++    // Integrate the eq 7.5-25 Doppler phases over the interval with the angles that held in it
++    const float span = tNow - cp.phaseRefTime;
++    for (uint32_t i = 0; i < static_cast<uint32_t>(nCluster) * nRay; ++i) {
++        const float th = cp.theta_n_m_ZOA[i] * d2r;
++        const float ph = cp.phi_n_m_AoA[i] * d2r;
++        const float rv = sinf(th) * cosf(ph) * vx + sinf(th) * sinf(ph) * vy + cosf(th) * vz;
++        cp.dopplerPhase[i] = fmodf(cp.dopplerPhase[i] + k * rv * span, twoPi);
++    }
++    {
++        const float th = link.theta_LOS_ZOA * d2r;
++        const float ph = link.phi_LOS_AOA * d2r;
++        const float rv = sinf(th) * cosf(ph) * vx + sinf(th) * sinf(ph) * vy + cosf(th) * vz;
++        cp.losDopplerPhase = fmodf(cp.losDopplerPhase + k * rv * span, twoPi);
++    }
++    cp.phaseRefTime = tNow;
++    if (dt <= 0.0f || nCluster == 0) return;
++
++    const uint8_t isO2I = (utParams[ueIdx].outdoor_ind == 0);
++    const bool los = link.losInd && !isO2I;
++    const uint8_t lspIdx = isO2I ? 2 : link.losInd;
++    // The denominators of (7.6-11)-(7.6-14) need absolute delays, in seconds. The normalized
++    // delays carry neither d3d / c nor the NLOS excess delay and are renormalized at every
++    // update, (7.6-10a), so the absolute delay of the zero-delay cluster is carried along:
++    // d3d / c (plus the NLOS excess delay) at the drop, then moved by each renormalization
++    if (cp.absDelayRef < 0.0f) {
++        cp.absDelayRef = link.d3d / c0 + (los ? 0.0f : link.delta_tau);
++    }
++    const float tauOffset = cp.absDelayRef;
++
++    // LOS delays carry the C_tau scaling of (7.5-4); the Step 6 powers use unscaled delays
++    float cTau = 1.0f;
++    if (los) {
++        const float K = link.K;
++        cTau = 0.7705f - 0.0433f * K + 0.0002f * K * K + 0.000017f * K * K * K;
++    }
++    const float r_tau = cmnLinkParams->r_tao[lspIdx];
++    const float DS = link.DS;  // ns
++
++    float newDelay[ClusterParams::MAX_CLUSTERS];
++    float minDelay = 3.0e38f;
++    float powerSum = 0.0f;
++    float newPowerSum = 0.0f;
++    for (uint16_t n = 0; n < nCluster; ++n) {
++        const float zoa = cp.theta_n_ZOA[n] * d2r;
++        const float aoa = cp.phi_n_AoA[n] * d2r;
++        const float zod = cp.theta_n_ZOD[n] * d2r;
++        const float aod = cp.phi_n_AoD[n] * d2r;
++        const float sZoa = sinf(zoa), cZoa = cosf(zoa);
++        const float sAoa = sinf(aoa), cAoa = cosf(aoa);
++        const float sZod = sinf(zod), cZod = cosf(zod);
++        const float sAod = sinf(aod), cAod = cosf(aod);
++
++        // (7.6-9): the static BS contributes no r_tx.v_tx term
++        const float rv = sZoa * cAoa * vx + sZoa * sAoa * vy;
++        newDelay[n] = cp.delays[n] - rv / c0 * dt * 1.0e9f;
++        minDelay = fminf(minDelay, newDelay[n]);
++
++        float2 vPrimeRx;
++        float2 vPrimeTx = make_float2(-vx, -vy);
++        if (los) {
++            vPrimeRx = make_float2(vx, vy);
++        } else {
++            if (cp.xnSign[n] == 0) {
++                // X_n is drawn once per cluster and reused at every update; a hash keeps the
++                // drop's random streams untouched
++                uint32_t h = seed ^ (linkIdx * 0x9E3779B1u) ^ (n * 0x85EBCA77u);
++                h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
++                cp.xnSign[n] = (h & 1u) ? 1 : -1;
++            }
++            // The generator keeps cluster zeniths outside [0, 180] deg where (7.5-19) puts
++            // them; the rotation angles are defined for the canonical direction
++            float aodC, zodC, aoaC, zoaC;
++            procACanonicalDirection(aod, zod, aodC, zodC);
++            procACanonicalDirection(aoa, zoa, aoaC, zoaC);
++            vPrimeRx = procARotateVelocity(M_PI + aodC, M_PI / 2 - zodC, M_PI / 2 - zoaC, -aoaC,
++                                           vx, vy, cp.xnSign[n]);
++        }
++
++        const float tauAbs = cp.delays[n] * 1.0e-9f + tauOffset;
++        const float dAod = r2d * (-sAod * vPrimeRx.x + cAod * vPrimeRx.y) / (c0 * tauAbs * sZod) * dt;
++        // Projections on the spherical unit vectors phi_hat = (-sin phi, cos phi, 0) and
++        // theta_hat = (cos theta cos phi, cos theta sin phi, -sin theta); the static BS and the
++        // horizontal UT velocity leave out the z terms
++        const float dZod = r2d * (cZod * cAod * vPrimeRx.x + cZod * sAod * vPrimeRx.y) / (c0 * tauAbs) * dt;
++        const float dAoa = r2d * (-sAoa * vPrimeTx.x + cAoa * vPrimeTx.y) / (c0 * tauAbs * sZoa) * dt;
++        const float dZoa = r2d * (cZoa * cAoa * vPrimeTx.x + cZoa * sAoa * vPrimeTx.y) / (c0 * tauAbs) * dt;
++
++        cp.phi_n_AoD[n] = procAWrapAzimuth(cp.phi_n_AoD[n] + dAod);
++        cp.theta_n_ZOD[n] += dZod;
++        cp.phi_n_AoA[n] = procAWrapAzimuth(cp.phi_n_AoA[n] + dAoa);
++        cp.theta_n_ZOA[n] += dZoa;
++        for (uint16_t m = 0; m < nRay; ++m) {
++            const uint32_t i = n * nRay + m;
++            cp.phi_n_m_AoD[i] = procAWrapAzimuth(cp.phi_n_m_AoD[i] + dAod);
++            cp.theta_n_m_ZOD[i] += dZod;
++            cp.phi_n_m_AoA[i] = procAWrapAzimuth(cp.phi_n_m_AoA[i] + dAoa);
++            cp.theta_n_m_ZOA[i] += dZoa;
++        }
++    }
++
++    // (7.6-10a) renormalization, then Step 6 with each cluster's shadowing term kept: only the
++    // exponential delay factor of (7.5-5) changes
++    cp.absDelayRef += minDelay * 1.0e-9f;
++    for (uint16_t n = 0; n < nCluster; ++n) {
++        newDelay[n] -= minDelay;
++        powerSum += cp.powers[n];
++        if (DS > 0.0f) {
++            const float dTau = (newDelay[n] - cp.delays[n]) * cTau;
++            cp.powers[n] *= expf(-dTau * (r_tau - 1.0f) / (r_tau * DS));
++        }
++        newPowerSum += cp.powers[n];
++        cp.delays[n] = newDelay[n];
++    }
++    if (newPowerSum > 0.0f) {
++        const float scale = powerSum / newPowerSum;
++        for (uint16_t n = 0; n < nCluster; ++n) {
++            cp.powers[n] *= scale;
++        }
++    }
++}
++
+ // GPU kernel to generate CIR
+ template <typename Tcomplex>
+ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tcomplex>* activeLinkParams,
+@@ -1044,7 +1251,8 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
+                         * (sin_zoa_gcs * cosf(phi_gcs_rad) * utVelocityPolar[0]
+                          + sin_zoa_gcs * sinf(phi_gcs_rad) * utVelocityPolar[1]
+                          + cosf(theta_gcs_rad)             * utVelocityPolar[2])
+-                        / cmnLinkParams->lambda_0 * snapshotTime;
++                        / cmnLinkParams->lambda_0 * (snapshotTime - clusterParams[lspReadIdx].phaseRefTime)
++                        + clusterParams[lspReadIdx].dopplerPhase[rayBase + r];
+                     t6Tab[r * 2] = cosf(doppler_phase);
+                     t6Tab[r * 2 + 1] = sinf(doppler_phase);
+                 }
+@@ -1180,7 +1388,12 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
+                      theta_LOS_ZOD, phi_LOS_AOD, psi_tx_los);
+             float theta_LOS_ZOA_gcs = linkParams[lspReadIdx].theta_LOS_ZOA;
+             float phi_LOS_AOA_gcs = linkParams[lspReadIdx].phi_LOS_AOA;
+-            float d_3d = linkParams[lspReadIdx].d3d;
++            // Under Procedure A the Doppler term carries the LOS phase change of the moving
++            // UT, so the eq 7.5-29 distance phase stays at the drop's distance
++            const float d_3d = sysConfig->enable_procedure_a ? clusterParams[lspReadIdx].losPhaseD3d
++                                                             : linkParams[lspReadIdx].d3d;
++            const float losAcc = clusterParams[lspReadIdx].losDopplerPhase;
++            const Tcomplex losRot = make_cuComplex(cosf(losAcc), sinf(losAcc));
+ 
+             const uint16_t sparse0 = denseToSparse[0];
+             for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
+@@ -1188,8 +1401,11 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
+                     utAntPanelConfig, utAntIdx, theta_LOS_ZOA, phi_LOS_AOA, psi_rx_los,
+                     cellAntPanelConfig, bsAntIdx, theta_LOS_ZOD, phi_LOS_AOD, psi_tx_los,
+                     theta_LOS_ZOA_gcs, phi_LOS_AOA_gcs,
+-                    snapshotTime, utVelocityPolar, cmnLinkParams->lambda_0, d_3d
++                    snapshotTime - clusterParams[lspReadIdx].phaseRefTime,
++                    utVelocityPolar,
++                    cmnLinkParams->lambda_0, d_3d
+                 );
++                H_LOS = cuCmulf(H_LOS, losRot);
+                 Tcomplex& dst = cirCoeBase[(utAntIdx * nCellAnt + bsAntIdx) * N_MAX_TAPS + sparse0];
+                 dst = make_cuComplex(los_scale * H_LOS.x + dst.x, los_scale * H_LOS.y + dst.y);
+             }
+@@ -1225,6 +1441,20 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
+ }
+ 
+ // Host function to launch the GPU kernels
++template <typename Tscalar, typename Tcomplex>
++void slsChan<Tscalar, Tcomplex>::procedureAUpdateGPU(float tNow, float dt)
++{
++    const uint32_t threadsPerBlock = std::min(256u, m_topology.nUT);
++    const uint32_t numBlocks = (m_topology.nUT + threadsPerBlock - 1) / threadsPerBlock;
++    procedureAKernel<<<dim3(m_topology.nSite, numBlocks), dim3(threadsPerBlock), 0, m_strm>>>(
++        m_d_utParams, m_d_linkParams, m_d_cmnLinkParams, m_d_clusterParams, m_topology.nUT, tNow,
++        dt, m_randSeed);
++    CHECK_CUDAERROR(cudaGetLastError());
++    CHECK_CUDAERROR(cudaMemcpyAsync(m_clusterParams.data(), m_d_clusterParams,
++                                    m_clusterParams.size() * sizeof(ClusterParams),
++                                    cudaMemcpyDeviceToHost, m_strm));
++}
++
+ template <typename Tscalar, typename Tcomplex>
+ void slsChan<Tscalar, Tcomplex>::calClusterRayGPU()
+ {
+-- 
+2.43.0
+
+
+From 287809e8b80214f0b0abf931f1496bc5114e6d76 Mon Sep 17 00:00:00 2001
+From: Gabriel Ferreira <gabrielcarvfer@gmail.com>
+Date: Sun, 1 Nov 2026 19:16:34 +0100
+Subject: [PATCH 4/5] gpu3GPPChan: Regenerate a link when its LOS override
+ changes
+
+ns-3 owns the LOS condition of every link (its channel condition model is itself spatially consistent) and pushes it to the generator with setLosOverride() whenever a terminal crosses a LOS/NLOS boundary. setLosOverride() armed a regeneration, but run() overwrote the armed flags with the per-run update mode, which under Procedure A (enable_per_tti_lsp = 0) regenerates nothing, so a link kept the LSPs and clusters of its constructor-time LOS draw, for example a LOS K-factor and spreads on a link that had become NLOS.
+
+run() now keeps a regeneration that a setter armed. Under Procedure A only the links whose override changed are redrawn, and the others keep their evolved state; regenerating every link whenever one of hundreds of terminals changes condition would reset the evolution of all of them and bring back the independent realization per update that Procedure A replaces. A full regeneration armed by setLinkSiteLocations() or clearLosOverride() still covers every link and clears the per-link mask.
+---
+ .../gpu3GPPChan/src/sls_chan_src/sls_chan.cu  | 51 +++++++++++++++++--
+ .../gpu3GPPChan/src/sls_chan_src/sls_chan.cuh | 18 +++++++
+ 2 files changed, 66 insertions(+), 3 deletions(-)
+
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
+index b88ff45..fdb401e 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
+@@ -552,9 +552,34 @@ void slsChan<Tscalar, Tcomplex>::run(const float refTime,
+     }
+ 
+     // Regenerate large scale parameters if not in continuous fading mode or location changed
+-    if (needLinkUpdate) {
+-        m_updatePLAndPenetrationLoss = m_sysConfig->enable_per_tti_lsp >= 1;
+-        m_updateAllLSPs = m_sysConfig->enable_per_tti_lsp == 2;
++    // A regeneration armed by setLosOverride() or reset() must survive the per-run
++    // flags, or the LSPs and clusters keep the LOS state they were drawn with
++    const bool armedRegen = m_updateAllLSPs;
++    // Under Procedure A a masked regeneration redraws only the links whose LOS override
++    // changed: move the geometry of every link first, keep a copy, regenerate, then put
++    // the unchanged links back
++    const bool maskedRegen = armedRegen && m_sysConfig && m_sysConfig->enable_procedure_a &&
++                             !m_regenMask.empty() && m_simConfig->cpu_only_mode == 0;
++    std::vector<LinkParams> keptLinks;
++    std::vector<ClusterParams> keptClusters;
++    if (maskedRegen) {
++        m_updatePLAndPenetrationLoss = false;
++        m_updateAllLSPs = false;
++        const bool losState = m_updateLosState;
++        m_updateLosState = false;
++        calLinkParamGPU();
++        CHECK_CUDAERROR(cudaMemcpyAsync(m_clusterParams.data(), m_d_clusterParams,
++                                        m_clusterParams.size() * sizeof(ClusterParams),
++                                        cudaMemcpyDeviceToHost, m_strm));
++        CHECK_CUDAERROR(cudaStreamSynchronize(m_strm));
++        keptLinks = m_linkParams;
++        keptClusters = m_clusterParams;
++        m_updateLosState = losState;
++    }
++    if (needLinkUpdate || armedRegen) {
++        m_updatePLAndPenetrationLoss =
++            armedRegen || m_updatePLAndPenetrationLoss || m_sysConfig->enable_per_tti_lsp >= 1;
++        m_updateAllLSPs = armedRegen || m_sysConfig->enable_per_tti_lsp == 2;
+         if (m_simConfig->cpu_only_mode == 1) {
+             calLinkParam();
+         } else {
+@@ -571,6 +596,25 @@ void slsChan<Tscalar, Tcomplex>::run(const float refTime,
+         }
+     }
+ 
++    if (maskedRegen) {
++        CHECK_CUDAERROR(cudaStreamSynchronize(m_strm));
++        for (size_t i = 0; i < m_regenMask.size(); ++i) {
++            if (!m_regenMask[i]) {
++                m_linkParams[i] = keptLinks[i];
++                m_clusterParams[i] = keptClusters[i];
++            }
++        }
++        CHECK_CUDAERROR(cudaMemcpyAsync(m_d_linkParams, m_linkParams.data(),
++                                        m_linkParams.size() * sizeof(LinkParams),
++                                        cudaMemcpyHostToDevice, m_strm));
++        CHECK_CUDAERROR(cudaMemcpyAsync(m_d_clusterParams, m_clusterParams.data(),
++                                        m_clusterParams.size() * sizeof(ClusterParams),
++                                        cudaMemcpyHostToDevice, m_strm));
++    }
++    if (armedRegen) {
++        m_regenMask.clear();
++    }
++
+     // reset update flags
+     m_updatePerTTILinkParams = false;
+     m_updatePLAndPenetrationLoss = false;
+@@ -773,6 +817,7 @@ void slsChan<Tscalar, Tcomplex>::reset()
+     m_updatePLAndPenetrationLoss = true;
+     m_updateAllLSPs = true;
+     m_updateLosState = true;  // Reset LOS state so it will be regenerated
++    m_regenMask.clear();      // a reset redraws every link
+     // those flags will be reset in run()
+ }
+ 
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
+index 08d7bdd..cca9c33 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
+@@ -459,8 +459,22 @@ public:
+                 return false;
+             }
+         }
++        // Under Procedure A only the links whose override changed are redrawn; the
++        // others keep their evolved state. A pending full regeneration stays full.
++        const bool fullPending = m_updateAllLSPs && m_regenMask.empty();
++        if (!fullPending && m_losOverride.size() == nLinks) {
++            if (m_regenMask.size() != nLinks) {
++                m_regenMask.assign(nLinks, 0);
++            }
++            for (size_t i = 0; i < nLinks; ++i) {
++                m_regenMask[i] |= (m_losOverride[i] != losInd[i]) ? 1 : 0;
++            }
++        } else {
++            m_regenMask.clear();
++        }
+         m_losOverride.assign(losInd, losInd + nLinks);
+         m_losOverrideDirty = true;
++        // LOS conditions the LSPs and cluster params: arm a regeneration
+         m_updateLosState = true;
+         m_updateAllLSPs = true;
+         m_updatePLAndPenetrationLoss = true;
+@@ -481,6 +495,7 @@ public:
+                 m_linkSiteXy.clear();
+                 m_linkSiteXyDirty = false;
+                 m_updateAllLSPs = true;
++                m_regenMask.clear();  // a full regeneration covers every link
+                 m_updatePLAndPenetrationLoss = true;
+             }
+             return true;
+@@ -499,6 +514,7 @@ public:
+         m_linkSiteXy.assign(siteXy, siteXy + 2 * nLinks);
+         m_linkSiteXyDirty = true;
+         m_updateAllLSPs = true;
++        m_regenMask.clear();  // a full regeneration covers every link
+         m_updatePLAndPenetrationLoss = true;
+         return true;
+     }
+@@ -514,6 +530,7 @@ public:
+         if (hadOverride) {
+             m_updateLosState = true;
+             m_updateAllLSPs = true;
++            m_regenMask.clear();  // a full regeneration covers every link
+             m_updatePLAndPenetrationLoss = true;
+         }
+     }
+@@ -1255,6 +1272,7 @@ private:
+ 
+     // Per-link LOS override; the device copy is allocated lazily outside kernels.
+     std::vector<uint8_t> m_losOverride;
++    std::vector<uint8_t> m_regenMask; ///< per link: 1 = redraw at the armed regeneration; empty = all links
+     uint8_t* m_d_losOverride{};
+     size_t m_losOverrideCapacity{};
+     bool m_losOverrideDirty{};
+-- 
+2.43.0
+
+
+From ce50d9a7ee0e46cb0ce7ed3e8315f828a6487256 Mon Sep 17 00:00:00 2001
+From: Gabriel Ferreira <gabrielcarvfer@gmail.com>
+Date: Thu, 17 Dec 2026 17:00:49 +0100
+Subject: [PATCH 5/5] gpu3GPPChan: Add a consistency test for Procedure A,
+ wraparound and LOS overrides
+
+sls_chan_consistency_test checks the features a system-level simulator drives between run() calls, so that they can be validated on any CUDA machine without the calibration container: it needs no input file, runs in about 20 s, and its exit code is the number of failed checks.
+
+The topology is a seven-site UMa cluster with 210 outdoor UTs at 30 km/h, and where possible the expected values come from the geometry the test sets up rather than from a second implementation of the equations. In LOS, Step 7 aligns the zero-delay cluster with the LOS direction and its delay is the LOS distance, so Procedure A must move it as the geometric LOS direction moves, and the LOS Doppler phase must advance with the 3D distance. The other Procedure A checks are invariants of (7.6-9), (7.6-10a) and Step 6 (bounded delay steps, zero delay of the first cluster, conserved total power, ray offsets), rest, step-size convergence, and the delay and angle spread distributions after 2 s against the drop's. The wraparound checks compare every link's distances and LOS angles with those of its own site copy and require site positions equal to the cells' to reproduce the realization bit for bit. The LOS override checks require a LOS flip under Procedure A to leave every other link bit for bit as in a run without it, and a LOS flip followed by a site move to regenerate the moved site's links.
+
+test/README.md lists every check and what it validates.
+---
+ testBenches/gpu3GPPChan/CMakeLists.txt        |   1 +
+ testBenches/gpu3GPPChan/test/README.md        |  38 +-
+ .../test/sls_chan_consistency/CMakeLists.txt  |  33 +
+ .../test/sls_chan_consistency/dummy.cu        |  20 +
+ .../sls_chan_consistency_test.cpp             | 853 ++++++++++++++++++
+ 5 files changed, 944 insertions(+), 1 deletion(-)
+ create mode 100644 testBenches/gpu3GPPChan/test/sls_chan_consistency/CMakeLists.txt
+ create mode 100644 testBenches/gpu3GPPChan/test/sls_chan_consistency/dummy.cu
+ create mode 100644 testBenches/gpu3GPPChan/test/sls_chan_consistency/sls_chan_consistency_test.cpp
+
+diff --git a/testBenches/gpu3GPPChan/CMakeLists.txt b/testBenches/gpu3GPPChan/CMakeLists.txt
+index b8a7092..56276ac 100644
+--- a/testBenches/gpu3GPPChan/CMakeLists.txt
++++ b/testBenches/gpu3GPPChan/CMakeLists.txt
+@@ -21,3 +21,4 @@ if(NOT TARGET gpu3gppchan)
+ endif()
+ 
+ add_subdirectory(examples)
++add_subdirectory(test/sls_chan_consistency)
+diff --git a/testBenches/gpu3GPPChan/test/README.md b/testBenches/gpu3GPPChan/test/README.md
+index 2a5d721..3aad248 100644
+--- a/testBenches/gpu3GPPChan/test/README.md
++++ b/testBenches/gpu3GPPChan/test/README.md
+@@ -33,7 +33,8 @@ test/
+ ├── check_ks_gate.py          # KS gate / threshold derivation
+ ├── apply_sweep_params.py     # expands sweep_params.yaml into variant configs
+ ├── sweep_params.yaml         # EDITABLE sweep specification
+-└── ks_thresholds.yaml        # generated KS thresholds (see below)
++├── ks_thresholds.yaml        # generated KS thresholds (see below)
++└── sls_chan_consistency/     # Procedure A, wraparound and LOS override consistency test
+ ```
+ 
+ Results land in `./gpu3gppchan_cicd_results/` under the current working
+@@ -129,6 +130,41 @@ scenarios and sanitizer tools retain full kernel instrumentation. Each
+ variant's full output is kept in `runs/<variant>/run.log`; bulky H5 artifacts
+ are deleted on pass unless `--keep-artifacts` is given.
+ 
++## Consistency test (Procedure A, wraparound, LOS override)
++
++`sls_chan_consistency/sls_chan_consistency_test` checks the features a system-level
++simulator such as ns-3 5G-LENA drives between `run()` calls: TR 38.901 Sec. 7.6.3.2
++Procedure A (`enable_procedure_a`), per-link site positions for wraparound
++(`setLinkSiteLocations()`) and the regeneration of links whose LOS override changes
++(`setLosOverride()`). It builds with the examples (target `sls_chan_consistency_test`),
++needs no input file and no container, runs in about 20 s on a laptop GPU, and its exit
++code is the number of failed checks. `--seed N` changes the drop and `--only NAME` runs
++one group (`zero_velocity`, `invariants`, `los_tracking`, `step_size`, `statistics`,
++`site_positions`, `los_regeneration`).
++
++The topology is a seven-site UMa cluster (500 m ISD, one sector per site) with 210
++outdoor UTs moving at 30 km/h. Where possible the expected values come from the geometry
++the test sets up, not from a second implementation of the equations:
++
++| Check | What it validates |
++| --- | --- |
++| `procA_zero_velocity` | UTs at rest keep the drop's cluster delays, powers and directions over 20 updates. |
++| `procA_delay_step` | Each update moves a relative cluster delay by at most 2 \|v\| dt / c, (7.6-9) and (7.6-10a). |
++| `procA_delay_origin` | The first cluster stays at zero delay after the renormalization (7.6-10a). |
++| `procA_power_sum` | The total cluster power is kept when the powers are re-derived from the moved delays (Step 6). |
++| `procA_ray_offsets` | The rays keep their azimuth offsets to the moved cluster means. |
++| `procA_los_alignment_at_drop` | In LOS the zero-delay cluster points along the geometric LOS direction at the drop (Step 7). |
++| `procA_los_tracking` | That cluster follows the geometric LOS direction over 16.7 m of motion (0.1 deg tolerance, against a median change of 1 deg). |
++| `procA_los_doppler_phase` | The accumulated LOS Doppler phase is the integral of 2 pi / lambda (r . v) dt along the trajectory. |
++| `procA_step_size` | 10 ms and 5 ms updates over 1 s give the same NLOS cluster directions within 0.05 deg. |
++| `procA_spread_statistics` | The delay and arrival angle spread distributions after 2 s match the drop's (two-sample KS at the 1% level). |
++| `wrap_geometry_reference` | Without the override, distances and LOS angles are those of the cell positions. |
++| `wrap_identity` | Site positions equal to the cells' reproduce the realization bit for bit. |
++| `wrap_geometry` | With each link at the closest wrapped copy of its site, every link's distances and LOS angles are those of its own copy. |
++| `wrap_clear` | Clearing the override restores the cells' geometry. |
++| `los_override_one_link` | Under Procedure A a LOS flip redraws that link only; every other link stays bit for bit as in a run without the flip. |
++| `los_override_with_site_move` | A LOS flip followed by a site move in the same update still regenerates every link of the moved site: their pathloss matches a run with the site move alone. |
++
+ ## Known quirks
+ 
+ - CPU-only variants (`cpu_only_mode: 1`) automatically run without
+diff --git a/testBenches/gpu3GPPChan/test/sls_chan_consistency/CMakeLists.txt b/testBenches/gpu3GPPChan/test/sls_chan_consistency/CMakeLists.txt
+new file mode 100644
+index 0000000..62d0512
+--- /dev/null
++++ b/testBenches/gpu3GPPChan/test/sls_chan_consistency/CMakeLists.txt
+@@ -0,0 +1,33 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++add_executable(sls_chan_consistency_test
++    dummy.cu
++    sls_chan_consistency_test.cpp
++)
++
++target_link_libraries(sls_chan_consistency_test
++    PRIVATE
++    gpu3gppchan
++    CUDA::cudart
++    CUDA::curand
++)
++
++target_include_directories(sls_chan_consistency_test
++    PRIVATE
++    ${YAML_CPP_INCLUDE_DIRS}
++    ../../src
++    ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES}
++)
+diff --git a/testBenches/gpu3GPPChan/test/sls_chan_consistency/dummy.cu b/testBenches/gpu3GPPChan/test/sls_chan_consistency/dummy.cu
+new file mode 100644
+index 0000000..f0ba591
+--- /dev/null
++++ b/testBenches/gpu3GPPChan/test/sls_chan_consistency/dummy.cu
+@@ -0,0 +1,20 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++__global__ void dummy()
++{
++} 
+\ No newline at end of file
+diff --git a/testBenches/gpu3GPPChan/test/sls_chan_consistency/sls_chan_consistency_test.cpp b/testBenches/gpu3GPPChan/test/sls_chan_consistency/sls_chan_consistency_test.cpp
+new file mode 100644
+index 0000000..60cc3a1
+--- /dev/null
++++ b/testBenches/gpu3GPPChan/test/sls_chan_consistency/sls_chan_consistency_test.cpp
+@@ -0,0 +1,853 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// Consistency tests of the system-level channel for TR 38.901 Sec. 7.6.3.2 Procedure A
++// (enable_procedure_a), per-link site positions for wraparound (setLinkSiteLocations) and
++// the regeneration of links whose LOS override changes (setLosOverride).
++//
++// Where possible the expected values come from the geometry the test itself sets up, not
++// from a second implementation of the model equations: in LOS the first cluster is aligned
++// with the LOS direction (Step 7) and its delay is the LOS distance, so Procedure A has to
++// move it exactly as the geometric LOS direction moves, and the Doppler phase of the LOS ray
++// has to advance by 2 pi / lambda times the reduction of the 3D distance.
++//
++// Usage: sls_chan_consistency_test [--seed N]. Exit code = number of failed checks.
++
++#include "gpu3gppchanApi.hpp"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <memory>
++#include <random>
++#include <string>
++#include <vector>
++
++namespace {
++
++constexpr double kPi = 3.14159265358979323846;
++constexpr double kC = 3.0e8;          // speed of light used by the model [m/s]
++constexpr double kFc = 3.5e9;         // carrier frequency [Hz]
++constexpr double kIsd = 500.0;        // UMa inter-site distance [m]
++constexpr double kHBs = 25.0;         // BS height [m]
++constexpr double kHUt = 1.5;          // UT height [m]
++constexpr double kSpeed = 30.0 / 3.6; // UT speed [m/s]
++constexpr uint32_t kNSite = 7;
++constexpr uint32_t kNUt = 210;
++constexpr uint32_t kNLink = kNSite * kNUt;
++
++int g_failures = 0;
++uint32_t g_seed = 1;
++
++void check(bool ok, const char* name, const std::string& detail)
++{
++    std::printf("[%s] %s: %s\n", ok ? "PASS" : "FAIL", name, detail.c_str());
++    if (!ok) {
++        ++g_failures;
++    }
++}
++
++std::string fmt(const char* f, double a, double b = 0.0, double c = 0.0, double d = 0.0)
++{
++    char buf[256];
++    std::snprintf(buf, sizeof(buf), f, a, b, c, d);
++    return buf;
++}
++
++double wrapDeg(double d)
++{
++    d = std::fmod(d + 180.0, 360.0);
++    return (d < 0.0 ? d + 360.0 : d) - 180.0;
++}
++
++double wrapRad(double r)
++{
++    r = std::fmod(r + kPi, 2.0 * kPi);
++    return (r < 0.0 ? r + 2.0 * kPi : r) - kPi;
++}
++
++struct Xy {
++    double x;
++    double y;
++};
++
++// Geometric LOS quantities of a BS at (site, kHBs) and a UT at (ut, kHUt), with the model's
++// conventions: AOD from BS to UT, AOA opposite, ZOD from the height difference.
++struct LosGeometry {
++    double d2d, d3d, aod, aoa, zod, zoa;
++};
++
++LosGeometry losGeometry(const Xy& site, const Xy& ut)
++{
++    LosGeometry g;
++    const double dx = ut.x - site.x;
++    const double dy = ut.y - site.y;
++    const double dz = kHBs - kHUt;
++    g.d2d = std::hypot(dx, dy);
++    g.d3d = std::hypot(g.d2d, dz);
++    g.aod = std::atan2(dy, dx) * 180.0 / kPi;
++    g.aoa = wrapDeg(g.aod + 180.0);
++    g.zod = 180.0 - std::acos(dz / g.d3d) * 180.0 / kPi;
++    g.zoa = 180.0 - g.zod;
++    return g;
++}
++
++// The seven-site hexagonal cluster (centre plus first ring) and the six translations that
++// wrap it around itself: the cluster tiles the plane with period 2 a1 + a2 and its rotations.
++std::vector<Xy> sitePositions()
++{
++    std::vector<Xy> s{{0.0, 0.0}};
++    for (int k = 0; k < 6; ++k) {
++        s.push_back({kIsd * std::cos(k * kPi / 3.0), kIsd * std::sin(k * kPi / 3.0)});
++    }
++    return s;
++}
++
++std::vector<Xy> wrapTranslations()
++{
++    std::vector<Xy> t;
++    const double bx = 2.5 * kIsd;
++    const double by = std::sqrt(3.0) / 2.0 * kIsd;
++    for (int k = 0; k < 6; ++k) {
++        const double a = k * kPi / 3.0;
++        t.push_back({bx * std::cos(a) - by * std::sin(a), bx * std::sin(a) + by * std::cos(a)});
++    }
++    return t;
++}
++
++struct Drop {
++    std::vector<Xy> ut;               // UT positions at t = 0
++    std::vector<std::array<float, 3>> vel;
++};
++
++// Outdoor UTs dropped uniformly in a disc around the centre site, at least 60 m from every
++// site, moving at kSpeed in a random direction (or standing still)
++Drop makeDrop(bool moving)
++{
++    std::mt19937 rng(12345u + g_seed);
++    std::uniform_real_distribution<double> u01(0.0, 1.0);
++    const auto sites = sitePositions();
++    Drop sc;
++    while (sc.ut.size() < kNUt) {
++        const double r = 650.0 * std::sqrt(u01(rng));
++        const double a = 2.0 * kPi * u01(rng);
++        const Xy p{r * std::cos(a), r * std::sin(a)};
++        bool ok = true;
++        for (const auto& s : sites) {
++            ok = ok && std::hypot(p.x - s.x, p.y - s.y) > 60.0;
++        }
++        if (!ok) {
++            continue;
++        }
++        const double h = 2.0 * kPi * u01(rng);
++        sc.ut.push_back(p);
++        sc.vel.push_back({moving ? static_cast<float>(kSpeed * std::cos(h)) : 0.0f,
++                          moving ? static_cast<float>(kSpeed * std::sin(h)) : 0.0f,
++                          0.0f});
++    }
++    return sc;
++}
++
++AntPanelConfig panel(uint16_t nAnt, std::array<uint16_t, 5> size, uint8_t model)
++{
++    AntPanelConfig p;
++    p.nAnt = nAnt;
++    for (int i = 0; i < 5; ++i) {
++        p.antSize[i] = size[i];
++    }
++    p.antSpacing[0] = 0.0f;
++    p.antSpacing[1] = 0.0f;
++    p.antSpacing[2] = 0.5f;
++    p.antSpacing[3] = 0.5f;
++    p.antModel = model;
++    return p;
++}
++
++// One channel model on the test topology, with the UTs moved along their velocities
++class Harness {
++public:
++    Harness(const Drop& sc, bool procedureA)
++        : m_sc(sc)
++    {
++        m_sim = SimConfig{};
++        m_sim.center_freq_hz = static_cast<float>(kFc);
++        m_sim.bandwidth_hz = 20e6f;
++        m_sim.sc_spacing_hz = 30e3f;
++        m_sim.fft_size = 1024;
++        m_sim.n_prb = 51;
++        m_sim.n_prbg = 51;
++        m_sim.n_snapshot_per_slot = 1;
++        m_sim.run_mode = 0;
++        m_sim.internal_memory_mode = 1;
++
++        m_sys = SystemLevelConfig{};
++        m_sys.scenario = Scenario::UMa;
++        m_sys.isd = static_cast<float>(kIsd);
++        m_sys.n_site = kNSite;
++        m_sys.n_sector_per_site = 1;
++        m_sys.n_ut = kNUt;
++        m_sys.o2i_building_penetr_loss_ind = 0;
++        m_sys.enable_per_tti_lsp = 0;
++        m_sys.enable_procedure_a = procedureA ? 1 : 0;
++
++        m_link = LinkLevelConfig{};
++        m_link.velocity[0] = 1.0e-3f;
++
++        const auto sites = sitePositions();
++        std::vector<CellParam> cells;
++        for (uint32_t c = 0; c < kNSite; ++c) {
++            cells.emplace_back(c, c, Coordinate(sites[c].x, sites[c].y, kHBs), 0);
++        }
++        std::vector<UtParamCfg> uts;
++        for (uint32_t u = 0; u < kNUt; ++u) {
++            UtParamCfg ut(u, Coordinate(sc.ut[u].x, sc.ut[u].y, kHUt), /*outdoor_ind=*/1, 1);
++            ut.velocity[0] = sc.vel[u][0];
++            ut.velocity[1] = sc.vel[u][1];
++            ut.velocity[2] = sc.vel[u][2];
++            uts.push_back(ut);
++        }
++        std::vector<AntPanelConfig> panels{panel(4, {1, 1, 1, 2, 2}, 1), panel(2, {1, 1, 1, 1, 2}, 0)};
++        m_ext = ExternalConfig(cells, uts, panels);
++
++        m_model.reset(createStatisChanModelFloat(&m_sim, &m_sys, &m_link, &m_ext, g_seed, nullptr));
++        if (!m_model) {
++            std::fprintf(stderr, "could not create the channel model\n");
++            std::exit(1000);
++        }
++        for (uint32_t c = 0; c < kNSite; ++c) {
++            m_cells.push_back(static_cast<uint16_t>(c));
++        }
++        std::vector<uint16_t> all(kNUt);
++        for (uint32_t u = 0; u < kNUt; ++u) {
++            all[u] = static_cast<uint16_t>(u);
++        }
++        m_uts.assign(kNSite, all);
++    }
++
++    // UT position at time t
++    Xy utAt(uint32_t u, double t) const
++    {
++        return {m_sc.ut[u].x + m_sc.vel[u][0] * t, m_sc.ut[u].y + m_sc.vel[u][1] * t};
++    }
++
++    void run(float t)
++    {
++        std::vector<Coordinate> loc;
++        for (uint32_t u = 0; u < kNUt; ++u) {
++            const Xy p = utAt(u, t);
++            loc.emplace_back(static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(kHUt));
++        }
++        m_model->run(t, 1, m_cells, m_uts, loc);
++        m_t = t;
++    }
++
++    bool setLos(const std::vector<uint8_t>& los)
++    {
++        return setStatisChanModelLosOverride(m_model.get(), los.data(), los.size());
++    }
++
++    bool setSites(const std::vector<float>& xy)
++    {
++        return setStatisChanModelLinkSiteLocations(m_model.get(), xy.empty() ? nullptr : xy.data(),
++                                                   xy.size() / 2);
++    }
++
++    const LinkParams& link(uint32_t l) const { return getStatisChanModelLinkParamsHost(m_model.get())[l]; }
++    const ClusterParams& clusters(uint32_t l) const
++    {
++        return getStatisChanModelClusterParamsHost(m_model.get())[l];
++    }
++    std::vector<ClusterParams> clusterSnapshot() const
++    {
++        const ClusterParams* p = getStatisChanModelClusterParamsHost(m_model.get());
++        return std::vector<ClusterParams>(p, p + kNLink);
++    }
++    std::vector<LinkParams> linkSnapshot() const
++    {
++        const LinkParams* p = getStatisChanModelLinkParamsHost(m_model.get());
++        return std::vector<LinkParams>(p, p + kNLink);
++    }
++
++private:
++    struct Deleter {
++        void operator()(StatisChanModelFloat* m) const { destroyStatisChanModelFloat(m); }
++    };
++    Drop m_sc;
++    SimConfig m_sim;
++    SystemLevelConfig m_sys;
++    LinkLevelConfig m_link;
++    ExternalConfig m_ext;
++    std::unique_ptr<StatisChanModelFloat, Deleter> m_model;
++    std::vector<uint16_t> m_cells;
++    std::vector<std::vector<uint16_t>> m_uts;
++    float m_t = 0.0f;
++};
++
++uint32_t siteOf(uint32_t l) { return l / kNUt; }
++uint32_t utOf(uint32_t l) { return l % kNUt; }
++
++// Index of the first (zero-delay) cluster, the one Step 7 aligns with the LOS direction
++uint32_t firstCluster(const ClusterParams& cp)
++{
++    uint32_t best = 0;
++    for (uint32_t n = 1; n < cp.nCluster; ++n) {
++        if (cp.delays[n] < cp.delays[best]) {
++            best = n;
++        }
++    }
++    return best;
++}
++
++bool sameLink(const LinkParams& a, const LinkParams& b)
++{
++    const float fa[] = {a.d2d, a.d2d_in, a.d2d_out, a.d3d, a.d3d_in, a.d3d_out, a.phi_LOS_AOD,
++                        a.theta_LOS_ZOD, a.phi_LOS_AOA, a.theta_LOS_ZOA, a.pathloss, a.SF, a.K, a.DS,
++                        a.ASD, a.ASA, a.ZSD, a.ZSA, a.delta_tau};
++    const float fb[] = {b.d2d, b.d2d_in, b.d2d_out, b.d3d, b.d3d_in, b.d3d_out, b.phi_LOS_AOD,
++                        b.theta_LOS_ZOD, b.phi_LOS_AOA, b.theta_LOS_ZOA, b.pathloss, b.SF, b.K, b.DS,
++                        b.ASD, b.ASA, b.ZSD, b.ZSA, b.delta_tau};
++    return a.losInd == b.losInd && std::memcmp(fa, fb, sizeof(fa)) == 0;
++}
++
++bool sameClusters(const ClusterParams& a, const ClusterParams& b)
++{
++    if (a.nCluster != b.nCluster || a.nRayPerCluster != b.nRayPerCluster) {
++        return false;
++    }
++    const size_t nc = a.nCluster * sizeof(float);
++    const size_t nr = static_cast<size_t>(a.nCluster) * a.nRayPerCluster * sizeof(float);
++    return std::memcmp(a.delays, b.delays, nc) == 0 && std::memcmp(a.powers, b.powers, nc) == 0 &&
++           std::memcmp(a.phi_n_AoA, b.phi_n_AoA, nc) == 0 && std::memcmp(a.phi_n_AoD, b.phi_n_AoD, nc) == 0 &&
++           std::memcmp(a.theta_n_ZOA, b.theta_n_ZOA, nc) == 0 &&
++           std::memcmp(a.theta_n_ZOD, b.theta_n_ZOD, nc) == 0 &&
++           std::memcmp(a.phi_n_m_AoA, b.phi_n_m_AoA, nr) == 0 &&
++           std::memcmp(a.phi_n_m_AoD, b.phi_n_m_AoD, nr) == 0 &&
++           std::memcmp(a.theta_n_m_ZOA, b.theta_n_m_ZOA, nr) == 0 &&
++           std::memcmp(a.theta_n_m_ZOD, b.theta_n_m_ZOD, nr) == 0 &&
++           std::memcmp(a.dopplerPhase, b.dopplerPhase, nr) == 0 &&
++           std::memcmp(&a.losDopplerPhase, &b.losDopplerPhase, sizeof(float)) == 0;
++}
++
++// Largest deviation of the link geometry from the geometry of the given site positions
++double geometryError(const Harness& h, const std::vector<Xy>& sitePerLink, double t)
++{
++    double err = 0.0;
++    for (uint32_t l = 0; l < kNLink; ++l) {
++        const LosGeometry g = losGeometry(sitePerLink[l], h.utAt(utOf(l), t));
++        const LinkParams& lp = h.link(l);
++        err = std::max({err, std::fabs(lp.d2d - g.d2d) / g.d2d * 1e3, std::fabs(lp.d3d - g.d3d) / g.d3d * 1e3,
++                        std::fabs(wrapDeg(lp.phi_LOS_AOD - g.aod)), std::fabs(wrapDeg(lp.phi_LOS_AOA - g.aoa)),
++                        std::fabs(lp.theta_LOS_ZOD - g.zod), std::fabs(lp.theta_LOS_ZOA - g.zoa)});
++    }
++    return err; // degrees, or per-mille of the distance
++}
++
++std::vector<Xy> cellSitesPerLink()
++{
++    const auto sites = sitePositions();
++    std::vector<Xy> s(kNLink);
++    for (uint32_t l = 0; l < kNLink; ++l) {
++        s[l] = sites[siteOf(l)];
++    }
++    return s;
++}
++
++std::vector<float> flatten(const std::vector<Xy>& s)
++{
++    std::vector<float> xy;
++    for (const auto& p : s) {
++        xy.push_back(static_cast<float>(p.x));
++        xy.push_back(static_cast<float>(p.y));
++    }
++    return xy;
++}
++
++double median(std::vector<double> v)
++{
++    std::sort(v.begin(), v.end());
++    return v.empty() ? 0.0 : v[v.size() / 2];
++}
++
++double ksStatistic(std::vector<double> a, std::vector<double> b)
++{
++    std::sort(a.begin(), a.end());
++    std::sort(b.begin(), b.end());
++    size_t i = 0;
++    size_t j = 0;
++    double d = 0.0;
++    while (i < a.size() && j < b.size()) {
++        const double x = std::min(a[i], b[j]);
++        while (i < a.size() && a[i] <= x) ++i;
++        while (j < b.size() && b[j] <= x) ++j;
++        d = std::max(d, std::fabs(double(i) / a.size() - double(j) / b.size()));
++    }
++    return d;
++}
++
++// Power-weighted rms delay spread [ns] and circular arrival angle spread [deg] of a link
++std::pair<double, double> spreads(const ClusterParams& cp)
++{
++    double p = 0.0, m1 = 0.0, m2 = 0.0, re = 0.0, im = 0.0;
++    for (uint32_t n = 0; n < cp.nCluster; ++n) {
++        p += cp.powers[n];
++        m1 += cp.powers[n] * cp.delays[n];
++        m2 += cp.powers[n] * cp.delays[n] * cp.delays[n];
++        re += cp.powers[n] * std::cos(cp.phi_n_AoA[n] * kPi / 180.0);
++        im += cp.powers[n] * std::sin(cp.phi_n_AoA[n] * kPi / 180.0);
++    }
++    const double ds = std::sqrt(std::max(0.0, m2 / p - (m1 / p) * (m1 / p)));
++    const double r = std::min(1.0, std::hypot(re, im) / p);
++    const double as = std::sqrt(-2.0 * std::log(std::max(r, 1e-12))) * 180.0 / kPi;
++    return {ds, as};
++}
++
++std::vector<uint8_t> forced(uint8_t los) { return std::vector<uint8_t>(kNLink, los); }
++
++// Largest value seen, with the link, cluster and quantity it came from
++struct Worst {
++    double value = 0.0;
++    uint32_t link = 0;
++    uint32_t cluster = 0;
++    const char* what = "-";
++
++    void add(double v, uint32_t l, uint32_t n, const char* w)
++    {
++        if (v > value) {
++            value = v;
++            link = l;
++            cluster = n;
++            what = w;
++        }
++    }
++
++    std::string where() const
++    {
++        char buf[160];
++        std::snprintf(buf, sizeof(buf), "link %u (site %u, UT %u), cluster %u, %s", link, siteOf(link),
++                      utOf(link), cluster, what);
++        return buf;
++    }
++};
++
++// Angle between two directions given as (azimuth, zenith) in degrees; unlike the azimuth
++// difference it stays meaningful near the zenith poles
++double directionAngle(double az1, double zen1, double az2, double zen2)
++{
++    const double d2r = kPi / 180.0;
++    const double x1 = std::sin(zen1 * d2r) * std::cos(az1 * d2r), y1 = std::sin(zen1 * d2r) * std::sin(az1 * d2r);
++    const double x2 = std::sin(zen2 * d2r) * std::cos(az2 * d2r), y2 = std::sin(zen2 * d2r) * std::sin(az2 * d2r);
++    const double dot = x1 * x2 + y1 * y2 + std::cos(zen1 * d2r) * std::cos(zen2 * d2r);
++    return std::acos(std::clamp(dot, -1.0, 1.0)) / d2r;
++}
++
++// ---------------------------------------------------------------------------------------
++// Procedure A
++// ---------------------------------------------------------------------------------------
++
++void testZeroVelocity()
++{
++    Harness h(makeDrop(false), true);
++    h.setLos(forced(0));
++    h.run(0.0f);
++    const auto drop = h.clusterSnapshot();
++    for (int k = 1; k <= 20; ++k) {
++        h.run(0.01f * k);
++    }
++    Worst w;
++    for (uint32_t l = 0; l < kNLink; ++l) {
++        const ClusterParams& a = drop[l];
++        const ClusterParams& b = h.clusters(l);
++        for (uint32_t n = 0; n < a.nCluster; ++n) {
++            w.add(std::fabs(double(a.delays[n]) - b.delays[n]), l, n, "delay [ns]");
++            w.add(std::fabs(double(a.powers[n]) - b.powers[n]) / a.powers[n], l, n, "relative power");
++            w.add(directionAngle(a.phi_n_AoA[n], a.theta_n_ZOA[n], b.phi_n_AoA[n], b.theta_n_ZOA[n]), l, n,
++                  "arrival direction [deg]");
++            w.add(directionAngle(a.phi_n_AoD[n], a.theta_n_ZOD[n], b.phi_n_AoD[n], b.theta_n_ZOD[n]), l, n,
++                  "departure direction [deg]");
++        }
++    }
++    check(w.value < 1e-4, "procA_zero_velocity",
++          fmt("UTs at rest keep the drop's clusters over 20 updates (max change %.2e at ", w.value) + w.where() +
++              ")");
++}
++
++// Per-update invariants of (7.6-9), (7.6-10a) and Step 6, and the rays' offsets to the
++// moved cluster means, on NLOS links
++void testUpdateInvariants()
++{
++    Harness h(makeDrop(true), true);
++    h.setLos(forced(0));
++    h.run(0.0f);
++    const double dt = 0.01;
++    const double bound = 2.0 * kSpeed * dt / kC * 1e9; // ns
++    double worstDelay = 0.0, worstPower = 0.0, worstMin = 0.0, worstRay = 0.0;
++    auto prev = h.clusterSnapshot();
++    for (int k = 1; k <= 50; ++k) {
++        h.run(static_cast<float>(dt * k));
++        for (uint32_t l = 0; l < kNLink; ++l) {
++            const ClusterParams& a = prev[l];
++            const ClusterParams& b = h.clusters(l);
++            double pa = 0.0, pb = 0.0, mn = 1e30;
++            for (uint32_t n = 0; n < a.nCluster; ++n) {
++                worstDelay = std::max(worstDelay, std::fabs(double(b.delays[n]) - a.delays[n]) / bound);
++                pa += a.powers[n];
++                pb += b.powers[n];
++                mn = std::min(mn, double(b.delays[n]));
++                for (uint32_t m = 0; m < a.nRayPerCluster; ++m) {
++                    const uint32_t i = n * a.nRayPerCluster + m;
++                    worstRay = std::max({worstRay,
++                                         std::fabs(wrapDeg((b.phi_n_m_AoA[i] - b.phi_n_AoA[n]) -
++                                                           (a.phi_n_m_AoA[i] - a.phi_n_AoA[n]))),
++                                         std::fabs(wrapDeg((b.phi_n_m_AoD[i] - b.phi_n_AoD[n]) -
++                                                           (a.phi_n_m_AoD[i] - a.phi_n_AoD[n])))});
++                }
++            }
++            worstPower = std::max(worstPower, std::fabs(pb - pa) / pa);
++            worstMin = std::max(worstMin, std::fabs(mn));
++        }
++        prev = h.clusterSnapshot();
++    }
++    check(worstDelay <= 1.0 + 1e-3, "procA_delay_step",
++          fmt("cluster delays move at most 2 |v| dt / c per update (worst %.3f of the bound)", worstDelay));
++    check(worstMin < 1e-3, "procA_delay_origin",
++          fmt("the first cluster stays at zero delay after (7.6-10a) (worst %.2e ns)", worstMin));
++    check(worstPower < 1e-5, "procA_power_sum",
++          fmt("the total cluster power is kept (worst relative change %.2e)", worstPower));
++    check(worstRay < 1e-3, "procA_ray_offsets",
++          fmt("the rays keep their azimuth offsets to the cluster means (worst %.2e deg)", worstRay));
++}
++
++// In LOS the first cluster must follow the geometric LOS direction, and the LOS Doppler phase
++// must follow the 3D distance, as the UT moves 16.7 m
++void testLosTracking()
++{
++    const Drop sc = makeDrop(true);
++    Harness h(sc, true);
++    h.setLos(forced(1));
++    h.run(0.0f);
++    const auto sites = cellSitesPerLink();
++
++    // The LOS cluster is the zero-delay one at the drop; later another cluster's relative
++    // delay may drop below it, so it is followed by index
++    std::vector<uint32_t> losCluster(kNLink);
++    double dropAlign = 0.0;
++    for (uint32_t l = 0; l < kNLink; ++l) {
++        const ClusterParams& cp = h.clusters(l);
++        const uint32_t n = firstCluster(cp);
++        losCluster[l] = n;
++        const LosGeometry g = losGeometry(sites[l], h.utAt(utOf(l), 0.0));
++        dropAlign = std::max({dropAlign, std::fabs(wrapDeg(cp.phi_n_AoD[n] - g.aod)),
++                              std::fabs(wrapDeg(cp.phi_n_AoA[n] - g.aoa)), std::fabs(cp.theta_n_ZOD[n] - g.zod),
++                              std::fabs(cp.theta_n_ZOA[n] - g.zoa)});
++    }
++    check(dropAlign < 1e-2, "procA_los_alignment_at_drop",
++          fmt("the first LOS cluster points along the LOS direction at the drop (max %.2e deg)", dropAlign));
++
++    const double dt = 0.01;
++    const int steps = 200;
++    const double k = 2.0 * kPi * kFc / kC;
++    std::vector<double> riemann(kNLink, 0.0);
++    for (int s = 1; s <= steps; ++s) {
++        const double t0 = dt * (s - 1);
++        for (uint32_t l = 0; l < kNLink; ++l) {
++            // Phase of the LOS ray over the interval, with the direction that held at its start
++            const LosGeometry g = losGeometry(sites[l], h.utAt(utOf(l), t0));
++            const double zoa = g.zoa * kPi / 180.0;
++            const double aoa = g.aoa * kPi / 180.0;
++            const auto& v = sc.vel[utOf(l)];
++            riemann[l] += k * (std::sin(zoa) * std::cos(aoa) * v[0] + std::sin(zoa) * std::sin(aoa) * v[1]) * dt;
++        }
++        h.run(static_cast<float>(dt * s));
++    }
++    const double tEnd = dt * steps;
++
++    Worst track;
++    double phase = 0.0, phaseExact = 0.0;
++    std::vector<double> moved;
++    for (uint32_t l = 0; l < kNLink; ++l) {
++        const ClusterParams& cp = h.clusters(l);
++        const uint32_t n = losCluster[l];
++        const LosGeometry g0 = losGeometry(sites[l], h.utAt(utOf(l), 0.0));
++        const LosGeometry g = losGeometry(sites[l], h.utAt(utOf(l), tEnd));
++        track.add(directionAngle(cp.phi_n_AoD[n], cp.theta_n_ZOD[n], g.aod, g.zod), l, n, "departure direction");
++        track.add(directionAngle(cp.phi_n_AoA[n], cp.theta_n_ZOA[n], g.aoa, g.zoa), l, n, "arrival direction");
++        moved.push_back(directionAngle(g0.aod, g0.zod, g.aod, g.zod));
++        phase = std::max(phase, std::fabs(wrapRad(cp.losDopplerPhase - riemann[l])));
++        phaseExact = std::max(phaseExact, std::fabs(wrapRad(cp.losDopplerPhase - k * (g0.d3d - g.d3d))));
++    }
++    const double med = median(moved);
++    check(med > 1.0 && track.value < 0.1, "procA_los_tracking",
++          fmt("after 2 s at 30 km/h the first LOS cluster is within %.3f deg of the geometric LOS "
++              "direction (median geometric change %.2f deg; worst at ",
++              track.value, med) +
++              track.where() + ")");
++    check(phase < 0.02, "procA_los_doppler_phase",
++          fmt("the LOS Doppler phase is the integral of k (r . v) dt along the trajectory (max error "
++              "%.2e rad; against 2 pi / lambda times the 3D distance change: %.3f rad, the "
++              "first-order step error)",
++              phase, phaseExact));
++}
++
++// Halving the update period must barely change where the NLOS clusters end up
++void testStepSize()
++{
++    const Drop sc = makeDrop(true);
++    Harness a(sc, true);
++    Harness b(sc, true);
++    a.setLos(forced(0));
++    b.setLos(forced(0));
++    a.run(0.0f);
++    b.run(0.0f);
++    const auto drop = a.clusterSnapshot();
++    for (int s = 1; s <= 100; ++s) {
++        a.run(0.01f * s);
++    }
++    for (int s = 1; s <= 200; ++s) {
++        b.run(0.005f * s);
++    }
++    Worst diff;
++    std::vector<double> change;
++    for (uint32_t l = 0; l < kNLink; ++l) {
++        const ClusterParams& ca = a.clusters(l);
++        const ClusterParams& cb = b.clusters(l);
++        for (uint32_t n = 0; n < ca.nCluster; ++n) {
++            diff.add(directionAngle(ca.phi_n_AoA[n], ca.theta_n_ZOA[n], cb.phi_n_AoA[n], cb.theta_n_ZOA[n]), l, n,
++                     "arrival direction");
++            diff.add(directionAngle(ca.phi_n_AoD[n], ca.theta_n_ZOD[n], cb.phi_n_AoD[n], cb.theta_n_ZOD[n]), l, n,
++                     "departure direction");
++            change.push_back(directionAngle(ca.phi_n_AoA[n], ca.theta_n_ZOA[n], drop[l].phi_n_AoA[n],
++                                            drop[l].theta_n_ZOA[n]));
++        }
++    }
++    check(diff.value < 0.05, "procA_step_size",
++          fmt("10 ms and 5 ms updates over 1 s agree within %.3f deg (median arrival direction change "
++              "%.2f deg; worst at ",
++              diff.value, median(change)) +
++              diff.where() + ")");
++}
++
++// The evolved clusters keep the drop's delay and angle spread distributions
++void testStatistics()
++{
++    Harness h(makeDrop(true), true);
++    h.setLos(forced(0));
++    h.run(0.0f);
++    std::vector<double> ds0, as0, ds1, as1;
++    for (uint32_t l = 0; l < kNLink; ++l) {
++        const auto s = spreads(h.clusters(l));
++        ds0.push_back(s.first);
++        as0.push_back(s.second);
++    }
++    for (int s = 1; s <= 200; ++s) {
++        h.run(0.01f * s);
++    }
++    for (uint32_t l = 0; l < kNLink; ++l) {
++        const auto s = spreads(h.clusters(l));
++        ds1.push_back(s.first);
++        as1.push_back(s.second);
++    }
++    // Two-sample KS critical value at the 1% level
++    const double crit = 1.63 * std::sqrt(2.0 / kNLink);
++    const double kds = ksStatistic(ds0, ds1);
++    const double kas = ksStatistic(as0, as1);
++    check(kds < crit && kas < crit, "procA_spread_statistics",
++          fmt("delay and arrival angle spreads after 2 s match the drop (KS %.3f and %.3f, 1%% critical "
++              "value %.3f)",
++              kds, kas, crit));
++}
++
++// ---------------------------------------------------------------------------------------
++// Per-link site positions (wraparound)
++// ---------------------------------------------------------------------------------------
++
++void testSitePositions()
++{
++    const Drop sc = makeDrop(false);
++    const auto cellSites = cellSitesPerLink();
++
++    Harness plain(sc, false);
++    plain.run(0.0f);
++    const double e0 = geometryError(plain, cellSites, 0.0);
++    check(e0 < 1e-2, "wrap_geometry_reference",
++          fmt("without the override the link geometry is the cells' (max error %.2e)", e0));
++
++    Harness same(sc, false);
++    if (!same.setSites(flatten(cellSites))) {
++        check(false, "wrap_identity", "setLinkSiteLocations rejected the cell positions");
++        return;
++    }
++    same.run(0.0f);
++    bool identical = true;
++    for (uint32_t l = 0; l < kNLink; ++l) {
++        identical = identical && sameLink(plain.link(l), same.link(l)) &&
++                    sameClusters(plain.clusters(l), same.clusters(l));
++    }
++    check(identical, "wrap_identity",
++          "site positions equal to the cells' reproduce the realization bit for bit");
++
++    // Each link at the closest wrapped copy of its site
++    const auto t = wrapTranslations();
++    std::vector<Xy> wrapped = cellSites;
++    uint32_t nWrapped = 0;
++    for (uint32_t l = 0; l < kNLink; ++l) {
++        const Xy ut = sc.ut[utOf(l)];
++        double best = std::hypot(ut.x - wrapped[l].x, ut.y - wrapped[l].y);
++        const Xy base = cellSites[l];
++        for (const auto& d : t) {
++            const Xy c{base.x + d.x, base.y + d.y};
++            const double r = std::hypot(ut.x - c.x, ut.y - c.y);
++            if (r < best) {
++                best = r;
++                wrapped[l] = c;
++            }
++        }
++        nWrapped += (wrapped[l].x != base.x || wrapped[l].y != base.y) ? 1 : 0;
++    }
++    Harness wrap(sc, false);
++    if (!wrap.setSites(flatten(wrapped))) {
++        check(false, "wrap_geometry", "setLinkSiteLocations rejected the wrapped positions");
++        return;
++    }
++    wrap.run(0.0f);
++    const double e1 = geometryError(wrap, wrapped, 0.0);
++    check(nWrapped > 0 && e1 < 1e-2, "wrap_geometry",
++          fmt("%.0f of %.0f links see a wrapped site copy, and every link's distances and LOS angles "
++              "are those of its own copy (max error %.2e)",
++              nWrapped, kNLink, e1));
++
++    // Clearing returns to the cells' geometry
++    if (!wrap.setSites({})) {
++        check(false, "wrap_clear", "setLinkSiteLocations rejected the clear");
++        return;
++    }
++    wrap.run(0.01f);
++    const double e2 = geometryError(wrap, cellSites, 0.0);
++    check(e2 < 1e-2, "wrap_clear", fmt("clearing the override restores the cells' geometry (max error %.2e)", e2));
++}
++
++// ---------------------------------------------------------------------------------------
++// LOS override regeneration under Procedure A
++// ---------------------------------------------------------------------------------------
++
++void testLosRegeneration()
++{
++    const Drop sc = makeDrop(true);
++    const uint32_t flipped = 3 * kNUt + 17;
++
++    // Reference: no override change. Test: one link's LOS state flips at the fifth update.
++    Harness ref(sc, true);
++    Harness flip(sc, true);
++    std::vector<uint8_t> none(kNLink, SLS_LOS_OVERRIDE_NONE);
++    ref.setLos(none);
++    flip.setLos(none);
++    for (int s = 0; s <= 10; ++s) {
++        if (s == 5) {
++            std::vector<uint8_t> o = none;
++            o[flipped] = flip.link(flipped).losInd ? 0 : 1;
++            flip.setLos(o);
++        }
++        ref.run(0.01f * s);
++        flip.run(0.01f * s);
++    }
++    uint32_t differ = 0;
++    for (uint32_t l = 0; l < kNLink; ++l) {
++        if (l != flipped && !(sameLink(ref.link(l), flip.link(l)) && sameClusters(ref.clusters(l), flip.clusters(l)))) {
++            ++differ;
++        }
++    }
++    const bool redrawn = flip.link(flipped).losInd != ref.link(flipped).losInd &&
++                         !sameClusters(ref.clusters(flipped), flip.clusters(flipped));
++    check(differ == 0 && redrawn, "los_override_one_link",
++          fmt("a LOS flip redraws that link only (other links differing from the reference: %.0f; "
++              "flipped link redrawn: %.0f)",
++              differ, redrawn ? 1.0 : 0.0));
++
++    // A LOS flip followed by a site move in the same update: the site move arms a regeneration
++    // of every link, which must not shrink to the flipped link. Pathloss depends only on the
++    // geometry and the LOS state, so every link of the moved site whose LOS state agrees must
++    // carry the same, recomputed pathloss as in a model that only saw the site move.
++    Harness moveOnly(sc, true);
++    Harness flipMove(sc, true);
++    moveOnly.setLos(none);
++    flipMove.setLos(none);
++    auto sites = cellSitesPerLink();
++    for (uint32_t l = 0; l < kNUt; ++l) {
++        sites[l].x += 40.0; // site 0 moves 40 m east
++    }
++    std::vector<float> plBefore(kNUt);
++    for (int s = 0; s <= 10; ++s) {
++        if (s == 5) {
++            for (uint32_t l = 0; l < kNUt; ++l) {
++                plBefore[l] = flipMove.link(l).pathloss;
++            }
++            std::vector<uint8_t> o = none;
++            o[flipped] = flipMove.link(flipped).losInd ? 0 : 1;
++            flipMove.setLos(o);
++            flipMove.setSites(flatten(sites));
++            moveOnly.setSites(flatten(sites));
++        }
++        moveOnly.run(0.01f * s);
++        flipMove.run(0.01f * s);
++    }
++    uint32_t compared = 0, stale = 0;
++    std::vector<double> plChange;
++    for (uint32_t l = 0; l < kNUt; ++l) {
++        if (moveOnly.link(l).losInd != flipMove.link(l).losInd) {
++            continue;
++        }
++        ++compared;
++        stale += std::fabs(moveOnly.link(l).pathloss - flipMove.link(l).pathloss) > 1e-3f ? 1 : 0;
++        plChange.push_back(std::fabs(flipMove.link(l).pathloss - plBefore[l]));
++    }
++    check(compared > 50 && stale == 0, "los_override_with_site_move",
++          fmt("after a LOS flip and a site move in one update, %.0f of %.0f compared links of the moved "
++              "site keep a stale pathloss (median pathloss change %.2f dB)",
++              stale, compared, median(plChange)));
++}
++
++} // namespace
++
++int main(int argc, char** argv)
++{
++    std::string only;
++    for (int i = 1; i + 1 < argc; ++i) {
++        if (std::string(argv[i]) == "--seed") {
++            g_seed = static_cast<uint32_t>(std::strtoul(argv[i + 1], nullptr, 10));
++        } else if (std::string(argv[i]) == "--only") {
++            only = argv[i + 1];
++        }
++    }
++    std::printf("gpu3GPPChan consistency tests: UMa, %u sites, %u outdoor UTs, %.1f GHz, seed %u\n", kNSite,
++                kNUt, kFc / 1e9, g_seed);
++    const std::vector<std::pair<const char*, void (*)()>> tests{
++        {"zero_velocity", testZeroVelocity}, {"invariants", testUpdateInvariants},
++        {"los_tracking", testLosTracking},   {"step_size", testStepSize},
++        {"statistics", testStatistics},      {"site_positions", testSitePositions},
++        {"los_regeneration", testLosRegeneration}};
++    for (const auto& t : tests) {
++        if (only.empty() || only == t.first) {
++            t.second();
++        }
++    }
++    std::printf("%d check(s) failed\n", g_failures);
++    return g_failures;
++}
+-- 
+2.43.0
+

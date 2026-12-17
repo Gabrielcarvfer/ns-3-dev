@@ -254,7 +254,7 @@ if(NS3_CU3GPPCHAN)
       "https://github.com/NVIDIA/aerial-cuda-accelerated-ran.git"
       CACHE STRING "Aerial SDK repository to fetch gpu3GPPChan from when CU3GPPCHAN_ROOT is empty"
   )
-  set(NS3_CU3GPPCHAN_TAG "26.2.0" CACHE STRING "Aerial SDK tag to fetch gpu3GPPChan from")
+  set(NS3_CU3GPPCHAN_TAG "26.2.1" CACHE STRING "Aerial SDK tag to fetch gpu3GPPChan from")
   set(NS3_CU3GPPCHAN_CUDA_ARCHITECTURES
       "native"
       CACHE STRING "CUDA architectures to build the fetched gpu3GPPChan for"
@@ -272,9 +272,13 @@ if(NS3_CU3GPPCHAN)
     find_package(Git REQUIRED)
     set(_g3_deps "${CMAKE_BINARY_DIR}/_deps")
     set(_g3_src "${_g3_deps}/gpu3gppchan-src")
-    # ns-3 carries one change to the generator: a per-link site position, so
-    # that under wraparound each terminal sees the wrapped copy of a site.
-    set(_g3_patch "${CMAKE_CURRENT_SOURCE_DIR}/model/gpu3gppchan-link-site-location.patch")
+    # ns-3 carries four changes to the generator and a test of them, as one git
+    # format-patch series: a per-link site position, so that under wraparound
+    # each terminal sees the wrapped copy of a site; per-ray CIR terms shared
+    # across the BS antennas and a separable CRN filter; Procedure A of TR
+    # 38.901 Sec. 7.6.3.2 between updates; the regeneration of a link whose LOS
+    # override changes; and a consistency test of these features.
+    set(_g3_patch "${CMAKE_CURRENT_SOURCE_DIR}/model/gpu3gppchan-ns3.patch")
     file(MD5 "${_g3_patch}" _g3_patch_md5)
     set(_g3_stamp "${NS3_CU3GPPCHAN_REPOSITORY}@${NS3_CU3GPPCHAN_TAG}+${_g3_patch_md5}")
     set(_g3_stamp_file "${_g3_src}.stamp")
