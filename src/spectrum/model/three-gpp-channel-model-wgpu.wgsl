@@ -2131,7 +2131,7 @@ fn drift_cluster_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
         let sZoa = sin(zoa[n] * DEG2RAD); let cZoa = cos(zoa[n] * DEG2RAD);
         let den = 3e8 * prevTau_s;
         nAod[n] = aod[n] + ((-sAod * vpRx.x + cAod * vpRx.y) / (den * pole_safe_sin(sZod)) * dt) * RAD2DEG;
-        nZod[n] = zod[n] + ((cZod * cAod * vpRx.x + cZod * -sAod * vpRx.y) / den * dt) * RAD2DEG;
+        nZod[n] = zod[n] + ((cZod * cAod * vpRx.x + cZod * sAod * vpRx.y) / den * dt) * RAD2DEG;
         nAoa[n] = aoa[n] + ((-sAoa * vpTx.x + cAoa * vpTx.y) / (den * pole_safe_sin(sZoa)) * dt) * RAD2DEG;
         nZoa[n] = zoa[n] + ((cZoa * cAoa * vpTx.x + cZoa * sAoa * vpTx.y) / den * dt) * RAD2DEG;
     }
