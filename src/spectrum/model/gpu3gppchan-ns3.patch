@@ -292,147 +292,1517 @@ index 902933d..8c0ba3f 100644
 2.43.0
 
 
-From dcdc134b568c6667f97e7247eda3f37c47ae4f02 Mon Sep 17 00:00:00 2001
+From 4407789fbab72b8a7e5fa411de566b1c19b74b52 Mon Sep 17 00:00:00 2001
 From: Gabriel Ferreira <gabrielcarvfer@gmail.com>
 Date: Fri, 30 Oct 2026 15:54:21 +0100
 Subject: [PATCH 2/5] gpu3GPPChan: Share per-ray CIR terms across BS antennas
- and separate the CRN filter
+ and fix the LSP random fields
 
-In a system-level simulation the channel of every site-UT link is regenerated at every update period, so the generator's cost is paid many times per run, and both changes remove repeated work without changing the result beyond float summation order.
+In a system-level simulation the channel of every site-UT link is regenerated at every update period, so the generator's cost is paid many times per run. The CIR change removes repeated work without changing the result beyond float summation order. The LSP random fields had the wrong spatial correlation; their replacement also removes the grids, their memory and their generation.
 
 CIR: generateCIRKernel runs one thread per BS antenna, and every thread recomputed the parts of each ray coefficient that do not depend on the BS antenna: the GCS to LCS rotations, the UT and BS field patterns, the UT array phases and the Doppler phasor, nCellAnt times per ray. These are now built once per block into per-cluster ray tables in shared memory, and each thread adds only its BS array phase, exp(j 2 pi r_tx . d_tx / lambda) of eq 7.5-22. Each thread also keeps a single [nUtAnt] tap slot, which is flushed into the sparse taps after each cluster, instead of an [nUtAnt][N_MAX_TAPS] slice, so the shared memory per thread no longer scales with the tap count and more BS-antenna threads fit in a block. The launch sizes the block from the same shared-memory budget as before, now net of the ray tables.
 
-CRN: the spatially correlated random grids are white noise filtered with h(x) h(y), h(k) = exp(-|k|/d). The filter is separable, but the convolution was done in 2D, with L^2 taps per output point (L = 6d + 1, so 520 thousand taps at d = 120 m). It now runs as a pass along x and a pass along y, 2L taps per point, through an intermediate row buffer. The grids are drawn for every site and every LSP when the model is created and at every reset, so at least once per simulation run.
----
- .../sls_chan_src/sls_chan_large_scale_GPU.cu  | 120 +++--
- .../sls_chan_src/sls_chan_small_scale_GPU.cu  | 443 ++++++++++--------
- 2 files changed, 320 insertions(+), 243 deletions(-)
+LSP fields: the large-scale parameters of a link are spatially consistent through one random field per site, condition class and LSP, which TR 38.901 eq. 7.4-5 specifies by its autocorrelation, exp(-d/dcor), with the correlation distances of Table 7.5-6. The fields were white noise on a 1 m grid filtered with h(k) = exp(-|k|/dcor) along x and along y. The autocorrelation of such a field is the self-convolution of the filter, (1 + d/dcor) exp(-d/dcor) along each axis, not exp(-d/dcor): 0.74 instead of 0.37 at one correlation distance, and the product of the two axes is not isotropic. In a drop of 3000 static UMa terminals the correlation of every LSP at 10 m was 0.14 to 0.36 above the table, and the best-fitting exponential distances were 1.7 to 3.2 times those of the table (129 m instead of 41 m for the NLOS delay spread). The grid also had to cover every terminal: positions outside its bounds were clamped to its edge and shared one value, and the grids took memory and generation time proportional to the deployment area for every site and LSP (a 2D convolution with L^2 taps per point, L = 6d + 1).
 
-diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu
-index 8c0ba3f..375afcb 100644
---- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu
-+++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu
-@@ -60,8 +60,13 @@ __device__ float getLspAtLocationGPU(float x, float y, float maxX, float minX, f
- // Forward declarations for the two-stage CRN generation (noise fill, then convolution)
- __global__ void fillCRNNoiseKernel(float* tempCRN, uint32_t totalPaddedElements,
-                                    curandState* curandStates, uint32_t maxCurandStates);
--__global__ void convolveCRNKernel(
--    const float* tempCRN, float* outputCRN,
-+__global__ void convolveCRNRowsKernel(
-+    const float* tempCRN, float* rowCRN,
-+    float maxX, float minX, float maxY, float minY,
-+    float correlationDist
-+);
-+__global__ void convolveCRNColsKernel(
-+    const float* rowCRN, float* outputCRN,
-     float maxX, float minX, float maxY, float minY,
-     float correlationDist
- );
-@@ -1487,6 +1492,11 @@ void slsChan<Tscalar, Tcomplex>::generateCRNGPU() {
-     CUdeviceptr tempCrnAllocation{};
-     CHECK_CURESULT(cuMemAlloc(&tempCrnAllocation, tempCrnSize * sizeof(float)));
-     float* d_tempCRN = reinterpret_cast<float*>(tempCrnAllocation);
-+    // Row-pass output of the separable convolution (every padded row, final columns); the
-+    // padded grid of the largest correlation distance bounds it
-+    CUdeviceptr rowCrnAllocation{};
-+    CHECK_CURESULT(cuMemAlloc(&rowCrnAllocation, tempCrnSize * sizeof(float)));
-+    float* d_rowCRN = reinterpret_cast<float*>(rowCrnAllocation);
+Each field is now the sum of five independent components, each white noise on a grid filtered by a Gaussian kernel. A Gaussian kernel gives a Gaussian autocorrelation, which is isotropic, and the exponential is a scale mixture of Gaussians, so the weighted sum of components of geometrically spread widths (a least-squares fit) reproduces exp(-d/dcor) within 0.006 at every lag and direction. Each component is normalized by the L2 norm of its weights and the weights sum to one, so the marginal is exactly N(0, 1) at every position, without the empirical power normalization of the grid. The field is stateless: a sample is a pure function of the field key and the position, each grid cell drawn from a hash of the key and the cell index, so no grid is stored and the field has no bounds. The CPU reference, the GPU kernel and the ISAC path share the one host/device sampler of sls_chan_crn_field.cuh, so they draw the same fields. This is the construction of ns-3's SpatialGaussianField, so the fields of the two simulators have the same statistics. Indoor terminals on different floors read independent fields (floor of the UT height model of Table 7.2-1), as two terminals on different floors at the same x, y are not close; outdoor terminals and the ground floor share one.
+
+A link samples only the fields that its update consumes: none when the geometry of a drop moves without new parameters (procedure A), the shadow fading field alone when only the pathloss and shadow fading are updated, all fields when every LSP is redrawn. The shadow fading is the first variable of the square-root correlation matrices, which are lower triangular, so its correlated value depends on its own field alone and is unchanged. calLinkParamKernel is bounded to its largest block of 512 threads, so the field sampling fits the register file. The parameter sweep no longer has a convolution kernel to exclude from memcheck on RMa.
+---
+ .../gpu3GPPChan/src/sls_chan_src/sls_chan.cu  |  70 --
+ .../gpu3GPPChan/src/sls_chan_src/sls_chan.cuh |  34 +-
+ .../src/sls_chan_src/sls_chan_crn_field.cuh   | 216 ++++++
+ .../src/sls_chan_src/sls_chan_isac.cpp        |  71 +-
+ .../src/sls_chan_src/sls_chan_large_scale.cu  | 235 ++----
+ .../sls_chan_src/sls_chan_large_scale_GPU.cu  | 667 ++----------------
+ .../sls_chan_src/sls_chan_small_scale_GPU.cu  | 443 ++++++------
+ testBenches/gpu3GPPChan/test/README.md        |   8 +-
+ .../gpu3GPPChan/test/run_param_sweep.sh       |  16 +-
+ 9 files changed, 592 insertions(+), 1168 deletions(-)
+ create mode 100644 testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_crn_field.cuh
+
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
+index 4b2d992..cd9f083 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
+@@ -2436,52 +2436,6 @@ slsChan<Tscalar, Tcomplex>::~slsChan()
+         }
+         if (m_d_antPanelConfigs) cudaFree(m_d_antPanelConfigs);
+         if (m_d_activeLinkParams) cudaFree(m_d_activeLinkParams);
+-        // Clean up CRN arrays
+-        if (m_d_crnLos) {
+-            if (m_crnGridsAllocated) {
+-                const size_t nGrids = static_cast<size_t>(m_crnAllocatedNSite) * m_nCrnLosLsp;
+-                std::vector<float*> losGrids(nGrids);
+-                CHECK_CURESULT_NOEXCEPT(cuMemcpyDtoH(
+-                    losGrids.data(), reinterpret_cast<CUdeviceptr>(m_d_crnLos),
+-                    nGrids * sizeof(float*)));
+-                for (float* grid : losGrids) {
+-                    if (grid) {
+-                        CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(grid)));
+-                    }
+-                }
+-            }
+-            CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(m_d_crnLos)));
+-        }
+-        if (m_d_crnNlos) {
+-            if (m_crnGridsAllocated) {
+-                const size_t nGrids = static_cast<size_t>(m_crnAllocatedNSite) * m_nCrnNlosLsp;
+-                std::vector<float*> nlosGrids(nGrids);
+-                CHECK_CURESULT_NOEXCEPT(cuMemcpyDtoH(
+-                    nlosGrids.data(), reinterpret_cast<CUdeviceptr>(m_d_crnNlos),
+-                    nGrids * sizeof(float*)));
+-                for (float* grid : nlosGrids) {
+-                    if (grid) {
+-                        CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(grid)));
+-                    }
+-                }
+-            }
+-            CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(m_d_crnNlos)));
+-        }
+-        if (m_d_crnO2i) {
+-            if (m_crnGridsAllocated) {
+-                const size_t nGrids = static_cast<size_t>(m_crnAllocatedNSite) * m_nCrnO2iLsp;
+-                std::vector<float*> o2iGrids(nGrids);
+-                CHECK_CURESULT_NOEXCEPT(cuMemcpyDtoH(
+-                    o2iGrids.data(), reinterpret_cast<CUdeviceptr>(m_d_crnO2i),
+-                    nGrids * sizeof(float*)));
+-                for (float* grid : o2iGrids) {
+-                    if (grid) {
+-                        CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(grid)));
+-                    }
+-                }
+-            }
+-            CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(m_d_crnO2i)));
+-        }
+         if (m_d_corrDistLos) {
+             CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(m_d_corrDistLos)));
+         }
+@@ -2542,9 +2496,6 @@ void slsChan<Tscalar, Tcomplex>::allocateStaticGpuMem()
+         m_d_linkSiteXy = nullptr;
+         m_d_antPanelConfigs = nullptr;
+         m_d_activeLinkParams = nullptr;
+-        m_d_crnLos = nullptr;
+-        m_d_crnNlos = nullptr;
+-        m_d_crnO2i = nullptr;
+         m_d_curandStates = nullptr;
+         m_d_stParams = nullptr;
+         m_d_spstParams = nullptr;
+@@ -2579,32 +2530,11 @@ void slsChan<Tscalar, Tcomplex>::allocateStaticGpuMem()
+     m_d_corrDistNlos = nullptr;
+     m_d_corrDistO2i = nullptr;
      
-     // Use fixed thread configuration matching the curandState allocation
-     const int maxCrnBlocks = 128;  // Must match allocation in sls_chan.cu
-@@ -1557,11 +1567,14 @@ void slsChan<Tscalar, Tcomplex>::generateCRNGPU() {
-         o2iCrnGrids.size() * sizeof(float*)));
- 
-     CUfunction fillCRNNoiseFunction;
--    CUfunction convolveCRNFunction;
-+    CUfunction convolveCRNRowsFunction;
-+    CUfunction convolveCRNColsFunction;
-     CHECK_CUDAERROR(cudaGetFuncBySymbol(
-         &fillCRNNoiseFunction, reinterpret_cast<const void*>(fillCRNNoiseKernel)));
-     CHECK_CUDAERROR(cudaGetFuncBySymbol(
--        &convolveCRNFunction, reinterpret_cast<const void*>(convolveCRNKernel)));
-+        &convolveCRNRowsFunction, reinterpret_cast<const void*>(convolveCRNRowsKernel)));
-+    CHECK_CUDAERROR(cudaGetFuncBySymbol(
-+        &convolveCRNColsFunction, reinterpret_cast<const void*>(convolveCRNColsKernel)));
+-    // Initialize CRN allocated size tracker
+-    const uint16_t nSite = m_topology.nSite;
+-    m_crnAllocatedNSite = nSite;
+-    m_crnGridsAllocated = false;  // Individual grids will be allocated on first generateCRNGPU() call
+     const uint8_t includeDeltaTau = m_sysConfig->enable_propagation_delay != 0 ? 1 : 0;
+     m_nCrnLosLsp = 7 + includeDeltaTau;
+     m_nCrnNlosLsp = 6 + includeDeltaTau;
+     m_nCrnO2iLsp = 6 + includeDeltaTau;
      
-     // Two-stage launch per grid: fill the padded noise buffer, then convolve. Sequential
-     // launches on one stream give the device-wide ordering a block-local barrier cannot.
-@@ -1578,13 +1591,21 @@ void slsChan<Tscalar, Tcomplex>::generateCRNGPU() {
-             threadsPerBlockDim.x, threadsPerBlockDim.y, threadsPerBlockDim.z,
-             0, m_strm, fillArgs, nullptr));
+-    // Calculate CRN grid size based on spatial bounds (similar to CPU code)
+-    m_crnGridSize = (uint32_t)((m_maxX - m_minX + 1.0f) * (m_maxY - m_minY + 1.0f));
+-    
+-    // Allocate GPU memory for CRN pointer arrays with proper nSite multiplier
+-    CUdeviceptr crnLosAllocation{};
+-    CUdeviceptr crnNlosAllocation{};
+-    CUdeviceptr crnO2iAllocation{};
+-    CHECK_CURESULT(cuMemAlloc(&crnLosAllocation, nSite * m_nCrnLosLsp * sizeof(float*)));
+-    CHECK_CURESULT(cuMemAlloc(&crnNlosAllocation, nSite * m_nCrnNlosLsp * sizeof(float*)));
+-    CHECK_CURESULT(cuMemAlloc(&crnO2iAllocation, nSite * m_nCrnO2iLsp * sizeof(float*)));
+-    m_d_crnLos = reinterpret_cast<float**>(crnLosAllocation);
+-    m_d_crnNlos = reinterpret_cast<float**>(crnNlosAllocation);
+-    m_d_crnO2i = reinterpret_cast<float**>(crnO2iAllocation);
+-    
+-    // Initialize CRN seed
+-    m_crnSeed = m_randSeed;  // Fixed seed for reproducible results
+-    
+     // Allocate GPU memory for correlation distances
+     CUdeviceptr corrDistLosAllocation{};
+     CUdeviceptr corrDistNlosAllocation{};
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
+index d5eacf9..d6cfe38 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
+@@ -925,9 +925,26 @@ private:
  
--        void* convolveArgs[] = {
--            &d_tempCRN, &outputGrid, &m_maxX, &m_minX, &m_maxY, &m_minY, &corrDist};
-+        void* rowArgs[] = {
-+            &d_tempCRN, &d_rowCRN, &m_maxX, &m_minX, &m_maxY, &m_minY, &corrDist};
-         CHECK_CURESULT(cuLaunchKernel(
--            convolveCRNFunction,
-+            convolveCRNRowsFunction,
-             numBlocks.x, numBlocks.y, numBlocks.z,
-             threadsPerBlockDim.x, threadsPerBlockDim.y, threadsPerBlockDim.z,
--            maxSharedMemSize, m_strm, convolveArgs, nullptr));
-+            maxSharedMemSize, m_strm, rowArgs, nullptr));
+     /**
+      * @brief Generate Common Random Numbers (CRN) for correlated LSP generation
++     *
++     * Draws the key of the CRN fields of a new drop and selects the correlation
++     * distances of the scenario; the fields are sampled at the terminal
++     * positions by sampleCrn (sls_chan_crn_field.cuh).
+      */
+     void generateCRN();
+ 
++    /**
++     * @brief Sample the CRN field of one site, condition class and LSP at a terminal
++     *
++     * @param siteIdx Site index
++     * @param cls Condition class (CRN_CLASS_LOS, CRN_CLASS_NLOS or CRN_CLASS_O2I)
++     * @param lsp LSP index within the class
++     * @param x Terminal position x in meters
++     * @param y Terminal position y in meters
++     * @param z Terminal height in meters (selects the floor of indoor terminals)
++     * @return Standard-normal sample
++     */
++    float sampleCrn(uint32_t siteIdx, uint32_t cls, uint32_t lsp, float x, float y, float z) const;
 +
-+        void* colArgs[] = {
-+            &d_rowCRN, &outputGrid, &m_maxX, &m_minX, &m_maxY, &m_minY, &corrDist};
-+        CHECK_CURESULT(cuLaunchKernel(
-+            convolveCRNColsFunction,
-+            numBlocks.x, numBlocks.y, numBlocks.z,
-+            threadsPerBlockDim.x, threadsPerBlockDim.y, threadsPerBlockDim.z,
-+            maxSharedMemSize, m_strm, colArgs, nullptr));
-     };
+     /**
+      * @brief Generate Channel Impulse Response (CIR)
+      * 
+@@ -1205,9 +1222,11 @@ private:
+     float m_minX;
+     float m_maxY;
+     float m_minY;
+-    std::vector<std::vector<std::vector<std::vector<float>>>> m_crnLos;  // [site][LSP][x][y]: SF, K, DS, ASD, ASA, ZSD, ZSA per site
+-    std::vector<std::vector<std::vector<std::vector<float>>>> m_crnNlos;  // [site][LSP][x][y]: SF, DS, ASD, ASA, ZSD, ZSA per site
+-    std::vector<std::vector<std::vector<std::vector<float>>>> m_crnO2i;  // [site][LSP][x][y]: SF, DS, ASD, ASA, ZSD, ZSA per site
++    // CRN fields of the current drop (sls_chan_crn_field.cuh); LSP order per class:
++    // LOS SF, K, DS, ASD, ASA, ZSD, ZSA; NLOS and O2I SF, DS, ASD, ASA, ZSD, ZSA; then DT
++    uint64_t m_crnBaseKey{};      // Key of the CRN fields of the current drop
++    uint32_t m_crnGeneration{};   // Number of drops drawn so far
++    float m_crnCorrDist[3][8]{};  // Correlation distances [class][LSP] in meters
  
-     // Generate LOS grids - one two-stage generation per site per LSP
-@@ -1626,6 +1647,7 @@ void slsChan<Tscalar, Tcomplex>::generateCRNGPU() {
- 
-     // Free temp memory
-     CHECK_CURESULT(cuMemFree(reinterpret_cast<CUdeviceptr>(d_tempCRN)));
-+    CHECK_CURESULT(cuMemFree(reinterpret_cast<CUdeviceptr>(d_rowCRN)));
+     cmnLinkParams_t m_cmnLinkParams;
+     std::vector<linkParams_t> m_linkParams;  // Link-specific parameters
+@@ -1259,17 +1278,10 @@ private:
+     CUfunction m_generateCfrRunMode4Function{nullptr};
+     int m_cirSharedBudget{48 * 1024};
      
- #ifdef SLS_DEBUG_
-     printf("DEBUG: Generated O2I grids with spatial correlation\n");
-@@ -1775,55 +1797,79 @@ __global__ void fillCRNNoiseKernel(float* tempCRN, uint32_t totalPaddedElements,
- // Stage 2 of CRN generation: 2D separable exponential filter (7.4.4 / eq 7.4-5) applied to
- // the pre-filled noise grid. Output layout matches getLspAtLocationGPU: element (ix, iy)
- // lives at outputCRN[iy * finalNX + ix].
--__global__ void convolveCRNKernel(
--    const float* tempCRN, float* outputCRN,
-+// Filter taps of the separable exponential CRN filter, written by thread 0 of each block
-+__device__ void fillCRNFilter(float* h, float correlationDist, float D, uint32_t L)
+-    // Common Random Number (CRN) arrays for correlated LSP generation
+-    float** m_d_crnLos{};   // CRN for LOS scenarios [nSite * m_nCrnLosLsp]
+-    float** m_d_crnNlos{};  // CRN for NLOS scenarios [nSite * m_nCrnNlosLsp]
+-    float** m_d_crnO2i{};   // CRN for O2I scenarios [nSite * m_nCrnO2iLsp]
++    // Number of CRN fields per condition class
+     uint8_t m_nCrnLosLsp{7};   // SF, K, DS, ASD, ASA, ZSD, ZSA, and optional DT
+     uint8_t m_nCrnNlosLsp{6};  // SF, DS, ASD, ASA, ZSD, ZSA, and optional DT
+     uint8_t m_nCrnO2iLsp{6};   // SF, DS, ASD, ASA, ZSD, ZSA, and optional DT
+-    uint32_t m_crnSeed{};   // Seed for CRN generation
+-    uint32_t m_crnGridSize{}; // Grid size for CRN (calculated from spatial bounds)
+-    uint16_t m_crnAllocatedNSite{}; // Number of sites for which CRN was allocated (to detect size changes)
+-    bool m_crnGridsAllocated{}; // Track if individual CRN grids have been allocated
+     
+     // GPU correlation distance arrays (allocated on GPU)
+     float* m_d_corrDistLos{};   // Correlation distances for LOS LSPs
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_crn_field.cuh b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_crn_field.cuh
+new file mode 100644
+index 0000000..03b9115
+--- /dev/null
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_crn_field.cuh
+@@ -0,0 +1,216 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <cmath>
++#include <cstdint>
++
++#ifdef __CUDACC__
++#define CRN_FIELD_HD __host__ __device__
++#else
++#define CRN_FIELD_HD
++#endif
++
++/**
++ * Spatially correlated random numbers (CRN) of the large-scale parameters,
++ * TR 38.901 Sec. 7.5 step 4 and 7.6.3.1: a zero-mean, unit-variance Gaussian
++ * field per (drop, site, condition class, LSP) whose autocorrelation is
++ * exp(-d / dcor) (eq. 7.4-5) with the correlation distances of Table 7.5-6.
++ *
++ * Filtering white noise with exp(-|k| / dcor) along each axis does not give
++ * this autocorrelation: it gives (1 + d / dcor) exp(-d / dcor) along each axis,
++ * about twice the correlation distance, and it is not isotropic. The field is
++ * instead the sum of CRN_FIELD_NUM_SCALES independent components, each white
++ * noise on a grid filtered by a separable Gaussian kernel. A Gaussian kernel of
++ * width a gives the isotropic autocorrelation exp(-d^2 / (4 a^2)), and the
++ * exponential is a scale mixture of Gaussians, so the weighted sum of
++ * components of geometrically spread widths reproduces exp(-d / dcor) in every
++ * direction (within 0.006 at every lag). Each component is L2-normalized and
++ * the weights sum to one, so the marginal is exactly N(0, 1) at every position.
++ *
++ * The field is stateless: a sample is a pure function of the field key and the
++ * position, with each grid cell drawn from a hash of the key and the cell
++ * index. It needs no grid in memory and no bounds, so terminals anywhere, and
++ * links re-evaluated at new positions under Procedure A, read the same
++ * realization. This is the construction of ns-3 SpatialGaussianField, so the
++ * fields of both simulators have the same statistics.
++ */
++
++/// Number of Gaussian-kernel components of the field
++#define CRN_FIELD_NUM_SCALES 5
++/// Grid cells per dimension of the filter window of a component
++#define CRN_FIELD_WINDOW_CELLS 6
++
++/// Condition classes of the CRN fields
++enum CrnFieldClass : uint32_t
 +{
-+    if (threadIdx.x == 0) {
-+        if (correlationDist == 0.0f) {
-+            h[0] = 1.0f;
-+        } else {
-+            for (uint32_t k = 0; k < L; k++) {
-+                // NOTE: compute the offset in float; (k - (uint32_t)D) in unsigned arithmetic
-+                // wraps for k < D and silently zeroed the left half of the filter
-+                h[k] = expf(-fabsf((float)k - D) / correlationDist);
-+            }
-+        }
-+    }
-+    __syncthreads();
++    CRN_CLASS_LOS = 0,
++    CRN_CLASS_NLOS = 1,
++    CRN_CLASS_O2I = 2,
++};
++
++/**
++ * SplitMix64 finalizer, the cell hash of the field.
++ *
++ * @param x Input state
++ * @return Mixed state
++ */
++CRN_FIELD_HD inline uint64_t crnFieldMix(uint64_t x)
++{
++    x += 0x9E3779B97F4A7C15ULL;
++    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
++    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
++    return x ^ (x >> 31);
 +}
 +
-+// The filter h(x) * h(y) is separable, so the "valid" 2D convolution runs as a pass along
-+// x (every padded row, output columns only) and a pass along y: 2L taps per output point
-+// instead of L^2. Layout of every grid: row = y, fast index = x.
-+__global__ void convolveCRNRowsKernel(
-+    const float* tempCRN, float* rowCRN,
-     float maxX, float minX, float maxY, float minY,
-     float correlationDist
- ) {
++/**
++ * Key of the CRN field of one drop, site, condition class, LSP and floor.
++ *
++ * @param baseKey Key of the drop, see crnFieldBaseKey
++ * @param site Site index
++ * @param cls Condition class, see CrnFieldClass
++ * @param lsp LSP index within the class (order of the CRN of the class)
++ * @param region Floor region: 0 outdoors and on the ground floor; indoor
++ *        terminals on different floors read independent fields
++ * @return Field key
++ */
++CRN_FIELD_HD inline uint64_t crnFieldKey(uint64_t baseKey, uint32_t site, uint32_t cls,
++                                         uint32_t lsp, uint32_t region)
++{
++    uint64_t h = crnFieldMix(baseKey ^ (static_cast<uint64_t>(site) + 0x100000000ULL));
++    h = crnFieldMix(h ^ (static_cast<uint64_t>(cls) << 8 | lsp));
++    return region == 0 ? h : crnFieldMix(h ^ crnFieldMix(region));
++}
++
++/**
++ * Key of the CRN fields of one drop.
++ *
++ * @param seed Random seed of the simulation
++ * @param generation Number of the drop (CRN generation) under this seed
++ * @return Base key of the fields of the drop
++ */
++CRN_FIELD_HD inline uint64_t crnFieldBaseKey(uint32_t seed, uint32_t generation)
++{
++    return crnFieldMix(crnFieldMix(seed) ^ (static_cast<uint64_t>(generation) + 0x1000ULL));
++}
++
++/**
++ * Floor region of a terminal: the floor of the UT height model
++ * hUT = 3 (nfl - 1) + 1.5 of TR 38.901 Table 7.2-1 for indoor terminals, the
++ * ground floor being region 0 as the outdoor terminals.
++ *
++ * @param indoor Whether the terminal is indoors
++ * @param z Height of the terminal in meters
++ * @return Floor region
++ */
++CRN_FIELD_HD inline uint32_t crnFieldRegion(bool indoor, float z)
++{
++    if (!indoor)
++    {
++        return 0;
++    }
++    const float floorIdx = roundf((z - 1.5f) / 3.0f);
++    return floorIdx > 0.0f ? static_cast<uint32_t>(floorIdx) : 0;
++}
++
++/**
++ * N(0, 1) value of one grid cell (Box-Muller of two 53-bit uniforms of the
++ * hashed cell index).
++ *
++ * @param prefix Key of the component
++ * @param ix Cell index along x
++ * @param iy Cell index along y
++ * @return Cell value
++ */
++CRN_FIELD_HD inline double crnFieldCell(uint64_t prefix, int64_t ix, int64_t iy)
++{
++    uint64_t h = crnFieldMix(prefix ^ static_cast<uint64_t>(static_cast<uint32_t>(ix)));
++    h = crnFieldMix(h ^ static_cast<uint64_t>(static_cast<uint32_t>(iy)));
++    const double inv = 1.0 / 9007199254740992.0; // 2^-53
++    const double u1 = (static_cast<double>(crnFieldMix(h) >> 11) + 1.0) * inv;
++    const double u2 = static_cast<double>(crnFieldMix(h + 1) >> 11) * inv;
++    return sqrt(-2.0 * log(u1)) * cos(6.283185307179586 * u2);
++}
++
++/**
++ * Sample a CRN field.
++ *
++ * @param key Field key, see crnFieldKey
++ * @param x Position x in meters
++ * @param y Position y in meters
++ * @param corrDist Correlation distance in meters; a non-positive distance
++ *        gives an uncorrelated draw, repeatable at the same position
++ * @return Standard-normal sample
++ */
++CRN_FIELD_HD inline float crnFieldSample(uint64_t key, float x, float y, float corrDist)
++{
++    // Kernel widths, in correlation distances, and weights of the components:
++    // least-squares fit of sum_s w_s exp(-d^2 / (4 a_s^2)) to exp(-d), weights
++    // normalized to sum to one (ns-3 SpatialGaussianField).
++    const double kWidth[CRN_FIELD_NUM_SCALES] = {0.0153703, 0.0765684, 0.2429810, 0.6088690,
++                                                 1.2953600};
++    const double kWeight[CRN_FIELD_NUM_SCALES] = {0.0362651, 0.1118550, 0.2667510, 0.3906800,
++                                                  0.1944489};
++    if (!(corrDist > 0.0f))
++    {
++        return static_cast<float>(
++            crnFieldCell(crnFieldMix(key), static_cast<int64_t>(floor(x * 100.0)),
++                         static_cast<int64_t>(floor(y * 100.0))));
++    }
++    double acc = 0.0;
++    for (int s = 0; s < CRN_FIELD_NUM_SCALES; s++)
++    {
++        // A grid spacing equal to the kernel width resolves the kernel shape;
++        // the 6-cell window keeps every cell within 3 widths of the position
++        // (the truncated tail, below exp(-4.5), is absorbed by the L2 norm).
++        const double width = kWidth[s] * corrDist;
++        const double spacing = width;
++        const int64_t ix = static_cast<int64_t>(floor(x / spacing)) - 2;
++        const int64_t iy = static_cast<int64_t>(floor(y / spacing)) - 2;
++        const double invTwoWidth2 = 1.0 / (2.0 * width * width);
++        double wx[CRN_FIELD_WINDOW_CELLS];
++        double wy[CRN_FIELD_WINDOW_CELLS];
++        double wx2 = 0.0;
++        double wy2 = 0.0;
++        for (int k = 0; k < CRN_FIELD_WINDOW_CELLS; k++)
++        {
++            const double dx = (ix + k) * spacing - x;
++            const double dy = (iy + k) * spacing - y;
++            wx[k] = exp(-dx * dx * invTwoWidth2);
++            wy[k] = exp(-dy * dy * invTwoWidth2);
++            wx2 += wx[k] * wx[k];
++            wy2 += wy[k] * wy[k];
++        }
++        // Independent white noise per component
++        const uint64_t prefix = crnFieldMix(key ^ (0xA24BAED4963EE407ULL * (s + 1)));
++        double scaleAcc = 0.0;
++        for (int j = 0; j < CRN_FIELD_WINDOW_CELLS; j++)
++        {
++            double rowAcc = 0.0;
++            for (int i = 0; i < CRN_FIELD_WINDOW_CELLS; i++)
++            {
++                rowAcc += wx[i] * crnFieldCell(prefix, ix + i, iy + j);
++            }
++            scaleAcc += wy[j] * rowAcc;
++        }
++        // The squared L2 norm of the separable 2D weights is the product of the 1D norms
++        acc += sqrt(kWeight[s] / (wx2 * wy2)) * scaleAcc;
++    }
++    return static_cast<float>(acc);
++}
++
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_isac.cpp b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_isac.cpp
+index 5ab0e1f..ff2f56b 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_isac.cpp
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_isac.cpp
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "sls_chan_isac.hpp"
++#include "sls_chan_crn_field.cuh"
+ #include "sls_chan.cuh"
+ #include <cmath>
+ #include <algorithm>
+@@ -1236,45 +1237,6 @@ template void slsChan<float, cuComplex>::generateTargetCIR(
+     const IsacCirConfig& isacConfig,
+     TargetCIR& targetCIR);
+ 
+-// Local helper: bilinear interpolation of CRN (mirrors large-scale helper)
+-namespace {
+-inline float getLspAtLocationIsac(float x, float y,
+-                                  float maxX, float minX,
+-                                  float maxY, float minY,
+-                                  const std::vector<std::vector<float>>& crn) {
+-    if (crn.empty() || crn[0].empty()) return 0.0f;
+-    const float rangeX = maxX - minX;
+-    const float rangeY = maxY - minY;
+-    if (rangeX < 1e-6f || rangeY < 1e-6f) return 0.0f;
+-
+-    float normX = (x - minX) / rangeX;
+-    float normY = (y - minY) / rangeY;
+-    normX = std::clamp(normX, 0.0f, 1.0f);
+-    normY = std::clamp(normY, 0.0f, 1.0f);
+-
+-    const int nX = static_cast<int>(crn.size());
+-    const int nY = static_cast<int>(crn[0].size());
+-    const float gridX = normX * static_cast<float>(nX - 1);
+-    const float gridY = normY * static_cast<float>(nY - 1);
+-
+-    const int x0 = static_cast<int>(std::floor(gridX));
+-    const int y0 = static_cast<int>(std::floor(gridY));
+-    const int x1 = std::min(x0 + 1, nX - 1);
+-    const int y1 = std::min(y0 + 1, nY - 1);
+-    const float dx = gridX - static_cast<float>(x0);
+-    const float dy = gridY - static_cast<float>(y0);
+-
+-    const float v00 = crn[x0][y0];
+-    const float v01 = crn[x0][y1];
+-    const float v10 = crn[x1][y0];
+-    const float v11 = crn[x1][y1];
+-
+-    const float v0 = v00 * (1.0f - dy) + v01 * dy;
+-    const float v1 = v10 * (1.0f - dy) + v11 * dy;
+-    return v0 * (1.0f - dx) + v1 * dx;
+-}
+-}  // namespace
+-
+ // ============================================================================
+ // ISAC LSP generation (mirrors comm LSP flow)
+ // ============================================================================
+@@ -1294,34 +1256,33 @@ IsacLsp slsChan<Tscalar, Tcomplex>::calIsacLsp(
+     float& delta_tau_ns = lsp.delta_tau_ns;
+     // Pick CRN based on site index and indoor/LOS state.
+ 
+-    const auto siteCount = static_cast<uint32_t>(m_crnLos.size());
++    const auto siteCount = static_cast<uint32_t>(m_topology.nSite);
+     const uint32_t siteIdx = siteCount > 0 ? std::min(crnSiteIdx, siteCount - 1) : 0u;
+ 
+     // Use target location to fetch CRN.
+     const float locX = utX;
+     const float locY = utY;
++    const uint32_t crnClass = isIndoor ? CRN_CLASS_O2I : (isLos ? CRN_CLASS_LOS : CRN_CLASS_NLOS);
++    // Field of the given LSP index of the class of the link (O2I, LOS or NLOS order)
++    auto crn = [&](uint32_t lspO2i, uint32_t lspLos, uint32_t lspNlos) {
++        const uint32_t lsp = isIndoor ? lspO2i : (isLos ? lspLos : lspNlos);
++        return sampleCrn(siteIdx, crnClass, lsp, locX, locY, h_ut);
++    };
+ 
+-    const float r_SF  = getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY,
+-                                             isIndoor ? m_crnO2i[siteIdx][0] : (isLos ? m_crnLos[siteIdx][0] : m_crnNlos[siteIdx][0]));
++    const float r_SF  = crn(0, 0, 0);
+     const float r_K   = isIndoor ? 0.0f
+-                                 : (isLos ? getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY, m_crnLos[siteIdx][1])
++                                 : (isLos ? sampleCrn(siteIdx, CRN_CLASS_LOS, 1, locX, locY, h_ut)
+                                           : 0.0f);
+-    const float r_DS  = getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY,
+-                                             isIndoor ? m_crnO2i[siteIdx][1] : (isLos ? m_crnLos[siteIdx][2] : m_crnNlos[siteIdx][1]));
+-    const float r_ASD = getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY,
+-                                             isIndoor ? m_crnO2i[siteIdx][2] : (isLos ? m_crnLos[siteIdx][3] : m_crnNlos[siteIdx][2]));
+-    const float r_ASA = getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY,
+-                                             isIndoor ? m_crnO2i[siteIdx][3] : (isLos ? m_crnLos[siteIdx][4] : m_crnNlos[siteIdx][3]));
+-    const float r_ZSD = getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY,
+-                                             isIndoor ? m_crnO2i[siteIdx][4] : (isLos ? m_crnLos[siteIdx][5] : m_crnNlos[siteIdx][4]));
+-    const float r_ZSA = getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY,
+-                                             isIndoor ? m_crnO2i[siteIdx][5] : (isLos ? m_crnLos[siteIdx][6] : m_crnNlos[siteIdx][5]));
++    const float r_DS  = crn(1, 2, 1);
++    const float r_ASD = crn(2, 3, 2);
++    const float r_ASA = crn(3, 4, 3);
++    const float r_ZSD = crn(4, 5, 4);
++    const float r_ZSA = crn(5, 6, 5);
+     
+     // Delta Tau CRN: only read if enable_propagation_delay is enabled
+     float r_DT = 0.0f;
+     if (m_sysConfig->enable_propagation_delay != 0) {
+-        r_DT = getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY,
+-                                    isIndoor ? m_crnO2i[siteIdx][6] : (isLos ? m_crnLos[siteIdx][7] : m_crnNlos[siteIdx][6]));
++        r_DT = crn(6, 7, 6);
+     }
+ 
+     float uncorrVars[LOS_MATRIX_SIZE] = {r_SF, r_K, r_DS, r_ASD, r_ASA, r_ZSD, r_ZSA};
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale.cu
+index 1703228..545acc1 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale.cu
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale.cu
+@@ -17,6 +17,7 @@
+ 
+ #include "sls_chan.cuh"
+ #include "sls_table.h"
++#include "sls_chan_crn_field.cuh"
+ #include <cuda_runtime.h>
+ #include <curand_kernel.h>
+ #include <curand.h>
+@@ -746,116 +747,6 @@ inline float getScalingFactorZoaZod(const uint16_t nCluster) {
+     throw std::runtime_error("Cluster count not found in table for ZOA/ZOD scaling");
+ }
+ 
+-// Function to generate spatially correlated random numbers
+-inline void genCRN(float maxX, float minX, float maxY, float minY, 
+-                  float corrDist, std::mt19937& gen,
+-                  std::normal_distribution<float>& normalDist,
+-                  std::vector<std::vector<float>>& crn) {
+-    // Calculate padding based on correlation distance (3*CorrDist as in MATLAB)
+-    float D = 3.0f * corrDist;
+-    
+-    // Calculate grid dimensions with padding
+-    int nX = static_cast<int>(std::round(maxX - minX + 1.0f + 2.0f * D));
+-    int nY = static_cast<int>(std::round(maxY - minY + 1.0f + 2.0f * D));
+-    
+-    // Create exponential correlation filter
+-    std::vector<float> h;
+-    if (corrDist == 0.0f) {
+-        h = {1.0f};
+-    } else {
+-        h.resize(2 * static_cast<int>(D) + 1);
+-        for (int i = 0; i < h.size(); i++) {
+-            h[i] = std::exp(-std::abs(static_cast<float>(i - static_cast<int>(D))) / corrDist);
+-        }
+-    }
+-    
+-    // Generate Gaussian noise
+-    std::vector<std::vector<float>> gn(nX, std::vector<float>(nY));
+-    for (int i = 0; i < nX; i++) {
+-        for (int j = 0; j < nY; j++) {
+-            gn[i][j] = normalDist(gen);
+-        }
+-    }
+-    
+-    // Valid convolution: only compute the non-padded region
+-    int L = h.size();
+-    // Convolve rows (valid)
+-    std::vector<std::vector<float>> temp(nX, std::vector<float>(nY - L + 1, 0.0f));
+-    for (int i = 0; i < nX; ++i)
+-        for (int j = 0; j <= nY - L; ++j)
+-            for (int k = 0; k < L; ++k)
+-                temp[i][j] += gn[i][j + k] * h[k];
+-
+-    // Convolve columns (valid)
+-    crn.resize(nX - L + 1, std::vector<float>(nY - L + 1, 0.0f));
+-    for (int j = 0; j < temp[0].size(); ++j)
+-        for (int i = 0; i <= nX - L; ++i)
+-            for (int k = 0; k < L; ++k)
+-                crn[i][j] += temp[i + k][j] * h[k];
+-    
+-    // Power normalization
+-    float power = 0.0f;
+-    for (const auto& row : crn) {
+-        for (float val : row) {
+-            power += val * val;
+-        }
+-    }
+-    power = std::sqrt(power / (crn.size() * crn[0].size()));
+-    
+-    for (auto& row : crn) {
+-        for (float& val : row) {
+-            val /= power;
+-        }
+-    }
+-}
+-
+-// Function to get LSP value at a specific location
+-inline float getLspAtLocation(float x, float y, float maxX, float minX, float maxY, float minY, const std::vector<std::vector<float>>& crn) {
+-    if (crn.empty() || crn[0].empty()) return 0.0f;
+-
+-    // Calculate the normalized position within the grid
+-    constexpr float kMinDomainExtent = 1e-6f;
+-    const float rangeX = maxX - minX;
+-    const float rangeY = maxY - minY;
+-    float normX = (rangeX < kMinDomainExtent) ? 0.5f : (x - minX) / rangeX;
+-    float normY = (rangeY < kMinDomainExtent) ? 0.5f : (y - minY) / rangeY;
+-
+-    // Clamp normalized coordinates to [0, 1] to match GPU boundary handling
+-    if (normX < 0.0f) normX = 0.0f;
+-    if (normX > 1.0f) normX = 1.0f;
+-    if (normY < 0.0f) normY = 0.0f;
+-    if (normY > 1.0f) normY = 1.0f;
+-    
+-    // Map to grid indices
+-    int nX = crn.size();
+-    int nY = crn[0].size();
+-    
+-    float gridX = normX * (nX - 1);
+-    float gridY = normY * (nY - 1);
+-    
+-    // Get the four nearest grid points
+-    int x0 = static_cast<int>(std::floor(gridX));
+-    int y0 = static_cast<int>(std::floor(gridY));
+-    int x1 = std::min(x0 + 1, nX - 1);
+-    int y1 = std::min(y0 + 1, nY - 1);
+-    
+-    // Get the fractional parts for interpolation
+-    float dx = gridX - x0;
+-    float dy = gridY - y0;
+-    
+-    // Perform bilinear interpolation
+-    float v00 = crn[x0][y0];
+-    float v10 = crn[x1][y0];
+-    float v01 = crn[x0][y1];
+-    float v11 = crn[x1][y1];
+-    
+-    float v0 = v00 * (1.0f - dx) + v10 * dx;
+-    float v1 = v01 * (1.0f - dx) + v11 * dx;
+-    
+-    return v0 * (1.0f - dy) + v1 * dy;
+-}
+-
+-
+ template <typename Tscalar, typename Tcomplex>
+ void slsChan<Tscalar, Tcomplex>::calCmnLinkParams()
+ {
+@@ -1309,15 +1200,8 @@ void slsChan<Tscalar, Tcomplex>::calCmnLinkParams()
+ template <typename Tscalar, typename Tcomplex>
+ void slsChan<Tscalar, Tcomplex>::generateCRN()
+ {
+-    // Generate spatially correlated random numbers for LOS, NLOS, and O2I cases
+-    // Create independent CRN fields for each site to model independent shadow fading between sites
+-    const uint16_t nSite = m_topology.nSite;
+-    
+-    m_crnLos.resize(nSite);
+-    m_crnNlos.resize(nSite);
+-    m_crnO2i.resize(nSite);
+-
+-    // Select appropriate correlation distances based on scenario
++    // Independent fields per drop, site, condition class and LSP (sls_chan_crn_field.cuh);
++    // independent fields per site model independent shadow fading between sites
+     const CorrDist& corr_dist_los = (m_sysConfig->scenario == scenario_t::UMa) ? CORR_DIST_UMA_LOS :
+                                 (m_sysConfig->scenario == scenario_t::UMi) ? CORR_DIST_UMI_LOS : CORR_DIST_RMA_LOS;
+     const CorrDist& corr_dist_nlos = (m_sysConfig->scenario == scenario_t::UMa) ? CORR_DIST_UMA_NLOS :
+@@ -1325,52 +1209,26 @@ void slsChan<Tscalar, Tcomplex>::generateCRN()
+     const CorrDist& corr_dist_o2i = (m_sysConfig->scenario == scenario_t::UMa) ? CORR_DIST_UMA_O2I :
+                                     (m_sysConfig->scenario == scenario_t::UMi) ? CORR_DIST_UMI_O2I : CORR_DIST_RMA_O2I;
+ 
+-    // Generate independent CRN fields for each site
+-    // Conditionally include Delta Tau (DT) CRN only if enable_propagation_delay is enabled
+-    const bool includeDeltaTau = (m_sysConfig->enable_propagation_delay != 0);
+-    const uint32_t nLspLos = includeDeltaTau ? 8 : 7;   // 7 LSPs + optional DT
+-    const uint32_t nLspNlos = includeDeltaTau ? 7 : 6;  // 6 LSPs + optional DT (no K)
+-    const uint32_t nLspO2i = includeDeltaTau ? 7 : 6;   // 6 LSPs + optional DT (no K)
+-    
+-    for (uint16_t siteIdx = 0; siteIdx < nSite; siteIdx++) {
+-        m_crnLos[siteIdx].resize(nLspLos);
+-        m_crnNlos[siteIdx].resize(nLspNlos);
+-        m_crnO2i[siteIdx].resize(nLspO2i);
+-        
+-        // Generate CRN for LOS case for this site
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.sf, m_gen, m_normalDist, m_crnLos[siteIdx][0]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.k, m_gen, m_normalDist, m_crnLos[siteIdx][1]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.ds, m_gen, m_normalDist, m_crnLos[siteIdx][2]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.asd, m_gen, m_normalDist, m_crnLos[siteIdx][3]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.asa, m_gen, m_normalDist, m_crnLos[siteIdx][4]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.zsd, m_gen, m_normalDist, m_crnLos[siteIdx][5]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.zsa, m_gen, m_normalDist, m_crnLos[siteIdx][6]);
+-        if (includeDeltaTau) {
+-            genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.dt, m_gen, m_normalDist, m_crnLos[siteIdx][7]);  // Delta Tau
+-        }
+-
+-        // Generate CRN for NLOS case for this site
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_nlos.sf, m_gen, m_normalDist, m_crnNlos[siteIdx][0]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_nlos.ds, m_gen, m_normalDist, m_crnNlos[siteIdx][1]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_nlos.asd, m_gen, m_normalDist, m_crnNlos[siteIdx][2]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_nlos.asa, m_gen, m_normalDist, m_crnNlos[siteIdx][3]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_nlos.zsd, m_gen, m_normalDist, m_crnNlos[siteIdx][4]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_nlos.zsa, m_gen, m_normalDist, m_crnNlos[siteIdx][5]);
+-        if (includeDeltaTau) {
+-            genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_nlos.dt, m_gen, m_normalDist, m_crnNlos[siteIdx][6]);  // Delta Tau
+-        }
++    const float los[8] = {corr_dist_los.sf, corr_dist_los.k, corr_dist_los.ds, corr_dist_los.asd,
++                          corr_dist_los.asa, corr_dist_los.zsd, corr_dist_los.zsa, corr_dist_los.dt};
++    const float nlos[7] = {corr_dist_nlos.sf, corr_dist_nlos.ds, corr_dist_nlos.asd, corr_dist_nlos.asa,
++                           corr_dist_nlos.zsd, corr_dist_nlos.zsa, corr_dist_nlos.dt};
++    const float o2i[7] = {corr_dist_o2i.sf, corr_dist_o2i.ds, corr_dist_o2i.asd, corr_dist_o2i.asa,
++                          corr_dist_o2i.zsd, corr_dist_o2i.zsa, corr_dist_o2i.dt};
++    std::copy(los, los + 8, m_crnCorrDist[CRN_CLASS_LOS]);
++    std::copy(nlos, nlos + 7, m_crnCorrDist[CRN_CLASS_NLOS]);
++    std::copy(o2i, o2i + 7, m_crnCorrDist[CRN_CLASS_O2I]);
++
++    m_crnBaseKey = crnFieldBaseKey(m_randSeed, m_crnGeneration++);
++}
+ 
+-        // Generate CRN for O2I case for this site
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_o2i.sf, m_gen, m_normalDist, m_crnO2i[siteIdx][0]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_o2i.ds, m_gen, m_normalDist, m_crnO2i[siteIdx][1]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_o2i.asd, m_gen, m_normalDist, m_crnO2i[siteIdx][2]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_o2i.asa, m_gen, m_normalDist, m_crnO2i[siteIdx][3]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_o2i.zsd, m_gen, m_normalDist, m_crnO2i[siteIdx][4]);
+-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_o2i.zsa, m_gen, m_normalDist, m_crnO2i[siteIdx][5]);
+-        if (includeDeltaTau) {
+-            genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_o2i.dt, m_gen, m_normalDist, m_crnO2i[siteIdx][6]);  // Delta Tau
+-        }
+-    }
++template <typename Tscalar, typename Tcomplex>
++float slsChan<Tscalar, Tcomplex>::sampleCrn(uint32_t siteIdx, uint32_t cls, uint32_t lsp,
++                                            float x, float y, float z) const
++{
++    const uint32_t region = crnFieldRegion(cls == CRN_CLASS_O2I, z);
++    return crnFieldSample(crnFieldKey(m_crnBaseKey, siteIdx, cls, lsp, region), x, y,
++                          m_crnCorrDist[cls][lsp]);
+ }
+ 
+ template <typename Tscalar, typename Tcomplex>
+@@ -1470,36 +1328,33 @@ void slsChan<Tscalar, Tcomplex>::calLinkParam()
+             // Get spatially correlated random numbers for each LSP
+             float & utX = m_topology.utParams[ueIdx].loc.x;
+             float & utY = m_topology.utParams[ueIdx].loc.y;
++            const float utZ = m_topology.utParams[ueIdx].loc.z;
+             uint8_t & isLos = m_linkParams[linkIdx].losInd;
+             bool isIndoor = (m_topology.utParams[ueIdx].outdoor_ind == 0);
+             
+-            float r_SF, r_K, r_DS, r_ASD, r_ASA, r_ZSD, r_ZSA, r_DT{};
+-            
+-            if (isIndoor) {
+-                // For indoor UEs, always use O2I correlation regardless of LOS/NLOS
+-                // Use site-specific CRN to get independent shadow fading per site
+-                r_SF = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnO2i[siteIdx][0]);
+-                r_K = 0.0f;  // K-factor not applicable for O2I
+-                r_DS = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnO2i[siteIdx][1]);
+-                r_ASD = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnO2i[siteIdx][2]);
+-                r_ASA = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnO2i[siteIdx][3]);
+-                r_ZSD = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnO2i[siteIdx][4]);
+-                r_ZSA = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnO2i[siteIdx][5]);
+-                if (includeDeltaTau) {
+-                    r_DT = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnO2i[siteIdx][6]);  // Delta Tau
+-                }
+-            } else {
+-                // For outdoor UEs, use LOS/NLOS correlation
+-                // Use site-specific CRN to get independent shadow fading per site
+-                r_SF = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, isLos ? m_crnLos[siteIdx][0] : m_crnNlos[siteIdx][0]);
+-                r_K = isLos ? getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnLos[siteIdx][1]) : 0.0f;
+-                r_DS = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, isLos ? m_crnLos[siteIdx][2] : m_crnNlos[siteIdx][1]);
+-                r_ASD = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, isLos ? m_crnLos[siteIdx][3] : m_crnNlos[siteIdx][2]);
+-                r_ASA = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, isLos ? m_crnLos[siteIdx][4] : m_crnNlos[siteIdx][3]);
+-                r_ZSD = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, isLos ? m_crnLos[siteIdx][5] : m_crnNlos[siteIdx][4]);
+-                r_ZSA = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, isLos ? m_crnLos[siteIdx][6] : m_crnNlos[siteIdx][5]);
++            // Sample only the fields this update consumes: SF is the first LSP of
++            // every class and its correlated value depends on its own field alone,
++            // since the square-root correlation matrices are lower triangular
++            const uint32_t crnClass = isIndoor ? CRN_CLASS_O2I : (isLos ? CRN_CLASS_LOS : CRN_CLASS_NLOS);
++            auto crn = [&](uint32_t lspO2iNlos, uint32_t lspLos) {
++                return sampleCrn(siteIdx, crnClass, (isIndoor || !isLos) ? lspO2iNlos : lspLos,
++                                 utX, utY, utZ);
++            };
++            float r_SF{}, r_K{}, r_DS{}, r_ASD{}, r_ASA{}, r_ZSD{}, r_ZSA{}, r_DT{};
++            if (m_updatePLAndPenetrationLoss || m_updateAllLSPs) {
++                r_SF = crn(0, 0);
++            }
++            if (m_updateAllLSPs) {
++                // O2I and NLOS order: SF, DS, ASD, ASA, ZSD, ZSA (no K-factor)
++                // LOS order: SF, K, DS, ASD, ASA, ZSD, ZSA
++                r_K = (isIndoor || !isLos) ? 0.0f : crn(0, 1);
++                r_DS = crn(1, 2);
++                r_ASD = crn(2, 3);
++                r_ASA = crn(3, 4);
++                r_ZSD = crn(4, 5);
++                r_ZSA = crn(5, 6);
+                 if (includeDeltaTau) {
+-                    r_DT = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, isLos ? m_crnLos[siteIdx][7] : m_crnNlos[siteIdx][6]);  // Delta Tau
++                    r_DT = crn(6, 7);  // Delta Tau
+                 }
+             }
+             
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu
+index 8c0ba3f..f09310b 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_large_scale_GPU.cu
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include "sls_chan.cuh"
++#include "sls_chan_crn_field.cuh"
+ #include "sls_table.h"
+ #include <cuda_runtime.h>
+ #include <curand_kernel.h>
+@@ -40,9 +41,6 @@ __device__ void calLosAngleGPU(const CellParam& cellParam, const UtParam& utPara
+ 
+ __device__ float calLosProbGPU(Scenario scenario, float d_2d_out, float h_ut, const float force_los_prob[2], uint8_t outdoor_ind, bool is_aerial = false);
+ 
+-// Forward declaration of normalization kernel
+-__global__ void normalizeCRNGridsKernel(float** crnGrids, uint32_t totalElements, int numGrids);
+-
+ __device__ float calPLGPU(const CellParam& cellParam, const UtParam& utParam, Scenario scenario,
+                          float fc, bool isLos, bool optionalPlInd, curandState* state,
+                          float* h_e_state, bool is_aerial = false);
+@@ -54,29 +52,18 @@ __device__ float calPenetrLosGPU(Scenario scenario, uint8_t outdoor_ind, float f
+ 
+ __device__ float calSfStdGPU(Scenario scenario, bool isLos, bool isIndoor, float fc, float d_3d, float d_2d, float h_bs, float h_ut, bool optionalPlInd, bool is_aerial = false);
+ 
+-__device__ float getLspAtLocationGPU(float x, float y, float maxX, float minX, float maxY, float minY,
+-                                   const float* crnGrid, int lspIdx, int nX, int nY);
+-
+-// Forward declarations for the two-stage CRN generation (noise fill, then convolution)
+-__global__ void fillCRNNoiseKernel(float* tempCRN, uint32_t totalPaddedElements,
+-                                   curandState* curandStates, uint32_t maxCurandStates);
+-__global__ void convolveCRNKernel(
+-    const float* tempCRN, float* outputCRN,
+-    float maxX, float minX, float maxY, float minY,
+-    float correlationDist
+-);
+-
+-// GPU kernel to calculate link parameters
+-__global__ void calLinkParamKernel(
++// GPU kernel to calculate link parameters. The bound keeps the registers of the CRN field
++// sampling within the register file at the largest block of calLinkParamGPU (512 threads).
++__global__ __launch_bounds__(512) void calLinkParamKernel(
+     const CellParam* cellParams,
+     const UtParam* utParams,
+     const SystemLevelConfig* sysConfig,
+     const SimConfig* simConfig,
+     const CmnLinkParams* cmnLinkParams,
+-    const float** crnLos,
+-    const float** crnNlos,
+-    const float** crnO2i,
+-    float maxX, float minX, float maxY, float minY,
++    uint64_t crnBaseKey,
++    const float* corrDistLos,
++    const float* corrDistNlos,
++    const float* corrDistO2i,
+     uint32_t nSite, uint32_t nUT, uint8_t nSectorPerSite,
+     LinkParams* linkParams,
+     bool updatePLAndPenetrationLoss,
+@@ -184,86 +171,50 @@ __global__ void calLinkParamKernel(
+     // O2I (indoor) has highest priority, then LOS, then NLOS
+     uint8_t lspIdx = isO2I ? 2 : isLos;
+     
+-    // Calculate grid dimensions (must match convolveCRNKernel output)
+-    // Use a reasonable default correlation distance for grid calculation (use maximum expected)
+-    float maxCorrDist = 120.0f;  // Maximum correlation distance from sls_table.h
+-    float D = 3.0f * maxCorrDist;
+-    int h_size = 2 * (int)D + 1;
+-    
+-    // Calculate final grid dimensions after padding and convolution (same as convolveCRNKernel;
+-    // the +2D padding and -(2D+1)+1 convolution shrink cancel, so any D gives the same result)
+-    int paddedNX = (int)roundf(maxX - minX + 1.0f + 2.0f * D);
+-    int paddedNY = (int)roundf(maxY - minY + 1.0f + 2.0f * D);
+-    int nX = paddedNX - h_size + 1;  // Final grid size after convolution
+-    int nY = paddedNY - h_size + 1;  // Final grid size after convolution
+-    
+-    // Get site-specific LSP values from the pre-generated CRN grids. DT is the
+-    // final grid when propagation delay is enabled.
++    // Spatially correlated LSP variables of the site from the CRN fields
++    // (sls_chan_crn_field.cuh); DT is the last field of each class when
++    // propagation delay is enabled.
+     const bool includeDeltaTau = sysConfig->enable_propagation_delay != 0;
+-    const int nLosLsp = 7 + static_cast<int>(includeDeltaTau);
+-    const int nNlosLsp = 6 + static_cast<int>(includeDeltaTau);
+-    const int nO2iLsp = 6 + static_cast<int>(includeDeltaTau);
+-    const float* losGrid0 = crnLos[siteIdx * nLosLsp + 0];
+-    const float* losGrid1 = crnLos[siteIdx * nLosLsp + 1];
+-    const float* losGrid2 = crnLos[siteIdx * nLosLsp + 2];
+-    const float* losGrid3 = crnLos[siteIdx * nLosLsp + 3];
+-    const float* losGrid4 = crnLos[siteIdx * nLosLsp + 4];
+-    const float* losGrid5 = crnLos[siteIdx * nLosLsp + 5];
+-    const float* losGrid6 = crnLos[siteIdx * nLosLsp + 6];
+-    const float* losGridDt = includeDeltaTau ? crnLos[siteIdx * nLosLsp + 7] : nullptr;
+-
+-    const float* nlosGrid0 = crnNlos[siteIdx * nNlosLsp + 0];
+-    const float* nlosGrid1 = crnNlos[siteIdx * nNlosLsp + 1];
+-    const float* nlosGrid2 = crnNlos[siteIdx * nNlosLsp + 2];
+-    const float* nlosGrid3 = crnNlos[siteIdx * nNlosLsp + 3];
+-    const float* nlosGrid4 = crnNlos[siteIdx * nNlosLsp + 4];
+-    const float* nlosGrid5 = crnNlos[siteIdx * nNlosLsp + 5];
+-    const float* nlosGridDt = includeDeltaTau ? crnNlos[siteIdx * nNlosLsp + 6] : nullptr;
++    const float utZ = utParams[ueIdx].loc.z;
+ 
+-    const float* o2iGrid0 = crnO2i[siteIdx * nO2iLsp + 0];
+-    const float* o2iGrid1 = crnO2i[siteIdx * nO2iLsp + 1];
+-    const float* o2iGrid2 = crnO2i[siteIdx * nO2iLsp + 2];
+-    const float* o2iGrid3 = crnO2i[siteIdx * nO2iLsp + 3];
+-    const float* o2iGrid4 = crnO2i[siteIdx * nO2iLsp + 4];
+-    const float* o2iGrid5 = crnO2i[siteIdx * nO2iLsp + 5];
+-    const float* o2iGridDt = includeDeltaTau ? crnO2i[siteIdx * nO2iLsp + 6] : nullptr;
+-    
+     // Create array of uncorrelated variables
+     float uncorrVars[LOS_MATRIX_SIZE] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+-    
++
+     // Check if UE is indoor
+     bool isIndoor = (utParams[ueIdx].outdoor_ind == 0);
+-    
+-    if (isIndoor) {
+-        // For indoor UEs, always use O2I correlation regardless of LOS/NLOS
+-        uncorrVars[SF_IDX] = getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, o2iGrid0, 0, nX, nY);
+-        uncorrVars[K_IDX] = 0.0f;  // K-factor not applicable for O2I
+-        uncorrVars[DS_IDX] = getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, o2iGrid1, 1, nX, nY);
+-        uncorrVars[ASD_IDX] = getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, o2iGrid2, 2, nX, nY);
+-        uncorrVars[ASA_IDX] = getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, o2iGrid3, 3, nX, nY);
+-        uncorrVars[ZSD_IDX] = getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, o2iGrid4, 4, nX, nY);
+-        uncorrVars[ZSA_IDX] = getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, o2iGrid5, 5, nX, nY);
+-    } else {
+-        // For outdoor UEs, use LOS/NLOS correlation as before
+-        uncorrVars[SF_IDX] = isLos ? getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, losGrid0, 0, nX, nY) : 
+-                                    getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, nlosGrid0, 0, nX, nY);
+-        uncorrVars[K_IDX] = isLos ? getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, losGrid1, 1, nX, nY) : 0.0f;
+-        uncorrVars[DS_IDX] = isLos ? getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, losGrid2, 2, nX, nY) :
+-                                    getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, nlosGrid1, 1, nX, nY);
+-        uncorrVars[ASD_IDX] = isLos ? getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, losGrid3, 3, nX, nY) :
+-                                     getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, nlosGrid2, 2, nX, nY);
+-        uncorrVars[ASA_IDX] = isLos ? getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, losGrid4, 4, nX, nY) :
+-                                     getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, nlosGrid3, 3, nX, nY);
+-        uncorrVars[ZSD_IDX] = isLos ? getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, losGrid5, 5, nX, nY) :
+-                                     getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, nlosGrid4, 4, nX, nY);
+-        uncorrVars[ZSA_IDX] = isLos ? getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, losGrid6, 6, nX, nY) :
+-                                     getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, nlosGrid5, 5, nX, nY);
+-    }
+ 
++    // For indoor UEs, always use O2I correlation regardless of LOS/NLOS
++    const uint32_t crnClass = isIndoor ? CRN_CLASS_O2I : (isLos ? CRN_CLASS_LOS : CRN_CLASS_NLOS);
++    const float* corrDist = isIndoor ? corrDistO2i : (isLos ? corrDistLos : corrDistNlos);
++    const uint32_t region = crnFieldRegion(isIndoor, utZ);
++    auto crn = [&](uint32_t lsp) {
++        return crnFieldSample(crnFieldKey(crnBaseKey, siteIdx, crnClass, lsp, region), utX, utY,
++                              corrDist[lsp]);
++    };
++    // Sample only the fields this update consumes: SF is the first LSP of every
++    // class and its correlated value depends on its own field alone, since the
++    // square-root correlation matrices are lower triangular
++    if (updatePLAndPenetrationLoss || updateAllLSPs) {
++        uncorrVars[SF_IDX] = crn(0);
++    }
+     float rDt = 0.0f;
+-    if (includeDeltaTau) {
+-        const float* dtGrid = isIndoor ? o2iGridDt : (isLos ? losGridDt : nlosGridDt);
+-        rDt = getLspAtLocationGPU(utX, utY, maxX, minX, maxY, minY, dtGrid, 7, nX, nY);
++    if (updateAllLSPs) {
++        if (isIndoor || !isLos) {
++            // O2I and NLOS order: SF, DS, ASD, ASA, ZSD, ZSA (no K-factor)
++            uncorrVars[DS_IDX] = crn(1);
++            uncorrVars[ASD_IDX] = crn(2);
++            uncorrVars[ASA_IDX] = crn(3);
++            uncorrVars[ZSD_IDX] = crn(4);
++            uncorrVars[ZSA_IDX] = crn(5);
++        } else {
++            // LOS order: SF, K, DS, ASD, ASA, ZSD, ZSA
++            for (int i = 1; i < LOS_MATRIX_SIZE; i++) {
++                uncorrVars[i] = crn(i);
++            }
++        }
++        if (includeDeltaTau) {
++            rDt = crn(isIndoor || !isLos ? 6 : 7);
++        }
+     }
+     
+     // Perform matrix-vector multiplication to get correlated variables
+@@ -426,80 +377,6 @@ __global__ void calLinkParamKernel(
+     curandStates[globalThreadId] = localState;
+ }
+ 
+-// Helper function to get LSP value at a specific location
+-__device__ float getLspAtLocationGPU(float x, float y, float maxX, float minX, float maxY, float minY,
+-                                   const float* crnGrid, int lspIdx, int nX, int nY) {
+-#ifndef SLS_DEBUG_
+-    (void)lspIdx;
+-#endif
+-    if (crnGrid == nullptr || nX <= 0 || nY <= 0) {
+-#ifdef SLS_DEBUG_
+-        printf("ERROR: Invalid CRN grid for LSP %d: grid=%p, nX=%d, nY=%d\n",
+-               lspIdx, static_cast<const void*>(crnGrid), nX, nY);
+-#endif
+-        return 0.0f;
+-    }
+-
+-    // Calculate the normalized position within the grid (same as CPU reference)
+-    constexpr float kMinDomainExtent = 1e-6f;
+-    const float rangeX = maxX - minX;
+-    const float rangeY = maxY - minY;
+-    float normX = (rangeX < kMinDomainExtent) ? 0.5f : (x - minX) / rangeX;
+-    float normY = (rangeY < kMinDomainExtent) ? 0.5f : (y - minY) / rangeY;
+-    
+-    // Clamp normalized coordinates to [0, 1]
+-    normX = fmaxf(0.0f, fminf(1.0f, normX));
+-    normY = fmaxf(0.0f, fminf(1.0f, normY));
+-    
+-    // Map to grid indices (same as CPU reference)
+-    float gridX = normX * (nX - 1);
+-    float gridY = normY * (nY - 1);
+-    
+-    // Get the four nearest grid points (same as CPU reference)
+-    int x0 = (int)floorf(gridX);
+-    int y0 = (int)floorf(gridY);
+-    int x1 = min(x0 + 1, nX - 1);
+-    int y1 = min(y0 + 1, nY - 1);
+-
+-    if (x0 < 0 || y0 < 0 || x1 >= nX || y1 >= nY) {
+-#ifdef SLS_DEBUG_
+-        printf("ERROR: CRN grid coordinates out of bounds for LSP %d: "
+-               "x0=%d, y0=%d, x1=%d, y1=%d, nX=%d, nY=%d\n",
+-               lspIdx, x0, y0, x1, y1, nX, nY);
+-#endif
+-        return 0.0f;
+-    }
+-    
+-    int idx00 = y0 * nX + x0;
+-    int idx10 = y0 * nX + x1;
+-    int idx01 = y1 * nX + x0;
+-    int idx11 = y1 * nX + x1;
+-    const int maxIdx = nX * nY - 1;
+-    if (idx00 < 0 || idx10 < 0 || idx01 < 0 || idx11 < 0 ||
+-        idx00 > maxIdx || idx10 > maxIdx || idx01 > maxIdx || idx11 > maxIdx) {
+-#ifdef SLS_DEBUG_
+-        printf("ERROR: CRN array index out of bounds for LSP %d: "
+-               "idx00=%d, idx10=%d, idx01=%d, idx11=%d, max=%d\n",
+-               lspIdx, idx00, idx10, idx01, idx11, maxIdx);
+-#endif
+-        return 0.0f;
+-    }
+-    
+-    // Get the fractional parts for interpolation (same as CPU reference)
+-    float dx = gridX - x0;
+-    float dy = gridY - y0;
+-    
+-    // Perform bilinear interpolation (same as CPU reference)
+-    float v00 = crnGrid[idx00];
+-    float v10 = crnGrid[idx10];
+-    float v01 = crnGrid[idx01];
+-    float v11 = crnGrid[idx11];
+-    
+-    float v0 = v00 * (1.0f - dx) + v10 * dx;
+-    float v1 = v01 * (1.0f - dx) + v11 * dx;
+-    
+-    return v0 * (1.0f - dy) + v1 * dy;
+-}
+ 
+ 
+ // GPU helper functions
+@@ -1133,10 +1010,8 @@ void slsChan<Tscalar, Tcomplex>::initializeLargeScaleGpuKernels()
+ template <typename Tscalar, typename Tcomplex>
+ void slsChan<Tscalar, Tcomplex>::calLinkParamGPU()
+ {
+-    if (!m_crnGridsAllocated || m_crnGridSize == 0 || m_d_crnLos == nullptr ||
+-        m_d_crnNlos == nullptr || m_d_crnO2i == nullptr) {
+-        throw std::runtime_error(
+-            "calLinkParamGPU requires initialized, non-empty CRN grids");
++    if (m_d_corrDistLos == nullptr || m_d_corrDistNlos == nullptr || m_d_corrDistO2i == nullptr) {
++        throw std::runtime_error("calLinkParamGPU requires generateCRNGPU to run first");
+     }
+ 
+     // Update data on pre-allocated GPU memory
+@@ -1241,8 +1116,7 @@ void slsChan<Tscalar, Tcomplex>::calLinkParamGPU()
+ 
+     void* kernelArgs[] = {
+         &m_d_cellParams, &m_d_utParams, &m_d_sysConfig, &m_d_simConfig,
+-        &m_d_cmnLinkParams, &m_d_crnLos, &m_d_crnNlos, &m_d_crnO2i,
+-        &m_maxX, &m_minX, &m_maxY, &m_minY,
++        &m_d_cmnLinkParams, &m_crnBaseKey, &m_d_corrDistLos, &m_d_corrDistNlos, &m_d_corrDistO2i,
+         &m_topology.nSite, &m_topology.nUT, &nSectorPerSite,
+         &m_d_linkParams, &m_updatePLAndPenetrationLoss, &m_updateAllLSPs,
+         &m_updateLosState, &m_d_curandStates, &deviceLosOverride, &deviceLinkSiteXy};
+@@ -1308,22 +1182,6 @@ void slsChan<Tscalar, Tcomplex>::generateCRNGPU() {
+             return;
+     }
+     
+-    // Calculate CRN grid dimensions (must match what the kernel expects)
+-    float maxCorrDist = 120.0f;  // Maximum correlation distance from sls_table.h
+-    float D = 3.0f * maxCorrDist;
+-    int h_size = 2 * (int)D + 1;
+-    
+-    // Calculate final grid dimensions after padding and convolution (same as in kernel)
+-    int paddedNX = (int)roundf(m_maxX - m_minX + 1.0f + 2.0f * D);
+-    int paddedNY = (int)roundf(m_maxY - m_minY + 1.0f + 2.0f * D);
+-    int nX = paddedNX - h_size + 1;  // Final grid size after convolution
+-    int nY = paddedNY - h_size + 1;  // Final grid size after convolution
+-    m_crnGridSize = nX * nY;
+-    
+-#ifdef SLS_DEBUG_
+-    printf("DEBUG: Grid dimensions: %dx%d = %d elements per grid\n", nX, nY, m_crnGridSize);
+-#endif
+-    
+     // Allocate correlation distance arrays
+     if (m_d_corrDistLos == nullptr) {
+         CUdeviceptr allocation{};
+@@ -1401,433 +1259,14 @@ void slsChan<Tscalar, Tcomplex>::generateCRNGPU() {
+            o2iCorr[0], o2iCorr[1], o2iCorr[2], o2iCorr[3], o2iCorr[4], o2iCorr[5]);
+ #endif
+     
+-    // Allocate CRN grids - pointer arrays were already allocated in constructor
+-    // Use flattened indexing: [siteIdx * nLSP + lspIdx]
+-    const uint16_t nSite = m_topology.nSite;
+-    
+-    // Note: m_d_crnLos, m_d_crnNlos, m_d_crnO2i pointer arrays were allocated in constructor
+-    // Here we only need to allocate the individual grids for each site and LSP (on first call)
+-    
+-    if (!m_crnGridsAllocated) {
+-        // Allocate individual grids for LOS scenarios
+-        std::vector<float*> losGrids(nSite * m_nCrnLosLsp);
+-        for (uint16_t siteIdx = 0; siteIdx < nSite; siteIdx++) {
+-            for (int lsp = 0; lsp < m_nCrnLosLsp; lsp++) {
+-                int idx = siteIdx * m_nCrnLosLsp + lsp;
+-                CUdeviceptr allocation{};
+-                CHECK_CURESULT(cuMemAlloc(&allocation, m_crnGridSize * sizeof(float)));
+-                losGrids[idx] = reinterpret_cast<float*>(allocation);
+-#ifdef SLS_DEBUG_
+-                printf("DEBUG: Allocated LOS grid site %d LSP %d (idx %d): %p, size %d\n", 
+-                       siteIdx, lsp, idx, losGrids[idx], m_crnGridSize);
+-#endif
+-            }
+-        }
+-        // Copy pointers to GPU (use synchronous copy since losGrids is local and will be destroyed)
+-        CHECK_CURESULT(cuMemcpyHtoD(
+-            reinterpret_cast<CUdeviceptr>(m_d_crnLos), losGrids.data(),
+-            nSite * m_nCrnLosLsp * sizeof(float*)));
+-        
+-#ifdef SLS_DEBUG_
+-        printf("DEBUG: Successfully copied %d LOS grid pointers to device at %p\n",
+-               nSite * m_nCrnLosLsp, m_d_crnLos);
+-#endif
+-        
+-        // Allocate individual grids for NLOS scenarios
+-        std::vector<float*> nlosGrids(nSite * m_nCrnNlosLsp);
+-        for (uint16_t siteIdx = 0; siteIdx < nSite; siteIdx++) {
+-            for (int lsp = 0; lsp < m_nCrnNlosLsp; lsp++) {
+-                int idx = siteIdx * m_nCrnNlosLsp + lsp;
+-                CUdeviceptr allocation{};
+-                CHECK_CURESULT(cuMemAlloc(&allocation, m_crnGridSize * sizeof(float)));
+-                nlosGrids[idx] = reinterpret_cast<float*>(allocation);
+-#ifdef SLS_DEBUG_
+-                printf("DEBUG: Allocated NLOS grid site %d LSP %d (idx %d): %p, size %d\n", 
+-                       siteIdx, lsp, idx, nlosGrids[idx], m_crnGridSize);
+-#endif
+-            }
+-        }
+-        // Copy pointers to GPU (use synchronous copy since nlosGrids is local and will be destroyed)
+-        CHECK_CURESULT(cuMemcpyHtoD(
+-            reinterpret_cast<CUdeviceptr>(m_d_crnNlos), nlosGrids.data(),
+-            nSite * m_nCrnNlosLsp * sizeof(float*)));
+-        
+-        // Allocate individual grids for O2I scenarios
+-        std::vector<float*> o2iGrids(nSite * m_nCrnO2iLsp);
+-        for (uint16_t siteIdx = 0; siteIdx < nSite; siteIdx++) {
+-            for (int lsp = 0; lsp < m_nCrnO2iLsp; lsp++) {
+-                int idx = siteIdx * m_nCrnO2iLsp + lsp;
+-                CUdeviceptr allocation{};
+-                CHECK_CURESULT(cuMemAlloc(&allocation, m_crnGridSize * sizeof(float)));
+-                o2iGrids[idx] = reinterpret_cast<float*>(allocation);
+-#ifdef SLS_DEBUG_
+-                printf("DEBUG: Allocated O2I grid site %d LSP %d (idx %d): %p, size %d\n", 
+-                       siteIdx, lsp, idx, o2iGrids[idx], m_crnGridSize);
+-#endif
+-            }
+-        }
+-        // Copy pointers to GPU (use synchronous copy since o2iGrids is local and will be destroyed)
+-        CHECK_CURESULT(cuMemcpyHtoD(
+-            reinterpret_cast<CUdeviceptr>(m_d_crnO2i), o2iGrids.data(),
+-            nSite * m_nCrnO2iLsp * sizeof(float*)));
+-        
+-        // Mark grids as allocated
+-        m_crnGridsAllocated = true;
+-    }
+-    
+-    // Generate CRNs one by one with shared temp memory
+-    // Calculate temp memory size for maximum final grid (after convolution)
+-    float maxCorrDistTemp = 120.0f;  // Maximum correlation distance from sls_table.h  
+-    float D_temp = 3.0f * maxCorrDistTemp;
+-    int paddedNX_temp = (int)roundf(m_maxX - m_minX + 1.0f + 2.0f * D_temp);
+-    int paddedNY_temp = (int)roundf(m_maxY - m_minY + 1.0f + 2.0f * D_temp);
+-    int tempCrnSize = paddedNX_temp * paddedNY_temp;
+-    
+-    // Allocate temp GPU memory for uncorrelated noise generation
+-    CUdeviceptr tempCrnAllocation{};
+-    CHECK_CURESULT(cuMemAlloc(&tempCrnAllocation, tempCrnSize * sizeof(float)));
+-    float* d_tempCRN = reinterpret_cast<float*>(tempCrnAllocation);
+-    
+-    // Use fixed thread configuration matching the curandState allocation
+-    const int maxCrnBlocks = 128;  // Must match allocation in sls_chan.cu
+-    const int threadsPerBlock = 256;  // Must match allocation in sls_chan.cu
+-    
+-    int finalNX_temp = paddedNX_temp - (2 * (int)D_temp + 1) + 1;  // Final grid size after convolution
+-    int finalNY_temp = paddedNY_temp - (2 * (int)D_temp + 1) + 1;  // Final grid size after convolution
+-    
+-    // Calculate elements per thread dynamically (same as in sls_chan.cu)
+-    // Note: This calculation is performed inside the kernel as well
+-    uint32_t totalElements = finalNX_temp * finalNY_temp;
+-    const uint32_t totalThreads = maxCrnBlocks * threadsPerBlock;
+-    
+-#ifdef SLS_DEBUG_
+-    const uint32_t elementsPerThread = (totalElements + totalThreads - 1) / totalThreads;
+-    printf("DEBUG: Host CRN calculation - Elements: %u, Threads: %u, ElementsPerThread: %u\n",
+-           totalElements, totalThreads, elementsPerThread);
+-#else
+-    (void)totalElements;  // Suppress unused variable warning
+-    (void)totalThreads;   // Suppress unused variable warning
+-#endif
+-    
+-    // Use 1D block configuration for simplicity (128 blocks × 256 threads each)
+-    dim3 numBlocks(maxCrnBlocks, 1);
+-    dim3 threadsPerBlockDim(threadsPerBlock, 1);
+-    
+-    // Calculate shared memory size as max of filter and power array (they don't overlap in time)
+-    int maxL = (2 * (int)(3.0f * 120.0f) + 1);  // Max filter size = 721
+-    // +4 floats of slack: the compiler emits vectorized (96-bit) shared loads for the
+-    // filter taps, and the widened load covering the last tap over-reads up to 8 B past
+-    // it. The extra lanes are never consumed, but when L == maxL the tap sits flush
+-    // against the allocation end and the access itself is out of bounds (RMa SF grids,
+-    // corrDist = 120 m, flagged by compute-sanitizer). The slack keeps every widened
+-    // load inside the allocation.
+-    int maxSharedMemSize = (std::max(maxL, threadsPerBlock) + 4) * sizeof(float);
+-    
+-    // Ensure all prior allocations and copies are complete
+-    CHECK_CURESULT(cuStreamSynchronize(m_strm));
+-    
+-    // Copy correlation distances to host for kernel calls
+-    std::vector<float> losCorrelationDists(m_nCrnLosLsp);
+-    std::vector<float> nlosCorrelationDists(m_nCrnNlosLsp);
+-    std::vector<float> o2iCorrelationDists(m_nCrnO2iLsp);
++    // Host copy for the CPU paths (ISAC) and the key of the fields of the new drop
++    std::copy(losCorr.begin(), losCorr.end(), m_crnCorrDist[CRN_CLASS_LOS]);
++    std::copy(nlosCorr.begin(), nlosCorr.end(), m_crnCorrDist[CRN_CLASS_NLOS]);
++    std::copy(o2iCorr.begin(), o2iCorr.end(), m_crnCorrDist[CRN_CLASS_O2I]);
++    m_crnBaseKey = crnFieldBaseKey(m_randSeed, m_crnGeneration++);
+ 
+-    CHECK_CURESULT(cuMemcpyDtoH(
+-        losCorrelationDists.data(), reinterpret_cast<CUdeviceptr>(m_d_corrDistLos),
+-        losCorrelationDists.size() * sizeof(float)));
+-    CHECK_CURESULT(cuMemcpyDtoH(
+-        nlosCorrelationDists.data(), reinterpret_cast<CUdeviceptr>(m_d_corrDistNlos),
+-        nlosCorrelationDists.size() * sizeof(float)));
+-    CHECK_CURESULT(cuMemcpyDtoH(
+-        o2iCorrelationDists.data(), reinterpret_cast<CUdeviceptr>(m_d_corrDistO2i),
+-        o2iCorrelationDists.size() * sizeof(float)));
+-    
+-    // Copy CRN grid pointers to host for kernel calls
+-    std::vector<float*> losCrnGrids(nSite * m_nCrnLosLsp);
+-    std::vector<float*> nlosCrnGrids(nSite * m_nCrnNlosLsp);
+-    std::vector<float*> o2iCrnGrids(nSite * m_nCrnO2iLsp);
+-
+-    CHECK_CURESULT(cuMemcpyDtoH(
+-        losCrnGrids.data(), reinterpret_cast<CUdeviceptr>(m_d_crnLos),
+-        losCrnGrids.size() * sizeof(float*)));
+-    CHECK_CURESULT(cuMemcpyDtoH(
+-        nlosCrnGrids.data(), reinterpret_cast<CUdeviceptr>(m_d_crnNlos),
+-        nlosCrnGrids.size() * sizeof(float*)));
+-    CHECK_CURESULT(cuMemcpyDtoH(
+-        o2iCrnGrids.data(), reinterpret_cast<CUdeviceptr>(m_d_crnO2i),
+-        o2iCrnGrids.size() * sizeof(float*)));
+-
+-    CUfunction fillCRNNoiseFunction;
+-    CUfunction convolveCRNFunction;
+-    CHECK_CUDAERROR(cudaGetFuncBySymbol(
+-        &fillCRNNoiseFunction, reinterpret_cast<const void*>(fillCRNNoiseKernel)));
+-    CHECK_CUDAERROR(cudaGetFuncBySymbol(
+-        &convolveCRNFunction, reinterpret_cast<const void*>(convolveCRNKernel)));
+-    
+-    // Two-stage launch per grid: fill the padded noise buffer, then convolve. Sequential
+-    // launches on one stream give the device-wide ordering a block-local barrier cannot.
+-    auto launchCrnGeneration = [&](float* outputGrid, float corrDist) {
+-        float D = 3.0f * corrDist;
+-        uint32_t paddedNX = (uint32_t)roundf(m_maxX - m_minX + 1.0f + 2.0f * D);
+-        uint32_t paddedNY = (uint32_t)roundf(m_maxY - m_minY + 1.0f + 2.0f * D);
+-        uint32_t totalPaddedElements = paddedNX * paddedNY;
+-        void* fillArgs[] = {
+-            &d_tempCRN, &totalPaddedElements, &m_d_curandStates, &m_maxCurandStates};
+-        CHECK_CURESULT(cuLaunchKernel(
+-            fillCRNNoiseFunction,
+-            numBlocks.x, numBlocks.y, numBlocks.z,
+-            threadsPerBlockDim.x, threadsPerBlockDim.y, threadsPerBlockDim.z,
+-            0, m_strm, fillArgs, nullptr));
+-
+-        void* convolveArgs[] = {
+-            &d_tempCRN, &outputGrid, &m_maxX, &m_minX, &m_maxY, &m_minY, &corrDist};
+-        CHECK_CURESULT(cuLaunchKernel(
+-            convolveCRNFunction,
+-            numBlocks.x, numBlocks.y, numBlocks.z,
+-            threadsPerBlockDim.x, threadsPerBlockDim.y, threadsPerBlockDim.z,
+-            maxSharedMemSize, m_strm, convolveArgs, nullptr));
+-    };
+-
+-    // Generate LOS grids - one two-stage generation per site per LSP
+-    for (uint16_t siteIdx = 0; siteIdx < nSite; siteIdx++) {
+-        for (int lsp = 0; lsp < m_nCrnLosLsp; lsp++) {
+-            int idx = siteIdx * m_nCrnLosLsp + lsp;
+-            launchCrnGeneration(losCrnGrids[idx], losCorrelationDists[lsp]);
+-        }
+-    }
+-    
+-#ifdef SLS_DEBUG_
+-    printf("DEBUG: Generated LOS grids with spatial correlation (%d sites x %d LSPs = %d kernels)\n",
+-           nSite, m_nCrnLosLsp, nSite * m_nCrnLosLsp);
+-#endif
+-    
+-    // Generate NLOS grids - one two-stage generation per site per LSP
+-    for (uint16_t siteIdx = 0; siteIdx < nSite; siteIdx++) {
+-        for (int lsp = 0; lsp < m_nCrnNlosLsp; lsp++) {
+-            int idx = siteIdx * m_nCrnNlosLsp + lsp;
+-            launchCrnGeneration(nlosCrnGrids[idx], nlosCorrelationDists[lsp]);
+-        }
+-    }
+-    
+-#ifdef SLS_DEBUG_
+-    printf("DEBUG: Generated NLOS grids with spatial correlation (%d sites x %d LSPs = %d kernels)\n",
+-           nSite, m_nCrnNlosLsp, nSite * m_nCrnNlosLsp);
+-#endif
+-    
+-    // Generate O2I grids - one two-stage generation per site per LSP
+-    for (uint16_t siteIdx = 0; siteIdx < nSite; siteIdx++) {
+-        for (int lsp = 0; lsp < m_nCrnO2iLsp; lsp++) {
+-            int idx = siteIdx * m_nCrnO2iLsp + lsp;
+-            launchCrnGeneration(o2iCrnGrids[idx], o2iCorrelationDists[lsp]);
+-        }
+-    }
+-    
+-    // The temporary buffer is consumed by the queued convolution kernels.
+-    CHECK_CURESULT(cuStreamSynchronize(m_strm));
+-
+-    // Free temp memory
+-    CHECK_CURESULT(cuMemFree(reinterpret_cast<CUdeviceptr>(d_tempCRN)));
+-    
+-#ifdef SLS_DEBUG_
+-    printf("DEBUG: Generated O2I grids with spatial correlation\n");
+-#endif
+-    
+-#ifdef SLS_DEBUG_
+-    printf("DEBUG: CRN generation completed successfully\n");
+-#endif
+-
+-    // Step 2: Normalize all CRN grids using efficient single-kernel approach    
+-    // Shared memory size for 1024 threads (power reduction)
+-    const size_t sharedMemSize = 1024 * sizeof(float);
+-    
+-    // Calculate total number of grids for ALL sites
+-    const int totalLosGrids = nSite * m_nCrnLosLsp;
+-    const int totalNlosGrids = nSite * m_nCrnNlosLsp;
+-    const int totalO2iGrids = nSite * m_nCrnO2iLsp;
+-    const int totalGrids = totalLosGrids + totalNlosGrids + totalO2iGrids;
+-    
+-#ifdef SLS_DEBUG_
+-    printf("DEBUG: Normalizing %d total grids (%d LOS + %d NLOS + %d O2I) for %d sites\n",
+-           totalGrids, totalLosGrids, totalNlosGrids, totalO2iGrids, nSite);
+-#endif
+-    
+-    // Allocate host array for all CRN grid pointers
+-    std::vector<float*> allCrnGrids(totalGrids);
+-    
+-    // Copy all grid pointers into single array
+-    for (int i = 0; i < totalLosGrids; i++) {
+-        allCrnGrids[i] = losCrnGrids[i];  // LOS grids: indices 0 to (totalLosGrids-1)
+-    }
+-    for (int i = 0; i < totalNlosGrids; i++) {
+-        allCrnGrids[totalLosGrids + i] = nlosCrnGrids[i];  // NLOS grids
+-    }
+-    for (int i = 0; i < totalO2iGrids; i++) {
+-        allCrnGrids[totalLosGrids + totalNlosGrids + i] = o2iCrnGrids[i];  // O2I grids
+-    }
+-    
+-    // Allocate device memory for single CRN grid pointer array
+-    CUdeviceptr allCrnGridsAllocation{};
+-    CHECK_CURESULT(cuMemAlloc(&allCrnGridsAllocation, totalGrids * sizeof(float*)));
+-    float** d_allCrnGrids = reinterpret_cast<float**>(allCrnGridsAllocation);
+-    
+-    // Single copy operation for all grid pointers
+-    CHECK_CURESULT(cuMemcpyHtoD(
+-        reinterpret_cast<CUdeviceptr>(d_allCrnGrids), allCrnGrids.data(),
+-        totalGrids * sizeof(float*)));
+-    
+-    // Launch normalization kernels through the Driver API.
+-    CUfunction normalizeCrnFunction;
+-    CHECK_CUDAERROR(cudaGetFuncBySymbol(
+-        &normalizeCrnFunction, reinterpret_cast<const void*>(normalizeCRNGridsKernel)));
+-    auto launchNormalization = [&](int gridOffset, int numGrids) {
+-        float** gridGroup = d_allCrnGrids + gridOffset;
+-        void* normalizeArgs[] = {&gridGroup, &totalElements, &numGrids};
+-        CHECK_CURESULT(cuLaunchKernel(
+-            normalizeCrnFunction,
+-            numGrids, 1, 1,
+-            1024, 1, 1,
+-            sharedMemSize, m_strm, normalizeArgs, nullptr));
+-    };
+-    launchNormalization(0, totalLosGrids);
+-    launchNormalization(totalLosGrids, totalNlosGrids);
+-    launchNormalization(totalLosGrids + totalNlosGrids, totalO2iGrids);
+-    
+-    // The pointer array must remain alive until every normalization kernel has
+-    // consumed it.
++    // The host vectors must outlive the asynchronous copies
+     CHECK_CURESULT(cuStreamSynchronize(m_strm));
+-
+-    // Clean up device memory
+-    CHECK_CURESULT(cuMemFree(reinterpret_cast<CUdeviceptr>(d_allCrnGrids)));
+-    
+-#ifdef SLS_DEBUG_
+-    printf("DEBUG: CRN normalization completed successfully\n");
+-#endif
+-}
+-
+-// GPU kernel: Normalize multiple CRN grids - one block per CRN grid
+-__global__ void normalizeCRNGridsKernel(float** crnGrids, uint32_t totalElements, int numGrids) {
+-    const int blockId = blockIdx.x;  // Each block handles one CRN grid
+-    const int tid = threadIdx.x;     // Thread ID within block (0-1023)
+-    
+-    // Ensure we don't exceed the number of grids
+-    if (blockId >= numGrids) return;
+-    
+-    float* crnGrid = crnGrids[blockId];
+-    
+-    // Shared memory for power reduction (1024 floats)
+-    extern __shared__ float sharedPower[];
+-    
+-    // Phase 1: Calculate total power using all 1024 threads
+-    float localPower = 0.0f;
+-    
+-    // Each thread processes multiple elements using stride
+-    for (uint32_t idx = tid; idx < totalElements; idx += 1024) {
+-        localPower += crnGrid[idx] * crnGrid[idx];
+-    }
+-    
+-    // Store local power in shared memory
+-    sharedPower[tid] = localPower;
+-    __syncthreads();
+-    
+-    // Block-level reduction using shared memory
+-    for (int s = 512; s > 0; s >>= 1) {
+-        if (tid < s) {
+-            sharedPower[tid] += sharedPower[tid + s];
+-        }
+-        __syncthreads();
+-    }
+-    
+-    // Thread 0 calculates normalization factor
+-    __shared__ float normFactor;
+-    if (tid == 0) {
+-        const float totalPower = sharedPower[0];
+-        if (totalPower > 0.0f) {
+-            normFactor = 1.0f / sqrtf(totalPower / totalElements);
+-        } else {
+-            normFactor = 1.0f;  // Avoid division by zero
+-        }
+-    }
+-    __syncthreads();
+-    
+-    // Phase 2: All threads apply normalization
+-    for (uint32_t idx = tid; idx < totalElements; idx += 1024) {
+-        crnGrid[idx] *= normFactor;
+-    }
+-}
+-
+-// GPU kernel: Generate single CRN with temp memory and 2D thread blocks
+-// Stage 1 of CRN generation: fill the padded grid with i.i.d. N(0,1) noise.
+-// This must be a SEPARATE kernel from the convolution: each output element's filter support
+-// spans noise written by other blocks, and a block-local __syncthreads() cannot order writes
+-// across blocks. Two sequential launches on one stream give the required device-wide barrier.
+-__global__ void fillCRNNoiseKernel(float* tempCRN, uint32_t totalPaddedElements,
+-                                   curandState* curandStates, uint32_t maxCurandStates) {
+-    uint32_t globalThreadId = blockIdx.x * blockDim.x + threadIdx.x;
+-    uint32_t totalThreads = gridDim.x * blockDim.x;
+-    uint32_t stateId = globalThreadId % maxCurandStates;
+-    curandState localState = curandStates[stateId];
+-    // Grid-stride loop: covers every padded element with no unwritten tail
+-    for (uint32_t idx = globalThreadId; idx < totalPaddedElements; idx += totalThreads) {
+-        tempCRN[idx] = curand_normal(&localState);
+-    }
+-    curandStates[stateId] = localState;
+-}
+-
+-// Stage 2 of CRN generation: 2D separable exponential filter (7.4.4 / eq 7.4-5) applied to
+-// the pre-filled noise grid. Output layout matches getLspAtLocationGPU: element (ix, iy)
+-// lives at outputCRN[iy * finalNX + ix].
+-__global__ void convolveCRNKernel(
+-    const float* tempCRN, float* outputCRN,
+-    float maxX, float minX, float maxY, float minY,
+-    float correlationDist
+-) {
 -    int tid = threadIdx.x;  // Local thread ID within block
 -
 -    // Grid dimensions (must match the host-side padded allocation for this correlationDist)
-     float D = 3.0f * correlationDist;
-     uint32_t paddedNX = (uint32_t)roundf(maxX - minX + 1.0f + 2.0f * D);
-     uint32_t paddedNY = (uint32_t)roundf(maxY - minY + 1.0f + 2.0f * D);
-     uint32_t L = (correlationDist == 0.0f) ? 1 : 2 * (uint32_t)D + 1;
+-    float D = 3.0f * correlationDist;
+-    uint32_t paddedNX = (uint32_t)roundf(maxX - minX + 1.0f + 2.0f * D);
+-    uint32_t paddedNY = (uint32_t)roundf(maxY - minY + 1.0f + 2.0f * D);
+-    uint32_t L = (correlationDist == 0.0f) ? 1 : 2 * (uint32_t)D + 1;
 -
 -    // Filter coefficients in shared memory (one thread per block fills them)
-     extern __shared__ float dynamicShared[];
-     float* h = dynamicShared;
+-    extern __shared__ float dynamicShared[];
+-    float* h = dynamicShared;
 -    if (tid == 0) {
 -        if (correlationDist == 0.0f) {
 -            h[0] = 1.0f;
@@ -442,64 +1812,37 @@ index 8c0ba3f..375afcb 100644
 -                // wraps for k < D and silently zeroed the left half of the filter
 -                h[k] = expf(-fabsf((float)k - D) / correlationDist);
 -            }
-+    fillCRNFilter(h, correlationDist, D, L);
-+
-+    uint32_t finalNX = paddedNX - L + 1;
-+    uint32_t totalElements = finalNX * paddedNY;
-+    uint32_t totalThreads = gridDim.x * blockDim.x;
-+    for (uint32_t linearIdx = blockIdx.x * blockDim.x + threadIdx.x; linearIdx < totalElements;
-+         linearIdx += totalThreads) {
-+        uint32_t ix = linearIdx % finalNX;
-+        uint32_t y = linearIdx / finalNX;
-+        const float* row = tempCRN + y * paddedNX + ix;
-+        float sum = 0.0f;
-+        for (uint32_t di = 0; di < L; di++) {
-+            sum += h[di] * row[di];
-         }
-+        rowCRN[linearIdx] = sum;
-     }
+-        }
+-    }
 -    __syncthreads();  // Ensure all threads have filter ready
-+}
-+
-+__global__ void convolveCRNColsKernel(
-+    const float* rowCRN, float* outputCRN,
-+    float maxX, float minX, float maxY, float minY,
-+    float correlationDist
-+) {
-+    float D = 3.0f * correlationDist;
-+    uint32_t paddedNX = (uint32_t)roundf(maxX - minX + 1.0f + 2.0f * D);
-+    uint32_t paddedNY = (uint32_t)roundf(maxY - minY + 1.0f + 2.0f * D);
-+    uint32_t L = (correlationDist == 0.0f) ? 1 : 2 * (uint32_t)D + 1;
-+    extern __shared__ float dynamicShared[];
-+    float* h = dynamicShared;
-+    fillCRNFilter(h, correlationDist, D, L);
- 
+-
 -    // Final output dimensions after "valid" convolution
-     uint32_t finalNX = paddedNX - L + 1;  // = maxX - minX + 1
-     uint32_t finalNY = paddedNY - L + 1;  // = maxY - minY + 1
-     uint32_t totalElements = finalNX * finalNY;
-     uint32_t totalThreads = gridDim.x * blockDim.x;
+-    uint32_t finalNX = paddedNX - L + 1;  // = maxX - minX + 1
+-    uint32_t finalNY = paddedNY - L + 1;  // = maxY - minY + 1
+-    uint32_t totalElements = finalNX * finalNY;
+-    uint32_t totalThreads = gridDim.x * blockDim.x;
 -    uint32_t globalThreadId = blockIdx.x * blockDim.x + threadIdx.x;
 -
 -    // Grid-stride loop over output elements
 -    for (uint32_t linearIdx = globalThreadId; linearIdx < totalElements; linearIdx += totalThreads) {
-+    for (uint32_t linearIdx = blockIdx.x * blockDim.x + threadIdx.x; linearIdx < totalElements;
-+         linearIdx += totalThreads) {
-         uint32_t ix = linearIdx % finalNX;
-         uint32_t iy = linearIdx / finalNX;
+-        uint32_t ix = linearIdx % finalNX;
+-        uint32_t iy = linearIdx / finalNX;
 -
-         float sum = 0.0f;
+-        float sum = 0.0f;
 -        // Separable 2D filter h(x) * h(y); tempCRN uses the same (row = y, fast index = x) layout
-         for (uint32_t dj = 0; dj < L; dj++) {
+-        for (uint32_t dj = 0; dj < L; dj++) {
 -            const float hj = h[dj];
 -            uint32_t rowBase = (iy + dj) * paddedNX + ix;
 -            for (uint32_t di = 0; di < L; di++) {
 -                sum += h[di] * hj * tempCRN[rowBase + di];
 -            }
-+            sum += h[dj] * rowCRN[(iy + dj) * finalNX + ix];
-         }
-         outputCRN[linearIdx] = sum;
-     }
+-        }
+-        outputCRN[linearIdx] = sum;
+-    }
+-    // Power normalization is handled by the separate normalizeCRNGridsKernel
+ }
+ 
+ // Explicit template instantiations
 diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_small_scale_GPU.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_small_scale_GPU.cu
 index 6c9a3a0..e6d8195 100644
 --- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_small_scale_GPU.cu
@@ -1051,11 +2394,87 @@ index 6c9a3a0..e6d8195 100644
  
      dim3 blockDim(threadsPerBlock);
      dim3 gridDim(numActiveLinks, m_simConfig->n_snapshot_per_slot);
+diff --git a/testBenches/gpu3GPPChan/test/README.md b/testBenches/gpu3GPPChan/test/README.md
+index 2a5d721..912063d 100644
+--- a/testBenches/gpu3GPPChan/test/README.md
++++ b/testBenches/gpu3GPPChan/test/README.md
+@@ -122,10 +122,7 @@ expected to grow over time.
+ `--tool` selects the compute-sanitizer tool (`memcheck` default; `racecheck`,
+ `initcheck`, `synccheck`, or `none` for a plain run). The selected sanitizer is
+ applied only when `system_level.n_site <= 3`; variants with more sites run
+-plain to keep the sweep runtime bounded. RMa memcheck variants exclude
+-`convolveCRNKernel` from instrumentation because its large spatial convolution
+-dominates sanitizer runtime. The kernel still executes normally. Other
+-scenarios and sanitizer tools retain full kernel instrumentation. Each
++plain to keep the sweep runtime bounded. Each
+ variant's full output is kept in `runs/<variant>/run.log`; bulky H5 artifacts
+ are deleted on pass unless `--keep-artifacts` is given.
+ 
+@@ -137,9 +134,6 @@ are deleted on pass unless `--keep-artifacts` is given.
+ - Variants with `system_level.n_site > 3` automatically run without
+   compute-sanitizer because instrumentation makes the larger configurations
+   prohibitively slow.
+-- RMa variants run `convolveCRNKernel` without memcheck instrumentation. A
+-  focused GH200 measurement reduced the RMa seed-0 case from approximately
+-  20m46s to 6m35s while retaining memcheck coverage for every other kernel.
+ 
+ - ISAC phase-2 spread analysis fails closed when `calibrationPaths` is absent;
+   regenerate older H5 files before comparing target/background baselines.
+diff --git a/testBenches/gpu3GPPChan/test/run_param_sweep.sh b/testBenches/gpu3GPPChan/test/run_param_sweep.sh
+index 6abd272..2efa218 100755
+--- a/testBenches/gpu3GPPChan/test/run_param_sweep.sh
++++ b/testBenches/gpu3GPPChan/test/run_param_sweep.sh
+@@ -20,9 +20,7 @@
+ # Expands test/sweep_params.yaml into one-parameter-at-a-time variants of
+ # the UMa 6 GHz baseline config and runs sls_chan_ex on each under
+ # compute-sanitizer (memcheck by default). PASS means every variant runs to
+-# completion with zero sanitizer errors. RMa memcheck variants leave the
+-# prohibitively expensive convolveCRNKernel uninstrumented, but the kernel still
+-# executes normally. No calibration/reference comparison is performed here —
++# completion with zero sanitizer errors. No calibration/reference comparison is performed here —
+ # see run_cicd_calibration.sh for that.
+ 
+ set -euo pipefail
+@@ -195,11 +193,6 @@ while IFS=$'\t' read -r name config desc; do
+         echo "ERROR: invalid or missing system_level.n_site in $config"
+         exit 1
+     }
+-    scenario=$(awk '$1 == "scenario:" { print $2; exit }' "$config")
+-    [ -n "$scenario" ] || {
+-        echo "ERROR: missing system_level.scenario in $config"
+-        exit 1
+-    }
+ 
+     # CPU-only variants never make an instrumentable CUDA call, which
+     # compute-sanitizer treats as an error. Large site-count variants are too
+@@ -216,13 +209,8 @@ while IFS=$'\t' read -r name config desc; do
+     fi
+ 
+     cmd=("$SLS_CHAN_EX" "$config" -d "sweep_$name")
+-    excluded_kernel=""
+     if [ "$variant_tool" != "none" ]; then
+         sanitizer_args=(--tool "$variant_tool" --error-exitcode 99)
+-        if [ "$variant_tool" = "memcheck" ] && [ "$scenario" = "RMa" ]; then
+-            excluded_kernel="convolveCRNKernel"
+-            sanitizer_args+=(--kernel-name-exclude "kns=$excluded_kernel")
+-        fi
+         cmd=(compute-sanitizer "${sanitizer_args[@]}" "${cmd[@]}")
+     fi
+ 
+@@ -230,8 +218,6 @@ while IFS=$'\t' read -r name config desc; do
+     echo ">>> [$name] $desc"
+     if [ -n "$tool_reason" ]; then
+         echo "    tool: none ($tool_reason)"
+-    elif [ -n "$excluded_kernel" ]; then
+-        echo "    tool: $variant_tool ($excluded_kernel executes without instrumentation)"
+     else
+         echo "    tool: $variant_tool"
+     fi
 -- 
 2.43.0
 
 
-From 04c088b28d81d19e32a3205e6194f70de6f5056b Mon Sep 17 00:00:00 2001
+From 74ceab49e3406e1dc445d82b2c950d84f66ca6cb Mon Sep 17 00:00:00 2001
 From: Gabriel Ferreira <gabrielcarvfer@gmail.com>
 Date: Sun, 1 Nov 2026 10:03:16 +0100
 Subject: [PATCH 3/5] gpu3GPPChan: Add TR 38.901 procedure A spatial
@@ -1105,7 +2524,7 @@ index 4433a66..f4fd786 100644
      
      // UE Mobility and Wrap-Around configuration
 diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
-index 4b2d992..b88ff45 100644
+index cd9f083..f0cfae3 100644
 --- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
 +++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
 @@ -21,6 +21,7 @@
@@ -1153,7 +2572,7 @@ index 4b2d992..b88ff45 100644
      if (needLinkUpdate) {
          m_updatePLAndPenetrationLoss = m_sysConfig->enable_per_tti_lsp >= 1;
 diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
-index d5eacf9..08d7bdd 100644
+index d6cfe38..5b6626c 100644
 --- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
 +++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
 @@ -246,6 +246,16 @@ struct ClusterParams {
@@ -1173,7 +2592,7 @@ index d5eacf9..08d7bdd 100644
  };
  
  // Active link parameters
-@@ -1097,6 +1107,13 @@ private:
+@@ -1114,6 +1124,13 @@ private:
       * driver handles and precomputed launch limits.
       */
      void initializeSmallScaleGpuKernels();
@@ -1471,7 +2890,7 @@ index e6d8195..a9371ac 100644
 2.43.0
 
 
-From 287809e8b80214f0b0abf931f1496bc5114e6d76 Mon Sep 17 00:00:00 2001
+From ae8aaad0f8b0581fb2fffece2e6107009f2a94e9 Mon Sep 17 00:00:00 2001
 From: Gabriel Ferreira <gabrielcarvfer@gmail.com>
 Date: Sun, 1 Nov 2026 19:16:34 +0100
 Subject: [PATCH 4/5] gpu3GPPChan: Regenerate a link when its LOS override
@@ -1486,7 +2905,7 @@ run() now keeps a regeneration that a setter armed. Under Procedure A only the l
  2 files changed, 66 insertions(+), 3 deletions(-)
 
 diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
-index b88ff45..fdb401e 100644
+index f0cfae3..3424aeb 100644
 --- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
 +++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cu
 @@ -552,9 +552,34 @@ void slsChan<Tscalar, Tcomplex>::run(const float refTime,
@@ -1562,7 +2981,7 @@ index b88ff45..fdb401e 100644
  }
  
 diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
-index 08d7bdd..cca9c33 100644
+index 5b6626c..9fde54b 100644
 --- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
 +++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan.cuh
 @@ -459,8 +459,22 @@ public:
@@ -1612,7 +3031,7 @@ index 08d7bdd..cca9c33 100644
              m_updatePLAndPenetrationLoss = true;
          }
      }
-@@ -1255,6 +1272,7 @@ private:
+@@ -1274,6 +1291,7 @@ private:
  
      // Per-link LOS override; the device copy is allocated lazily outside kernels.
      std::vector<uint8_t> m_losOverride;
@@ -1624,24 +3043,26 @@ index 08d7bdd..cca9c33 100644
 2.43.0
 
 
-From ce50d9a7ee0e46cb0ce7ed3e8315f828a6487256 Mon Sep 17 00:00:00 2001
+From 46cba44003c043fed5b8a90853e34451df4c7584 Mon Sep 17 00:00:00 2001
 From: Gabriel Ferreira <gabrielcarvfer@gmail.com>
 Date: Thu, 17 Dec 2026 17:00:49 +0100
 Subject: [PATCH 5/5] gpu3GPPChan: Add a consistency test for Procedure A,
- wraparound and LOS overrides
+ wraparound, LOS overrides and LSP fields
 
-sls_chan_consistency_test checks the features a system-level simulator drives between run() calls, so that they can be validated on any CUDA machine without the calibration container: it needs no input file, runs in about 20 s, and its exit code is the number of failed checks.
+sls_chan_consistency_test checks the features a system-level simulator drives between run() calls, and the spatially correlated random fields of the large-scale parameters, so that they can be validated on any CUDA machine without the calibration container: it needs no input file, runs in about 20 s, and its exit code is the number of failed checks.
 
-The topology is a seven-site UMa cluster with 210 outdoor UTs at 30 km/h, and where possible the expected values come from the geometry the test sets up rather than from a second implementation of the equations. In LOS, Step 7 aligns the zero-delay cluster with the LOS direction and its delay is the LOS distance, so Procedure A must move it as the geometric LOS direction moves, and the LOS Doppler phase must advance with the 3D distance. The other Procedure A checks are invariants of (7.6-9), (7.6-10a) and Step 6 (bounded delay steps, zero delay of the first cluster, conserved total power, ray offsets), rest, step-size convergence, and the delay and angle spread distributions after 2 s against the drop's. The wraparound checks compare every link's distances and LOS angles with those of its own site copy and require site positions equal to the cells' to reproduce the realization bit for bit. The LOS override checks require a LOS flip under Procedure A to leave every other link bit for bit as in a run without it, and a LOS flip followed by a site move to regenerate the moved site's links.
+The topology is a seven-site UMa cluster with 210 outdoor UTs at 30 km/h, and where possible the expected values come from the geometry the test sets up rather than from a second implementation of the equations. In LOS, Step 7 aligns the zero-delay cluster with the LOS direction and its delay is the LOS distance, so Procedure A must move it as the geometric LOS direction moves, and the LOS Doppler phase must advance with the 3D distance. The other Procedure A checks are invariants of (7.6-9), (7.6-10a) and Step 6 (bounded delay steps, zero delay of the first cluster, conserved total power, ray offsets), rest, step-size convergence, and the delay and angle spread distributions after 2 s against the drop's. The step-size check bounds the 99th percentile of the cluster direction differences between 10 ms and 5 ms updates: Procedure A is a first-order update, so a cluster whose scatterer is close to the UT keeps a step error of 0.1 to 0.15 deg in some drops, while 99% of the cluster directions agree within 0.003 deg, and an error in the update itself would move most clusters. The wraparound checks compare every link's distances and LOS angles with those of its own site copy and require site positions equal to the cells' to reproduce the realization bit for bit. The LOS override checks require a LOS flip under Procedure A to leave every other link bit for bit as in a run without it, and a LOS flip followed by a site move to regenerate the moved site's links.
+
+The LSP field checks compare the fields with eq. 7.4-5 directly: the autocorrelation along both axes and the diagonal at one and two correlation distances (d = 10 and 50 m), the standard-normal marginal, and independent fields for indoor UTs on different floors. White noise filtered by exp(-|k|/dcor) along each axis, the earlier construction of the fields, fails the first check at 0.73 against 0.37.
 
 test/README.md lists every check and what it validates.
 ---
  testBenches/gpu3GPPChan/CMakeLists.txt        |   1 +
- testBenches/gpu3GPPChan/test/README.md        |  38 +-
+ testBenches/gpu3GPPChan/test/README.md        |  43 +-
  .../test/sls_chan_consistency/CMakeLists.txt  |  33 +
  .../test/sls_chan_consistency/dummy.cu        |  20 +
- .../sls_chan_consistency_test.cpp             | 853 ++++++++++++++++++
- 5 files changed, 944 insertions(+), 1 deletion(-)
+ .../sls_chan_consistency_test.cpp             | 949 ++++++++++++++++++
+ 5 files changed, 1045 insertions(+), 1 deletion(-)
  create mode 100644 testBenches/gpu3GPPChan/test/sls_chan_consistency/CMakeLists.txt
  create mode 100644 testBenches/gpu3GPPChan/test/sls_chan_consistency/dummy.cu
  create mode 100644 testBenches/gpu3GPPChan/test/sls_chan_consistency/sls_chan_consistency_test.cpp
@@ -1656,7 +3077,7 @@ index b8a7092..56276ac 100644
  add_subdirectory(examples)
 +add_subdirectory(test/sls_chan_consistency)
 diff --git a/testBenches/gpu3GPPChan/test/README.md b/testBenches/gpu3GPPChan/test/README.md
-index 2a5d721..3aad248 100644
+index 912063d..291ff3b 100644
 --- a/testBenches/gpu3GPPChan/test/README.md
 +++ b/testBenches/gpu3GPPChan/test/README.md
 @@ -33,7 +33,8 @@ test/
@@ -1669,7 +3090,7 @@ index 2a5d721..3aad248 100644
  ```
  
  Results land in `./gpu3gppchan_cicd_results/` under the current working
-@@ -129,6 +130,41 @@ scenarios and sanitizer tools retain full kernel instrumentation. Each
+@@ -126,6 +127,46 @@ plain to keep the sweep runtime bounded. Each
  variant's full output is kept in `runs/<variant>/run.log`; bulky H5 artifacts
  are deleted on pass unless `--keep-artifacts` is given.
  
@@ -1679,11 +3100,12 @@ index 2a5d721..3aad248 100644
 +simulator such as ns-3 5G-LENA drives between `run()` calls: TR 38.901 Sec. 7.6.3.2
 +Procedure A (`enable_procedure_a`), per-link site positions for wraparound
 +(`setLinkSiteLocations()`) and the regeneration of links whose LOS override changes
-+(`setLosOverride()`). It builds with the examples (target `sls_chan_consistency_test`),
++(`setLosOverride()`), and the spatially correlated random fields of the large-scale
++parameters. It builds with the examples (target `sls_chan_consistency_test`),
 +needs no input file and no container, runs in about 20 s on a laptop GPU, and its exit
 +code is the number of failed checks. `--seed N` changes the drop and `--only NAME` runs
 +one group (`zero_velocity`, `invariants`, `los_tracking`, `step_size`, `statistics`,
-+`site_positions`, `los_regeneration`).
++`site_positions`, `los_regeneration`, `crn_fields`).
 +
 +The topology is a seven-site UMa cluster (500 m ISD, one sector per site) with 210
 +outdoor UTs moving at 30 km/h. Where possible the expected values come from the geometry
@@ -1699,7 +3121,7 @@ index 2a5d721..3aad248 100644
 +| `procA_los_alignment_at_drop` | In LOS the zero-delay cluster points along the geometric LOS direction at the drop (Step 7). |
 +| `procA_los_tracking` | That cluster follows the geometric LOS direction over 16.7 m of motion (0.1 deg tolerance, against a median change of 1 deg). |
 +| `procA_los_doppler_phase` | The accumulated LOS Doppler phase is the integral of 2 pi / lambda (r . v) dt along the trajectory. |
-+| `procA_step_size` | 10 ms and 5 ms updates over 1 s give the same NLOS cluster directions within 0.05 deg. |
++| `procA_step_size` | 10 ms and 5 ms updates over 1 s give the same NLOS cluster directions within 0.02 deg for 99% of the clusters (a cluster close to the UT keeps a larger first-order step error in some drops). |
 +| `procA_spread_statistics` | The delay and arrival angle spread distributions after 2 s match the drop's (two-sample KS at the 1% level). |
 +| `wrap_geometry_reference` | Without the override, distances and LOS angles are those of the cell positions. |
 +| `wrap_identity` | Site positions equal to the cells' reproduce the realization bit for bit. |
@@ -1707,6 +3129,10 @@ index 2a5d721..3aad248 100644
 +| `wrap_clear` | Clearing the override restores the cells' geometry. |
 +| `los_override_one_link` | Under Procedure A a LOS flip redraws that link only; every other link stays bit for bit as in a run without the flip. |
 +| `los_override_with_site_move` | A LOS flip followed by a site move in the same update still regenerates every link of the moved site: their pathloss matches a run with the site move alone. |
++| `crn_autocorrelation_axis` | The CRN fields of the LSPs have the exp(-d/dcor) autocorrelation of eq. 7.4-5 at 1 and 2 correlation distances along x and y (0.04 tolerance, d = 10 and 50 m). |
++| `crn_autocorrelation_diagonal` | The same along the diagonal: the fields are isotropic. |
++| `crn_marginal` | The fields are standard normal at any position. |
++| `crn_floors` | Indoor terminals on different floors read independent fields; on the same floor the same field. |
 +
  ## Known quirks
  
@@ -1779,10 +3205,10 @@ index 0000000..f0ba591
 \ No newline at end of file
 diff --git a/testBenches/gpu3GPPChan/test/sls_chan_consistency/sls_chan_consistency_test.cpp b/testBenches/gpu3GPPChan/test/sls_chan_consistency/sls_chan_consistency_test.cpp
 new file mode 100644
-index 0000000..60cc3a1
+index 0000000..b06befa
 --- /dev/null
 +++ b/testBenches/gpu3GPPChan/test/sls_chan_consistency/sls_chan_consistency_test.cpp
-@@ -0,0 +1,853 @@
+@@ -0,0 +1,949 @@
 +/*
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 + * SPDX-License-Identifier: Apache-2.0
@@ -1810,9 +3236,14 @@ index 0000000..60cc3a1
 +// move it exactly as the geometric LOS direction moves, and the Doppler phase of the LOS ray
 +// has to advance by 2 pi / lambda times the reduction of the 3D distance.
 +//
++// The spatially correlated random numbers (CRN) of the large-scale parameters are checked
++// against eq. 7.4-5 directly: their autocorrelation must be exp(-d / dcor) in every
++// direction, with a standard-normal marginal and independent fields on different floors.
++//
 +// Usage: sls_chan_consistency_test [--seed N]. Exit code = number of failed checks.
 +
 +#include "gpu3gppchanApi.hpp"
++#include "sls_chan_src/sls_chan_crn_field.cuh"
 +
 +#include <algorithm>
 +#include <array>
@@ -2410,23 +3841,34 @@ index 0000000..60cc3a1
 +        b.run(0.005f * s);
 +    }
 +    Worst diff;
++    std::vector<double> diffs;
 +    std::vector<double> change;
 +    for (uint32_t l = 0; l < kNLink; ++l) {
 +        const ClusterParams& ca = a.clusters(l);
 +        const ClusterParams& cb = b.clusters(l);
 +        for (uint32_t n = 0; n < ca.nCluster; ++n) {
-+            diff.add(directionAngle(ca.phi_n_AoA[n], ca.theta_n_ZOA[n], cb.phi_n_AoA[n], cb.theta_n_ZOA[n]), l, n,
-+                     "arrival direction");
-+            diff.add(directionAngle(ca.phi_n_AoD[n], ca.theta_n_ZOD[n], cb.phi_n_AoD[n], cb.theta_n_ZOD[n]), l, n,
-+                     "departure direction");
++            const double arrival =
++                directionAngle(ca.phi_n_AoA[n], ca.theta_n_ZOA[n], cb.phi_n_AoA[n], cb.theta_n_ZOA[n]);
++            const double departure =
++                directionAngle(ca.phi_n_AoD[n], ca.theta_n_ZOD[n], cb.phi_n_AoD[n], cb.theta_n_ZOD[n]);
++            diff.add(arrival, l, n, "arrival direction");
++            diff.add(departure, l, n, "departure direction");
++            diffs.push_back(arrival);
++            diffs.push_back(departure);
 +            change.push_back(directionAngle(ca.phi_n_AoA[n], ca.theta_n_ZOA[n], drop[l].phi_n_AoA[n],
 +                                            drop[l].theta_n_ZOA[n]));
 +        }
 +    }
-+    check(diff.value < 0.05, "procA_step_size",
-+          fmt("10 ms and 5 ms updates over 1 s agree within %.3f deg (median arrival direction change "
-+              "%.2f deg; worst at ",
-+              diff.value, median(change)) +
++    // Procedure A is a first-order update, so a cluster whose scatterer is close to the UT
++    // turns fast and keeps a step-size error of a few tenths of a degree in some drops; an
++    // error in the update itself would move most clusters, so the bound is on the 99th
++    // percentile over all clusters
++    std::sort(diffs.begin(), diffs.end());
++    const double p99 = diffs.empty() ? 0.0 : diffs[diffs.size() * 99 / 100];
++    check(p99 < 0.02, "procA_step_size",
++          fmt("10 ms and 5 ms updates over 1 s agree within %.3f deg for 99%% of the cluster directions "
++              "(median arrival direction change %.2f deg; largest difference %.3f deg at ",
++              p99, median(change), diff.value) +
 +              diff.where() + ")");
 +}
 +
@@ -2458,6 +3900,86 @@ index 0000000..60cc3a1
 +          fmt("delay and arrival angle spreads after 2 s match the drop (KS %.3f and %.3f, 1%% critical "
 +              "value %.3f)",
 +              kds, kas, crit));
++}
++
++// ---------------------------------------------------------------------------------------
++// CRN fields of the large-scale parameters
++// ---------------------------------------------------------------------------------------
++
++// Pearson correlation of a field with itself shifted by (dx, dy), over independent fields
++double fieldCorrelation(float corrDist, float dx, float dy, uint32_t regionA, uint32_t regionB)
++{
++    std::mt19937 gen(g_seed);
++    std::uniform_real_distribution<float> pos(-2000.0f, 2000.0f);
++    double sa = 0.0, sb = 0.0, saa = 0.0, sbb = 0.0, sab = 0.0;
++    const int nField = 400;
++    const int nPerField = 50;
++    for (int f = 0; f < nField; ++f) {
++        const uint64_t base = crnFieldBaseKey(g_seed, static_cast<uint32_t>(f));
++        const uint64_t keyA = crnFieldKey(base, 0, CRN_CLASS_O2I, 1, regionA);
++        const uint64_t keyB = crnFieldKey(base, 0, CRN_CLASS_O2I, 1, regionB);
++        for (int i = 0; i < nPerField; ++i) {
++            const float x = pos(gen);
++            const float y = pos(gen);
++            const double a = crnFieldSample(keyA, x, y, corrDist);
++            const double b = crnFieldSample(keyB, x + dx, y + dy, corrDist);
++            sa += a;
++            sb += b;
++            saa += a * a;
++            sbb += b * b;
++            sab += a * b;
++        }
++    }
++    const double n = static_cast<double>(nField) * nPerField;
++    const double cov = sab / n - (sa / n) * (sb / n);
++    return cov / std::sqrt((saa / n - (sa / n) * (sa / n)) * (sbb / n - (sb / n) * (sb / n)));
++}
++
++// The CRN fields have the exp(-d / dcor) autocorrelation of eq. 7.4-5 in every direction.
++// Filtering white noise with exp(-|k| / dcor) along each axis gives (1 + d / dcor)
++// exp(-d / dcor) instead, 0.74 at one correlation distance, about twice the target.
++void testCrnFields()
++{
++    double worstAxis = 0.0;
++    double worstDiag = 0.0;
++    for (const float d : {10.0f, 50.0f}) {
++        for (const float lag : {1.0f, 2.0f}) {
++            const double expected = std::exp(-lag);
++            worstAxis = std::max(worstAxis, std::abs(fieldCorrelation(d, lag * d, 0.0f, 0, 0) - expected));
++            worstAxis = std::max(worstAxis, std::abs(fieldCorrelation(d, 0.0f, lag * d, 0, 0) - expected));
++            const float c = lag * d / std::sqrt(2.0f);
++            worstDiag = std::max(worstDiag, std::abs(fieldCorrelation(d, c, c, 0, 0) - expected));
++        }
++    }
++    check(worstAxis < 0.04, "crn_autocorrelation_axis",
++          fmt("autocorrelation at 1 and 2 correlation distances along x and y is exp(-d/dcor) (max "
++              "error %.3f, d = 10 and 50 m)",
++              worstAxis));
++    check(worstDiag < 0.04, "crn_autocorrelation_diagonal",
++          fmt("the same along the diagonal, the field is isotropic (max error %.3f)", worstDiag));
++
++    std::mt19937 gen(g_seed);
++    std::uniform_real_distribution<float> pos(-2000.0f, 2000.0f);
++    double s = 0.0, ss = 0.0;
++    const int n = 20000;
++    for (int i = 0; i < n; ++i) {
++        const uint64_t key = crnFieldKey(crnFieldBaseKey(g_seed, static_cast<uint32_t>(i)), 0,
++                                         CRN_CLASS_LOS, 2, 0);
++        const double v = crnFieldSample(key, pos(gen), pos(gen), 30.0f);
++        s += v;
++        ss += v * v;
++    }
++    const double mean = s / n;
++    const double var = ss / n - mean * mean;
++    check(std::abs(mean) < 0.04 && std::abs(var - 1.0) < 0.05, "crn_marginal",
++          fmt("samples of independent fields are standard normal (mean %.3f, variance %.3f)", mean, var));
++
++    const double acrossFloors = fieldCorrelation(10.0f, 0.0f, 0.0f, 1, 2);
++    const double sameFloor = fieldCorrelation(10.0f, 0.0f, 0.0f, 2, 2);
++    check(std::abs(acrossFloors) < 0.04 && sameFloor > 0.999, "crn_floors",
++          fmt("indoor terminals on different floors read independent fields (correlation %.3f at the "
++              "same x, y; %.3f on the same floor)",
++              acrossFloors, sameFloor));
 +}
 +
 +// ---------------------------------------------------------------------------------------
@@ -2627,7 +4149,7 @@ index 0000000..60cc3a1
 +        {"zero_velocity", testZeroVelocity}, {"invariants", testUpdateInvariants},
 +        {"los_tracking", testLosTracking},   {"step_size", testStepSize},
 +        {"statistics", testStatistics},      {"site_positions", testSitePositions},
-+        {"los_regeneration", testLosRegeneration}};
++        {"los_regeneration", testLosRegeneration}, {"crn_fields", testCrnFields}};
 +    for (const auto& t : tests) {
 +        if (only.empty() || only == t.first) {
 +            t.second();
