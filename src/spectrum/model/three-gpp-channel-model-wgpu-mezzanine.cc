@@ -9896,7 +9896,9 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
         cfg.scSpacingHz = 30e3;
         cfg.fftSize = 4096;
         cfg.nPrb = 273;
-        cfg.isd = 500.0f;
+        // The site positions come from ns-3; the generator only checks the
+        // inter-site distance against those of its scenario (RMa: 1732 or 5000 m)
+        cfg.isd = (cfg.scenario == 2u) ? 1732.0f : 500.0f;
         cfg.seed = DeviceRunSeed();
         // MEZ_AERIAL_CONTINUOUS=1: drop-static LSPs/clusters + Doppler
         // phase evolution at virtual 3 km/h instead of the per-refresh
