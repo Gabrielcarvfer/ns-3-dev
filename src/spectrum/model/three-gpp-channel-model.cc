@@ -2910,7 +2910,7 @@ ThreeGppChannelModel::GetLspCorrelationDistances(std::array<double, 7>& los,
 }
 
 double
-ThreeGppChannelModel::SampleSpatiallyCorrelatedNormal(uint32_t siteNodeId,
+ThreeGppChannelModel::SampleSpatiallyCorrelatedNormal(uint32_t siteId,
                                                       uint8_t condSlot,
                                                       uint32_t region,
                                                       uint32_t varId,
@@ -2919,7 +2919,7 @@ ThreeGppChannelModel::SampleSpatiallyCorrelatedNormal(uint32_t siteNodeId,
 {
     // One independent field per (site, condition slot, spatial region, variate).
     const uint64_t fieldKey = SpatialGaussianField::InRegion(
-        (static_cast<uint64_t>(siteNodeId) << 32) | (static_cast<uint64_t>(condSlot) << 29) |
+        (static_cast<uint64_t>(siteId) << 32) | (static_cast<uint64_t>(condSlot) << 29) |
             static_cast<uint64_t>(varId),
         region);
 
@@ -2984,7 +2984,7 @@ ThreeGppChannelModel::ScNormal(uint32_t varId) const
     {
         return m_normalRv->GetValue();
     }
-    return SampleSpatiallyCorrelatedNormal(m_scDrawCtx.siteNodeId,
+    return SampleSpatiallyCorrelatedNormal(m_scDrawCtx.siteId,
                                            m_scDrawCtx.condSlot,
                                            m_scDrawCtx.region,
                                            varId,
@@ -3042,7 +3042,7 @@ ThreeGppChannelModel::GenerateLSPs(Ptr<const ChannelCondition> channelCondition,
         const bool isLos = channelCondition->GetLosCondition() == ChannelCondition::LOS;
         const uint8_t condSlot = isO2i ? 2 : (isLos ? 0 : 1);
         const auto& corrDist = isO2i ? corrO2i : (isLos ? corrLos : corrNlos);
-        const uint32_t siteNodeId = siteMob->GetObject<Node>()->GetId();
+        const uint32_t siteId = m_channelConditionModel->GetSiteId(siteMob);
         const Vector termPos = termMob->GetPosition();
         // UTs on different floors have independent fields (TR 38.901 Sec. 7.5 Step 4)
         const uint32_t region =
@@ -3056,7 +3056,7 @@ ThreeGppChannelModel::GenerateLSPs(Ptr<const ChannelCondition> channelCondition,
         // model subtracts its shadowing value from the received power, hence the
         // sign change.
         lspIndepRandomVar[0] =
-            -ThreeGppPropagationLossModel::SampleSpatiallyCorrelatedNormal(siteNodeId,
+            -ThreeGppPropagationLossModel::SampleSpatiallyCorrelatedNormal(siteId,
                                                                            condSlot,
                                                                            region,
                                                                            termPos,
@@ -3067,7 +3067,7 @@ ThreeGppChannelModel::GenerateLSPs(Ptr<const ChannelCondition> channelCondition,
             // from the LOS field: the NLOS and O2I columns have no K entry.
             const bool isK = paramId == 1;
             lspIndepRandomVar[paramId] =
-                SampleSpatiallyCorrelatedNormal(siteNodeId,
+                SampleSpatiallyCorrelatedNormal(siteId,
                                                 isK ? 0 : condSlot,
                                                 region,
                                                 paramId,
@@ -4468,7 +4468,7 @@ ThreeGppChannelModel::GenerateChannelParameters(Ptr<const ChannelCondition> chan
         // correlated small-scale channel realizations.
         const bool isO2i = channelCondition->GetO2iCondition() == ChannelCondition::O2I;
         m_scDrawCtx.active = true;
-        m_scDrawCtx.siteNodeId = siteMob->GetObject<Node>()->GetId();
+        m_scDrawCtx.siteId = m_channelConditionModel->GetSiteId(siteMob);
         m_scDrawCtx.condSlot =
             isO2i ? 2 : (channelParams->m_losCondition == ChannelCondition::LOS ? 0 : 1);
         m_scDrawCtx.region =

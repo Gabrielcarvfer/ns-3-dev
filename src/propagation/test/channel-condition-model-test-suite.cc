@@ -447,6 +447,100 @@ ChannelConditionModelSiteCacheTestCase::DoRun()
 /**
  * @ingroup propagation-tests
  *
+ * Test case for ChannelConditionModel::GetSiteId(). The nodes with a site net device
+ * up to CoSitedDistance away from each other are sectors of the same site. The UT at
+ * the foot of the mast is not, and the sites of a simulation are not the ones of the
+ * previous one.
+ */
+class ChannelConditionModelSiteIdTestCase : public TestCase
+{
+  public:
+    ChannelConditionModelSiteIdTestCase()
+        : TestCase("Test that co-sited sectors have the same site identifier")
+    {
+    }
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Get the site identifiers of nodes at some positions.
+     *
+     * @param condModel The channel condition model.
+     * @param positions The positions. The first node is a UT, and the others are sectors.
+     * @return The site identifier of each node.
+     */
+    std::vector<uint32_t> GetSiteIds(Ptr<ChannelConditionModel> condModel,
+                                     const std::vector<Vector>& positions) const;
+};
+
+std::vector<uint32_t>
+ChannelConditionModelSiteIdTestCase::GetSiteIds(Ptr<ChannelConditionModel> condModel,
+                                                const std::vector<Vector>& positions) const
+{
+    NodeContainer nodes(positions.size());
+    for (uint32_t i = 0; i < positions.size(); i++)
+    {
+        auto mobility = CreateObject<ConstantPositionMobilityModel>();
+        mobility->SetPosition(positions[i]);
+        nodes.Get(i)->AggregateObject(mobility);
+        if (i > 0)
+        {
+            nodes.Get(i)->AddDevice(CreateObject<SimpleNetDevice>());
+        }
+    }
+    // Last node first: the result must not depend on the order of the requests
+    std::vector<uint32_t> siteIds(positions.size());
+    for (uint32_t i = positions.size(); i > 0; i--)
+    {
+        siteIds[i - 1] = condModel->GetSiteId(nodes.Get(i - 1)->GetObject<MobilityModel>());
+    }
+    Simulator::Destroy();
+    return siteIds;
+}
+
+void
+ChannelConditionModelSiteIdTestCase::DoRun()
+{
+    auto condModel = CreateObject<AlwaysLosChannelConditionModel>();
+    condModel->SetAttribute("SiteNetDeviceTypes", StringValue("ns3::SimpleNetDevice"));
+
+    // A UT, three sectors 1 m away from their mast, and a sector of another site
+    const std::vector<Vector> offsetSectors{{0, 0, 1.5},
+                                            {1, 0, 1.5},
+                                            {-0.5, 0.87, 1.5},
+                                            {-0.5, -0.87, 1.5},
+                                            {200, 0, 1.5}};
+    const std::vector<uint32_t> oneSite{0, 1, 1, 1, 4};
+    const std::vector<uint32_t> separateSites{0, 1, 2, 3, 4};
+    NS_TEST_EXPECT_MSG_EQ((GetSiteIds(condModel, offsetSectors) == oneSite),
+                          true,
+                          "Wrong sites of sectors with antenna offsets");
+
+    // Same node ids, other sites: two masts with two sectors, and one with one
+    const std::vector<Vector> otherSites{{0, 0, 1.5},
+                                         {0, 0, 10},
+                                         {100, 0, 10},
+                                         {0, 0, 10},
+                                         {100, 0, 10},
+                                         {0, 100, 10}};
+    const std::vector<uint32_t> threeSites{0, 1, 2, 1, 2, 5};
+    NS_TEST_EXPECT_MSG_EQ((GetSiteIds(condModel, otherSites) == threeSites),
+                          true,
+                          "The sites of the first simulation were reused");
+
+    condModel->SetAttribute("CoSitedDistance", DoubleValue(0));
+    NS_TEST_EXPECT_MSG_EQ((GetSiteIds(condModel, offsetSectors) == separateSites),
+                          true,
+                          "Nodes farther than CoSitedDistance are not co-sited");
+    NS_TEST_EXPECT_MSG_EQ((GetSiteIds(condModel, otherSites) == threeSites),
+                          true,
+                          "Nodes at the same position are always co-sited");
+}
+
+/**
+ * @ingroup propagation-tests
+ *
  * Test case for a 3GPP channel condition model used in two simulations. The
  * condition of a link is kept during a simulation, but the node ids are reused
  * after Simulator::Destroy(), so the second simulation must compute new ones. The
@@ -527,6 +621,7 @@ ChannelConditionModelsTestSuite::ChannelConditionModelsTestSuite()
 {
     AddTestCase(new ThreeGppChannelConditionModelTestCase, TestCase::Duration::QUICK);
     AddTestCase(new ChannelConditionModelSiteCacheTestCase, TestCase::Duration::QUICK);
+    AddTestCase(new ChannelConditionModelSiteIdTestCase, TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppChannelConditionReuseTestCase, TestCase::Duration::QUICK);
 
     // LOS probabilities of TR 38.901 Table 7.4.2-1, for a UT height up to 13 m

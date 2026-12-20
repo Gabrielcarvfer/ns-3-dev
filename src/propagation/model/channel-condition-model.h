@@ -321,6 +321,24 @@ class ChannelConditionModel : public Object
         Ptr<const MobilityModel> b) const;
 
     /**
+     * @brief Get the identifier of a site, shared by its sectors.
+     *
+     * Each sector of a site can be a node, while TR 38.901 generates the same
+     * large scale parameters (Sec. 7.5, Step 4), LOS state and clusters (Steps 1 to
+     * 9) for the links from co-sited sectors to a UT. The spatially consistent random
+     * fields are thus owned by the site: the nodes with a net device of one of the
+     * types listed in the SiteNetDeviceTypes attribute and up to CoSitedDistance away
+     * from each other are co-sited, and share the lowest of their node ids. Any other
+     * node is a site by itself.
+     *
+     * The sectors are searched once per node, the first time its site is requested.
+     *
+     * @param site mobility model of the site endpoint of a link, see GetSiteAndTerminal()
+     * @return The site identifier.
+     */
+    uint32_t GetSiteId(Ptr<const MobilityModel> site) const;
+
+    /**
      * @brief Identify the BS and the UT of a link, for the models that depend on the
      *        heights of both.
      *
@@ -396,8 +414,12 @@ class ChannelConditionModel : public Object
     bool m_interUeSpatialConsistency{false};
     /// comma-separated TypeId names of the net devices identifying a site
     std::string m_siteNetDeviceTypes;
+    /// largest distance between the sectors of a site, in meters
+    double m_coSitedDistance;
     /// whether each node queried so far is a site, keyed by node id
     mutable std::unordered_map<uint32_t, bool> m_isSiteNodeCache;
+    /// site identifier of each node queried so far, keyed by node id
+    mutable std::unordered_map<uint32_t, uint32_t> m_siteIdCache;
     mutable EventId
         m_clearCachesEvent; //!< event clearing the caches when the simulation is destroyed
     mutable bool m_clearCachesScheduled{false}; //!< whether m_clearCachesEvent is scheduled

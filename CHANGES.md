@@ -33,6 +33,7 @@ This file is a best-effort approach to solving this issue; we will do our best b
 * (propagation) `ThreeGppPropagationLossModel` gained the `GetO2iShadowingStd()` virtual method returning the shadow fading standard deviation of O2I links.
 * (propagation) Added `ChannelCondition::GetO2iDistance2dIn()` and `ChannelCondition::SetO2iDistance2dIn()`, the indoor part of the 2D distance of an O2I link, and `ThreeGppChannelConditionModel::SetO2iSub6GhzDistance2dIn()`, which selects its distribution below 6 GHz.
 * (propagation) Added `ChannelConditionModel::GetBsAndUt()`, which identifies the BS and the UT of a link by their net devices.
+* (propagation) Added `ChannelConditionModel::GetSiteId()` and the `CoSitedDistance` attribute, which identify the nodes that are sectors of the same site.
 
 ### Changes to existing API
 
@@ -94,6 +95,7 @@ This file is a best-effort approach to solving this issue; we will do our best b
 * (propagation) The NTN propagation loss models only add the ionospheric scintillation loss below 6 GHz to the links whose ground terminal is at a latitude of at most 20 degrees, north or south, as in TR 38.811 Sec. 6.6.6.1.4, instead of at any latitude. The path loss of the other links below 6 GHz decreases, e.g., by 2.2 dB at 2 GHz.
 * (spectrum) The channel updates of `ThreeGppChannelModel` (TR 38.901 Sec. 7.6.3.2, Procedure A, with `UpdatePeriod` set) recompute the power of each cluster with its own shadowing after the removal of weak clusters, so the updated channel realizations change.
 * (propagation, spectrum) `ThreeGppPropagationLossModel`, `ThreeGppUmaChannelConditionModel` and `ThreeGppChannelModel` take as the BS of a link the endpoint with a net device of one of the `SiteNetDeviceTypes` of the channel condition model (LTE eNBs and NR gNBs by default), whatever its height. Without such a device, or with one at both ends, the BS is the higher endpoint. The path loss of the UMi-Street Canyon links whose BS is not at 10 m changes, and no longer depends on the direction of the link. UMi-Street Canyon simulations with UTs above a BS that uses another net device must add its type to `SiteNetDeviceTypes`.
+* (propagation, spectrum) With the `InterUeSpatialConsistency` attribute of the channel condition model enabled, the nodes that are sectors of the same site (up to `CoSitedDistance` apart, 5 m by default) share their LOS state, shadow fading, large scale parameters and clusters towards each UT, as TR 38.901 Sec. 7.5 requires, instead of being independent sites.
 
 ## Changes from ns-3.48 to ns-3.49
 

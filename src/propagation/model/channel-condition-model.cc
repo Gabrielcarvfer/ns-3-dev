@@ -15,11 +15,13 @@
 #include "ns3/log.h"
 #include "ns3/mobility-model.h"
 #include "ns3/net-device.h"
+#include "ns3/node-list.h"
 #include "ns3/node.h"
 #include "ns3/pointer.h"
 #include "ns3/simulator.h"
 #include "ns3/string.h"
 
+#include <algorithm>
 #include <cmath>
 #include <sstream>
 #include <vector>
@@ -280,7 +282,15 @@ ChannelConditionModel::GetTypeId()
                           "ignored.",
                           StringValue("ns3::LteEnbNetDevice,ns3::NrGnbNetDevice"),
                           MakeStringAccessor(&ChannelConditionModel::m_siteNetDeviceTypes),
-                          MakeStringChecker());
+                          MakeStringChecker())
+            .AddAttribute("CoSitedDistance",
+                          "Largest distance (m) between two nodes that are sectors of the same "
+                          "site, for the inter-UE spatial consistency. The links from co-sited "
+                          "sectors to a terminal share their random variables (3GPP TR 38.901 "
+                          "Sec. 7.5).",
+                          DoubleValue(5.0),
+                          MakeDoubleAccessor(&ChannelConditionModel::m_coSitedDistance),
+                          MakeDoubleChecker<double>(0.0));
     return tid;
 }
 
@@ -304,6 +314,7 @@ ChannelConditionModel::ClearCaches() const
 {
     NS_LOG_FUNCTION(this);
     m_isSiteNodeCache.clear();
+    m_siteIdCache.clear();
 }
 
 void
@@ -375,6 +386,34 @@ ChannelConditionModel::GetSiteAndTerminal(Ptr<const MobilityModel> a,
         return {a, b};
     }
     return {b, a};
+}
+
+uint32_t
+ChannelConditionModel::GetSiteId(Ptr<const MobilityModel> site) const
+{
+    const Ptr<const Node> node = site->GetObject<Node>();
+    auto [it, inserted] = m_siteIdCache.try_emplace(node->GetId(), node->GetId());
+    if (!inserted)
+    {
+        return it->second;
+    }
+    ScheduleClearCaches();
+    if (!IsSiteNode(node))
+    {
+        return it->second;
+    }
+    // The position of the node, as the one of the link may be a wraparound image
+    const auto position = node->GetObject<MobilityModel>()->GetPosition();
+    const auto first = std::find_if(NodeList::Begin(), NodeList::End(), [&](const auto& other) {
+        const auto mobility = other->template GetObject<MobilityModel>();
+        return mobility && IsSiteNode(other) &&
+               CalculateDistance(position, mobility->GetPosition()) <= m_coSitedDistance;
+    });
+    if (first != NodeList::End())
+    {
+        it->second = (*first)->GetId();
+    }
+    return it->second;
 }
 
 std::pair<Ptr<const MobilityModel>, Ptr<const MobilityModel>>
@@ -766,7 +805,7 @@ ThreeGppChannelConditionModel::ComputeChannelCondition(Ptr<const MobilityModel> 
         // from the field of the site at the terminal position, against the
         // LOS probability.
         const auto [site, terminal] = GetSiteAndTerminal(a, b);
-        pRef = kLosNlosStateField.SampleUniform(site->GetObject<Node>()->GetId(),
+        pRef = kLosNlosStateField.SampleUniform(GetSiteId(site),
                                                 terminal->GetPosition(),
                                                 GetLosNlosStateCorrelationDistance());
     }

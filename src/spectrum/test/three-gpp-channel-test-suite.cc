@@ -2579,6 +2579,163 @@ ThreeGppInterUeSpatialConsistencyTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * Test the links from co-sited sectors to a UT. TR 38.901 Sec. 7.5 requires that "the
+ * outcome of Steps 1-9 shall be identical for all the links from co-sited sectors to a
+ * UT", and Sec. 7.6.3.4 that their initial phases are site-specific too. With the
+ * InterUeSpatialConsistency attribute, sectors in different nodes of the same mast must
+ * obtain the same large scale parameters, clusters and rays, so that their channels
+ * only differ in their antennas, while the ones of another site are independent.
+ */
+class ThreeGppCoSitedSectorsTest : public TestCase
+{
+  public:
+    ThreeGppCoSitedSectorsTest()
+        : TestCase("Check that co-sited sectors have the same clusters")
+    {
+    }
+
+  private:
+    void DoRun() override;
+
+    /// Parameters of the channel of a link
+    using Params = ThreeGppChannelModel::ThreeGppChannelParams;
+
+    /**
+     * Compare the outcome of Steps 1 to 10 for two links.
+     *
+     * @param a The parameters of the first link.
+     * @param b The parameters of the second link.
+     * @return Whether it is identical.
+     */
+    static bool HaveSameClusters(const Params& a, const Params& b);
+
+    /**
+     * Create a node.
+     *
+     * @param position The position of the node.
+     * @param isSector Whether to install the net device that identifies a site.
+     * @return The mobility model of the node.
+     */
+    static Ptr<MobilityModel> CreateNodeAt(const Vector& position, bool isSector);
+
+    /**
+     * Create an antenna with a single element.
+     *
+     * @param element The antenna element.
+     * @param bearing The bearing angle, in radians.
+     * @return The antenna.
+     */
+    static Ptr<PhasedArrayModel> CreateAntenna(Ptr<AntennaModel> element, double bearing);
+};
+
+bool
+ThreeGppCoSitedSectorsTest::HaveSameClusters(const Params& a, const Params& b)
+{
+    return a.m_losCondition == b.m_losCondition && a.m_o2iCondition == b.m_o2iCondition &&
+           a.m_DS == b.m_DS && a.m_K_factor == b.m_K_factor &&
+           a.m_reducedClusterNumber == b.m_reducedClusterNumber && a.m_delay == b.m_delay &&
+           a.m_clusterPower == b.m_clusterPower && a.m_angle == b.m_angle &&
+           a.m_rayAodRadian == b.m_rayAodRadian && a.m_rayAoaRadian == b.m_rayAoaRadian &&
+           a.m_rayZodRadian == b.m_rayZodRadian && a.m_rayZoaRadian == b.m_rayZoaRadian &&
+           a.m_crossPolarizationPowerRatios == b.m_crossPolarizationPowerRatios &&
+           a.m_clusterPhase == b.m_clusterPhase;
+}
+
+Ptr<MobilityModel>
+ThreeGppCoSitedSectorsTest::CreateNodeAt(const Vector& position, bool isSector)
+{
+    auto node = CreateObject<Node>();
+    auto mobility = CreateObject<ConstantPositionMobilityModel>();
+    mobility->SetPosition(position);
+    node->AggregateObject(mobility);
+    if (isSector)
+    {
+        node->AddDevice(CreateObject<SimpleNetDevice>());
+    }
+    return mobility;
+}
+
+Ptr<PhasedArrayModel>
+ThreeGppCoSitedSectorsTest::CreateAntenna(Ptr<AntennaModel> element, double bearing)
+{
+    return CreateObjectWithAttributes<UniformPlanarArray>("NumColumns",
+                                                          UintegerValue(1),
+                                                          "NumRows",
+                                                          UintegerValue(1),
+                                                          "AntennaElement",
+                                                          PointerValue(element),
+                                                          "BearingAngle",
+                                                          DoubleValue(bearing));
+}
+
+void
+ThreeGppCoSitedSectorsTest::DoRun()
+{
+    auto conditionModel = CreateObject<ThreeGppUmiStreetCanyonChannelConditionModel>();
+    conditionModel->SetAttribute("InterUeSpatialConsistency", BooleanValue(true));
+    conditionModel->SetAttribute("SiteNetDeviceTypes", StringValue("ns3::SimpleNetDevice"));
+    auto channelModel = CreateObject<ThreeGppChannelModel>();
+    channelModel->SetAttribute("Frequency", DoubleValue(3.5e9));
+    channelModel->SetAttribute("Scenario", StringValue("UMi-StreetCanyon"));
+    channelModel->SetAttribute("ChannelConditionModel", PointerValue(conditionModel));
+
+    // Two sectors of a site, and another site
+    const std::vector<Ptr<MobilityModel>> sectors{CreateNodeAt(Vector(0, 0, 10), true),
+                                                  CreateNodeAt(Vector(0, 0, 10), true),
+                                                  CreateNodeAt(Vector(200, 0, 10), true)};
+
+    constexpr uint32_t NUM_UTS = 30;
+    uint32_t numLos = 0;
+    for (uint32_t i = 0; i < NUM_UTS; i++)
+    {
+        const auto ut = CreateNodeAt(Vector(20.0 + 5 * i, 37.0 * (i % 5) - 70, 1.5), false);
+        const auto utAntenna = CreateAntenna(CreateObject<IsotropicAntennaModel>(), 0);
+
+        std::vector<Ptr<const MatrixBasedChannelModel::ChannelMatrix>> channels;
+        std::vector<Ptr<const Params>> params;
+        for (const auto& sector : sectors)
+        {
+            channels.push_back(
+                channelModel->GetChannel(sector,
+                                         ut,
+                                         CreateAntenna(CreateObject<IsotropicAntennaModel>(), 0),
+                                         utAntenna));
+            params.push_back(DynamicCast<const Params>(channelModel->GetParams(sector, ut)));
+        }
+        numLos += params[0]->m_losCondition == ChannelCondition::LOS;
+
+        NS_TEST_EXPECT_MSG_EQ(HaveSameClusters(*params[0], *params[1]),
+                              true,
+                              "Different clusters of co-sited sectors, UT " << i);
+        NS_TEST_EXPECT_MSG_EQ((channels[0]->m_channel == channels[1]->m_channel),
+                              true,
+                              "Different channels of co-sited sectors with equal antennas, UT "
+                                  << i);
+        NS_TEST_EXPECT_MSG_EQ(HaveSameClusters(*params[0], *params[2]),
+                              false,
+                              "Same clusters for two sites, UT " << i);
+
+        // The sectors of a site differ in the direction they point to
+        const auto element = CreateObject<ThreeGppAntennaModel>();
+        const auto first =
+            channelModel->GetChannel(sectors[0], ut, CreateAntenna(element, 0), utAntenna);
+        const auto second = channelModel->GetChannel(sectors[1],
+                                                     ut,
+                                                     CreateAntenna(element, 2 * M_PI / 3),
+                                                     utAntenna);
+        NS_TEST_EXPECT_MSG_EQ((first->m_channel == second->m_channel),
+                              false,
+                              "Same channel for antennas with different bearings, UT " << i);
+    }
+    // Both the LOS and the NLOS procedures are tested
+    NS_TEST_EXPECT_MSG_GT(numLos, 0, "No LOS link");
+    NS_TEST_EXPECT_MSG_LT(numLos, NUM_UTS, "No NLOS link");
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * Test that, with the InterUeSpatialConsistency attribute of the channel
  * condition model enabled, the large scale parameters and the shadow fading of
  * indoor UTs are correlated on the same floor and independent across floors, as
@@ -5516,6 +5673,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
                 TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppInterUeSpatialConsistencyTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppShadowFadingLspCorrelationTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppCoSitedSectorsTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppFloorSpatialConsistencyTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppIndoorLosLspOrderingTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppNlosvLosRayTest(), TestCase::Duration::QUICK);

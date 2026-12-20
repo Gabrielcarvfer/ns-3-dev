@@ -1132,6 +1132,11 @@ the same attribute, this yields fully spatially-consistent SNR maps, see
 ``three-gpp-inter-ue-spatial-consistency-example``. The temporal evolution of
 an existing link is still governed by Procedure A through ``UpdatePeriod``.
 
+The fields belong to the site, not to the node: the sectors of a site that are
+different nodes, see the ``CoSitedDistance`` attribute of the
+``ChannelConditionModel``, obtain the same LSPs, clusters and rays, as TR 38.901
+Sec. 7.5 requires, and their channels only differ in their antennas.
+
 The fields are sampled at the horizontal (x, y) position of the terminal,
 which is not the local ground plane for NTN nodes reporting ECEF positions, so
 the inter-UE spatial consistency does not apply to NTN scenarios, see the

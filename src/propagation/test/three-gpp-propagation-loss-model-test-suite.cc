@@ -2714,6 +2714,140 @@ ThreeGppColocatedSpatialConsistencyTestCase::DoRun()
 /**
  * @ingroup propagation-tests
  *
+ * Test case for the links from co-sited sectors to a UT (TR 38.901 Sec. 7.5, Steps 2
+ * and 4): with the InterUeSpatialConsistency attribute, they have the same LOS state
+ * and shadow fading, even if each sector is a node, while the ones from other sites
+ * are uncorrelated.
+ */
+class ThreeGppCoSitedSectorsLossTestCase : public TestCase
+{
+  public:
+    ThreeGppCoSitedSectorsLossTestCase()
+        : TestCase("Test the LOS state and shadowing of co-sited sectors")
+    {
+    }
+
+  private:
+    void DoRun() override;
+
+    /// Differences between the links from two sectors to the same UTs
+    struct Differences
+    {
+        uint32_t losStates;  ///< number of UTs with different LOS states
+        double maxShadowing; ///< largest difference of shadowing, for equal LOS states, in dB
+    };
+
+    /**
+     * Compare the links from two sectors to a grid of UTs.
+     *
+     * @param offset The distance between the two sectors, in m.
+     * @param coSitedDistance Value for the CoSitedDistance attribute, in m.
+     * @return The differences.
+     */
+    Differences Compare(double offset, double coSitedDistance) const;
+};
+
+ThreeGppCoSitedSectorsLossTestCase::Differences
+ThreeGppCoSitedSectorsLossTestCase::Compare(double offset, double coSitedDistance) const
+{
+    auto condModel = CreateObject<ThreeGppUmiStreetCanyonChannelConditionModel>();
+    condModel->SetAttribute("InterUeSpatialConsistency", BooleanValue(true));
+    condModel->SetAttribute("SiteNetDeviceTypes", StringValue("ns3::SimpleNetDevice"));
+    condModel->SetAttribute("CoSitedDistance", DoubleValue(coSitedDistance));
+    const auto createLoss = [&condModel](bool shadowing) {
+        return CreateObjectWithAttributes<ThreeGppUmiStreetCanyonPropagationLossModel>(
+            "Frequency",
+            DoubleValue(3.5e9),
+            "ShadowingEnabled",
+            BooleanValue(shadowing),
+            "ChannelConditionModel",
+            PointerValue(condModel));
+    };
+    const auto lossWithShadowing = createLoss(true);
+    const auto lossWithoutShadowing = createLoss(false);
+
+    NodeContainer sectors(2);
+    for (uint32_t i = 0; i < sectors.GetN(); i++)
+    {
+        auto mobility = CreateObject<ConstantPositionMobilityModel>();
+        mobility->SetPosition(Vector(i * offset, 0, 10));
+        sectors.Get(i)->AggregateObject(mobility);
+        sectors.Get(i)->AddDevice(CreateObject<SimpleNetDevice>());
+    }
+
+    constexpr uint32_t UTS_PER_SIDE = 12;
+    constexpr double UT_SPACING = 40;
+    Differences differences{0, 0};
+    NodeContainer uts(UTS_PER_SIDE * UTS_PER_SIDE);
+    for (uint32_t i = 0; i < uts.GetN(); i++)
+    {
+        auto ut = CreateObject<ConstantPositionMobilityModel>();
+        ut->SetPosition(Vector(UT_SPACING * (i % UTS_PER_SIDE) - 225,
+                               UT_SPACING * (i / UTS_PER_SIDE) - 225,
+                               1.5));
+        uts.Get(i)->AggregateObject(ut);
+
+        std::array<double, 2> shadowing;
+        std::array<ChannelCondition::LosConditionValue, 2> los;
+        for (uint32_t j = 0; j < sectors.GetN(); j++)
+        {
+            const auto sector = sectors.Get(j)->GetObject<MobilityModel>();
+            los[j] = condModel->GetChannelCondition(sector, ut)->GetLosCondition();
+            shadowing[j] = lossWithoutShadowing->CalcRxPower(0, sector, ut) -
+                           lossWithShadowing->CalcRxPower(0, sector, ut);
+        }
+        if (los[0] != los[1])
+        {
+            differences.losStates++;
+        }
+        else
+        {
+            differences.maxShadowing =
+                std::max(differences.maxShadowing, std::abs(shadowing[0] - shadowing[1]));
+        }
+    }
+    Simulator::Destroy();
+    return differences;
+}
+
+void
+ThreeGppCoSitedSectorsLossTestCase::DoRun()
+{
+    constexpr double TOLERANCE = 1e-9;
+    constexpr double CO_SITED_DISTANCE = 5;
+    // The standard deviation of the shadowing is at least 4 dB: far larger differences
+    // are found among this many independent links
+    constexpr double INDEPENDENT = 10;
+
+    const auto colocated = Compare(0, CO_SITED_DISTANCE);
+    NS_TEST_EXPECT_MSG_EQ(colocated.losStates, 0, "Different LOS states of colocated sectors");
+    NS_TEST_EXPECT_MSG_LT(colocated.maxShadowing,
+                          TOLERANCE,
+                          "Different shadowing of colocated sectors");
+
+    // The LOS probability depends on the distance, which is not exactly the same
+    const auto offset = Compare(1, CO_SITED_DISTANCE);
+    NS_TEST_EXPECT_MSG_LT_OR_EQ(offset.losStates, 2, "Different LOS states of co-sited sectors");
+    NS_TEST_EXPECT_MSG_LT(offset.maxShadowing,
+                          TOLERANCE,
+                          "Different shadowing of co-sited sectors with antenna offsets");
+
+    for (const auto& [distance, coSitedDistance] :
+         {std::pair{1.0, 0.0}, std::pair{200.0, CO_SITED_DISTANCE}})
+    {
+        const auto separate = Compare(distance, coSitedDistance);
+        NS_TEST_EXPECT_MSG_GT(separate.losStates,
+                              2,
+                              "Sites " << distance << " m apart must have independent LOS states");
+        NS_TEST_EXPECT_MSG_GT(separate.maxShadowing,
+                              INDEPENDENT,
+                              "Sites " << distance << " m apart must have independent shadowing");
+    }
+}
+
+/**
+ * @ingroup propagation-tests
+ *
  * @brief 3GPP Propagation models TestSuite
  *
  * This TestSuite tests the following models:
@@ -2812,6 +2946,7 @@ ThreeGppPropagationLossModelsTestSuite::ThreeGppPropagationLossModelsTestSuite()
     AddTestCase(new ThreeGppV2vVehicularLossTestCase, TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppV2vNlosvBlockageTestCase, TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppShadowingFirstEvaluationTestCase, TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppCoSitedSectorsLossTestCase, TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppColocatedSpatialConsistencyTestCase, TestCase::Duration::QUICK);
 }
 

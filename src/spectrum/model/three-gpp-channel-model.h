@@ -495,7 +495,8 @@ class ThreeGppChannelModel : public MatrixBasedChannelModel
      *        spatial region, variate) quadruple, see the
      *        InterUeSpatialConsistency attribute of ChannelConditionModel.
      *
-     * @param siteNodeId Node id of the site endpoint owning the field.
+     * @param siteId Identifier of the site owning the field, see
+     *        ChannelConditionModel::GetSiteId().
      * @param condSlot Channel condition slot (0=LOS, 1=NLOS, 2=O2I).
      * @param region Spatial region of the terminal, e.g., its floor, see
      *        ChannelConditionModel::GetSpatialConsistencyRegion().
@@ -506,7 +507,7 @@ class ThreeGppChannelModel : public MatrixBasedChannelModel
      *        degrade to a single deterministic draw at the position.
      * @return A sample of the field with N(0,1) marginal distribution.
      */
-    double SampleSpatiallyCorrelatedNormal(uint32_t siteNodeId,
+    double SampleSpatiallyCorrelatedNormal(uint32_t siteId,
                                            uint8_t condSlot,
                                            uint32_t region,
                                            uint32_t varId,
@@ -535,12 +536,12 @@ class ThreeGppChannelModel : public MatrixBasedChannelModel
      */
     struct ScDrawContext
     {
-        bool active{false};     ///< whether spatially-consistent draws are active
-        uint32_t siteNodeId{0}; ///< node id of the site endpoint
-        uint8_t condSlot{0};    ///< condition slot (0=LOS, 1=NLOS, 2=O2I)
-        uint32_t region{0};     ///< spatial region of the terminal, e.g., its floor
-        Vector termPos;         ///< terminal position sampling the fields
-        double corrDist{0};     ///< cluster-RV correlation distance in meters
+        bool active{false};  ///< whether spatially-consistent draws are active
+        uint32_t siteId{0};  ///< identifier of the site
+        uint8_t condSlot{0}; ///< condition slot (0=LOS, 1=NLOS, 2=O2I)
+        uint32_t region{0};  ///< spatial region of the terminal, e.g., its floor
+        Vector termPos;      ///< terminal position sampling the fields
+        double corrDist{0};  ///< cluster-RV correlation distance in meters
     };
 
     /**

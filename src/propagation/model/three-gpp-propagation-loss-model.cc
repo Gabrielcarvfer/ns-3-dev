@@ -879,7 +879,7 @@ ThreeGppPropagationLossModel::GetShadowing(Ptr<MobilityModel> a,
         // field at a moving terminal's successive positions reproduces the
         // temporal correlation automatically, so no map bookkeeping is needed.
         const auto [site, terminal] = m_channelConditionModel->GetSiteAndTerminal(a, b);
-        const uint32_t siteNodeId = site->GetObject<Node>()->GetId();
+        const uint32_t siteId = m_channelConditionModel->GetSiteId(site);
         const Vector termPos = terminal->GetPosition();
         // O2I links own a third field with the O2I correlation distance of
         // Table 7.5-6, as the spec treats O2I as its own state.
@@ -889,7 +889,7 @@ ThreeGppPropagationLossModel::GetShadowing(Ptr<MobilityModel> a,
         // UTs on different floors have independent fields (TR 38.901 Sec. 7.5 Step 4)
         const uint32_t region =
             m_channelConditionModel->GetSpatialConsistencyRegion(terminal, linkCond);
-        return SampleSpatiallyCorrelatedNormal(siteNodeId, condSlot, region, termPos, corrDist) *
+        return SampleSpatiallyCorrelatedNormal(siteId, condSlot, region, termPos, corrDist) *
                shadowingStd;
     }
 
@@ -966,7 +966,7 @@ ThreeGppPropagationLossModel::GetO2iShadowingCorrelationDistance() const
 }
 
 double
-ThreeGppPropagationLossModel::SampleSpatiallyCorrelatedNormal(uint32_t siteNodeId,
+ThreeGppPropagationLossModel::SampleSpatiallyCorrelatedNormal(uint32_t siteId,
                                                               uint8_t condSlot,
                                                               uint32_t region,
                                                               const Vector& position,
@@ -974,7 +974,7 @@ ThreeGppPropagationLossModel::SampleSpatiallyCorrelatedNormal(uint32_t siteNodeI
 {
     // One independent field per (site, condition slot, spatial region).
     const uint64_t fieldKey =
-        (static_cast<uint64_t>(siteNodeId) << 2) | static_cast<uint64_t>(condSlot);
+        (static_cast<uint64_t>(siteId) << 2) | static_cast<uint64_t>(condSlot);
     return kShadowFadingField.Sample(SpatialGaussianField::InRegion(fieldKey, region),
                                      position,
                                      corrDist);

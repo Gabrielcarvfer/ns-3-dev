@@ -99,7 +99,8 @@ class ThreeGppPropagationLossModel : public PropagationLossModel
      * between the shadow fading and the other large scale parameters of
      * TR 38.901 Table 7.5-6 hold.
      *
-     * @param siteNodeId Node id of the site endpoint owning the field.
+     * @param siteId Identifier of the site owning the field, see
+     *        ChannelConditionModel::GetSiteId().
      * @param condSlot Channel condition slot (0 = LOS, 1 = NLOS, 2 = O2I).
      * @param region Spatial region of the terminal, e.g., its floor.
      * @param position Sampling position (only x and y are used).
@@ -107,7 +108,7 @@ class ThreeGppPropagationLossModel : public PropagationLossModel
      *        degrade to a single deterministic draw at the position.
      * @return A sample of the field with N(0,1) marginal distribution.
      */
-    static double SampleSpatiallyCorrelatedNormal(uint32_t siteNodeId,
+    static double SampleSpatiallyCorrelatedNormal(uint32_t siteId,
                                                   uint8_t condSlot,
                                                   uint32_t region,
                                                   const Vector& position,

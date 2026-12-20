@@ -919,6 +919,14 @@ deviation is a spatially consistent normal variable with a 10 m correlation
 distance. Being properties of the terminal location, they do not depend on
 the site.
 
+The sectors of a site can be different nodes. TR 38.901, Sec. 7.5, generates the
+same parameters for the links from co-sited sectors to a UT, so the nodes with a
+net device of the "SiteNetDeviceTypes" that are up to "CoSitedDistance" (5 m by
+default, which allows for the offset of the antennas from the mast) away from each
+other share the fields of their site. This only applies with
+"InterUeSpatialConsistency": without it, the parameters of each link are drawn
+independently, also for co-sited sectors.
+
 *Note 1*: The TR defines height ranges for UTs and BSs, depending on the chosen
 propagation model (for the exact values, please see below in the specific model
 documentation). If the user does not set correct values, the model will emit
