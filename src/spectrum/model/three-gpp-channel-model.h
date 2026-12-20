@@ -364,6 +364,24 @@ class ThreeGppChannelModel : public MatrixBasedChannelModel
                             Vector2D* lastRelativePosition2D) const;
 
     /**
+     * @brief Get the departure and the arrival side of the parameters of a link.
+     *
+     * TR 38.901 describes the downlink: the departure angle spreads of Table 7.5-6 are
+     * the ones seen by the BS, and the arrival ones by the UT. The BS, see
+     * ChannelConditionModel::GetBsAndUt(), is thus the departure side whatever the
+     * direction of the transmission and the node ids. If that function cannot tell the
+     * endpoints apart, the departure side is the one with the lower node id, so that the
+     * result never depends on the order of the arguments.
+     *
+     * @param aMob mobility model of one endpoint
+     * @param bMob mobility model of the other endpoint
+     * @return The (departure, arrival) pair of mobility models.
+     */
+    std::pair<Ptr<const MobilityModel>, Ptr<const MobilityModel>> GetDepartureAndArrival(
+        Ptr<const MobilityModel> aMob,
+        Ptr<const MobilityModel> bMob) const;
+
+    /**
      * Prepare 3gpp channel parameters among the nodes a and b.
      * The function does the following steps described in 3GPP 38.901:
      *
@@ -380,8 +398,8 @@ class ThreeGppChannelModel : public MatrixBasedChannelModel
      * which is the return value of this function.
      * @param channelCondition the channel condition
      * @param table3gpp the 3gpp parameters from the table
-     * @param aMob the a node mobility model
-     * @param bMob the b node mobility model
+     * @param aMob mobility model of the departure side, see GetDepartureAndArrival()
+     * @param bMob mobility model of the arrival side
      * @param antennaA the antenna array of one link end (may be nullptr), used only by the
      * large bandwidth modeling to derive the aperture of Equation (7.6-8)
      * @param antennaB the antenna array of the other link end, see antennaA

@@ -2736,6 +2736,155 @@ ThreeGppCoSitedSectorsTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * Test that the BS is the departure side of the parameters of a link, whatever the
+ * order in which the nodes are created and the direction of the first transmission.
+ * TR 38.901 describes the downlink, so the departure angle spreads of Table 7.5-6 are
+ * the ones at the BS, which are much lower than the ones at the UT for UMi NLOS.
+ * The same random numbers must give the same parameters in every case.
+ */
+class ThreeGppDepartureSideTest : public TestCase
+{
+  public:
+    ThreeGppDepartureSideTest()
+        : TestCase("Check that the BS is the departure side for any node order")
+    {
+    }
+
+  private:
+    void DoRun() override;
+
+    /// A way to set up the same link
+    struct Setup
+    {
+        std::string name; ///< description
+        bool bsFirst;     ///< whether the BS is created before the UT
+        bool bsHasDevice; ///< whether the BS has a net device, or is only the higher node
+        bool uplinkFirst; ///< whether the channel is first requested from the UT to the BS
+    };
+
+    /// Outcome of the generation of the links to some UTs
+    struct Outcome
+    {
+        std::vector<MatrixBasedChannelModel::Double2DVector> angles; ///< cluster angles
+        std::vector<MatrixBasedChannelModel::DoubleVector> delays;   ///< cluster delays
+        double spreadAtBs{0}; ///< mean azimuth offset of the clusters at the BS, in degrees
+        double spreadAtUt{0}; ///< mean azimuth offset of the clusters at the UT, in degrees
+    };
+
+    /**
+     * Generate the links from a BS to some UTs.
+     *
+     * @param setup The setup.
+     * @return The outcome.
+     */
+    Outcome Generate(const Setup& setup);
+};
+
+ThreeGppDepartureSideTest::Outcome
+ThreeGppDepartureSideTest::Generate(const Setup& setup)
+{
+    constexpr uint32_t NUM_LINKS = 50;
+    auto conditionModel = CreateObject<NeverLosChannelConditionModel>();
+    conditionModel->SetAttribute("SiteNetDeviceTypes", StringValue("ns3::SimpleNetDevice"));
+    auto channelModel = CreateObject<ThreeGppChannelModel>();
+    channelModel->SetAttribute("Frequency", DoubleValue(3.5e9));
+    channelModel->SetAttribute("Scenario", StringValue("UMi-StreetCanyon"));
+    channelModel->SetAttribute("ChannelConditionModel", PointerValue(conditionModel));
+    channelModel->AssignStreams(1);
+
+    const auto createAntenna = [] {
+        return CreateObjectWithAttributes<UniformPlanarArray>(
+            "NumColumns",
+            UintegerValue(1),
+            "NumRows",
+            UintegerValue(1),
+            "AntennaElement",
+            PointerValue(CreateObject<IsotropicAntennaModel>()));
+    };
+
+    Outcome outcome;
+    for (uint32_t i = 0; i < NUM_LINKS; i++)
+    {
+        NodeContainer nodes(2);
+        const auto bs = nodes.Get(setup.bsFirst ? 0 : 1);
+        const auto ut = nodes.Get(setup.bsFirst ? 1 : 0);
+        auto bsMob = CreateObject<ConstantPositionMobilityModel>();
+        bsMob->SetPosition(Vector(0, 0, 10));
+        bs->AggregateObject(bsMob);
+        auto utMob = CreateObject<ConstantPositionMobilityModel>();
+        utMob->SetPosition(Vector(100, 0, 1.5));
+        ut->AggregateObject(utMob);
+        if (setup.bsHasDevice)
+        {
+            bs->AddDevice(CreateObject<SimpleNetDevice>());
+        }
+
+        const auto antenna = createAntenna();
+        const auto utAntenna = createAntenna();
+        if (setup.uplinkFirst)
+        {
+            channelModel->GetChannel(utMob, bsMob, utAntenna, antenna);
+        }
+        else
+        {
+            channelModel->GetChannel(bsMob, utMob, antenna, utAntenna);
+        }
+        const auto params = channelModel->GetParams(bsMob, utMob);
+        NS_TEST_EXPECT_MSG_EQ(params->m_nodeIds.first,
+                              bs->GetId(),
+                              "The BS is not the departure side: " << setup.name);
+        outcome.angles.push_back(params->m_angle);
+        outcome.delays.push_back(params->m_delay);
+
+        // The UT is in the direction of azimuth 0, and the BS in the one of 180 degrees
+        const auto meanOffset = [](const auto& azimuths, double direction) {
+            return std::accumulate(azimuths.begin(),
+                                   azimuths.end(),
+                                   0.0,
+                                   [direction](double sum, double azimuth) {
+                                       return sum +
+                                              std::abs(std::remainder(azimuth - direction, 360));
+                                   }) /
+                   azimuths.size();
+        };
+        outcome.spreadAtBs +=
+            meanOffset(params->m_angle[MatrixBasedChannelModel::AOD_INDEX], 0) / NUM_LINKS;
+        outcome.spreadAtUt +=
+            meanOffset(params->m_angle[MatrixBasedChannelModel::AOA_INDEX], 180) / NUM_LINKS;
+    }
+    Simulator::Destroy();
+    return outcome;
+}
+
+void
+ThreeGppDepartureSideTest::DoRun()
+{
+    const auto reference = Generate({"BS first", true, true, false});
+    // Table 7.5-6, UMi NLOS at 3.5 GHz: median ASD of 24 degrees, and ASA of 49 degrees
+    NS_TEST_EXPECT_MSG_LT(reference.spreadAtBs,
+                          0.75 * reference.spreadAtUt,
+                          "The clusters must be more spread at the UT than at the BS");
+
+    for (const auto& setup : {Setup{"UT first", false, true, false},
+                              Setup{"BS first, uplink", true, true, true},
+                              Setup{"UT first, uplink", false, true, true},
+                              Setup{"BS first, no device", true, false, false},
+                              Setup{"UT first, no device", false, false, false},
+                              Setup{"UT first, no device, uplink", false, false, true}})
+    {
+        const auto outcome = Generate(setup);
+        NS_TEST_EXPECT_MSG_EQ((outcome.angles == reference.angles),
+                              true,
+                              "Different cluster angles: " << setup.name);
+        NS_TEST_EXPECT_MSG_EQ((outcome.delays == reference.delays),
+                              true,
+                              "Different cluster delays: " << setup.name);
+    }
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * Test that, with the InterUeSpatialConsistency attribute of the channel
  * condition model enabled, the large scale parameters and the shadow fading of
  * indoor UTs are correlated on the same floor and independent across floors, as
@@ -5430,9 +5579,9 @@ class ThreeGppLargeBandwidthZeroSpreadTest : public TestCase
  * @ingroup spectrum-tests
  *
  * Test that the zero angle spreads of TR 38.811 NOTE 8 are those of the
- * satellite whatever the order in which the nodes are created: parameters are
- * generated with the lower node id as the departure side, so the satellite may
- * be on either side, and the clusters must have a single angle at the
+ * satellite whatever the order in which the nodes are created, and also if the BS is
+ * the ground terminal: the parameters are generated with the BS as the departure side,
+ * so the satellite may be on either side. The clusters must have a single angle at the
  * satellite and spread angles at the terminal.
  */
 class ThreeGppNtnSatelliteSpreadSideTest : public TestCase
@@ -5441,11 +5590,13 @@ class ThreeGppNtnSatelliteSpreadSideTest : public TestCase
     /**
      * Constructor
      * @param satelliteFirst whether the satellite node is created before the terminal
+     * @param groundBs whether the BS is the terminal, instead of the satellite
      */
-    ThreeGppNtnSatelliteSpreadSideTest(bool satelliteFirst)
+    ThreeGppNtnSatelliteSpreadSideTest(bool satelliteFirst, bool groundBs)
         : TestCase(std::string("Check the zero angle spreads at the satellite, created ") +
-                   (satelliteFirst ? "first" : "last")),
-          m_satelliteFirst(satelliteFirst)
+                   (satelliteFirst ? "first" : "last") + (groundBs ? ", ground BS" : "")),
+          m_satelliteFirst(satelliteFirst),
+          m_groundBs(groundBs)
     {
     }
 
@@ -5475,6 +5626,7 @@ class ThreeGppNtnSatelliteSpreadSideTest : public TestCase
         NodeContainer nodes(2);
         nodes.Get(m_satelliteFirst ? 1 : 0)->AggregateObject(ut);
         nodes.Get(m_satelliteFirst ? 0 : 1)->AggregateObject(sat);
+        (m_groundBs ? ut : sat)->GetObject<Node>()->AddDevice(CreateObject<SimpleNetDevice>());
 
         // the terminal spreads have a large standard deviation (lgASA of 0.28 +- 1.44
         // in Table 6.7.2-6a), so a single draw can be close to zero
@@ -5486,8 +5638,11 @@ class ThreeGppNtnSatelliteSpreadSideTest : public TestCase
             auto channelModel = CreateObject<ThreeGppChannelModel>();
             channelModel->SetAttribute("Frequency", DoubleValue(2e9));
             channelModel->SetAttribute("Scenario", StringValue("NTN-Suburban"));
-            channelModel->SetAttribute("ChannelConditionModel",
-                                       PointerValue(CreateObject<NeverLosChannelConditionModel>()));
+            channelModel->SetAttribute(
+                "ChannelConditionModel",
+                PointerValue(CreateObjectWithAttributes<NeverLosChannelConditionModel>(
+                    "SiteNetDeviceTypes",
+                    StringValue("ns3::SimpleNetDevice"))));
             channelModel->GetChannel(sat,
                                      ut,
                                      CreateIsotropicArray(1, 1),
@@ -5496,11 +5651,13 @@ class ThreeGppNtnSatelliteSpreadSideTest : public TestCase
                 channelModel->GetParams(sat, ut));
             NS_TEST_ASSERT_MSG_NE(params, nullptr, "Channel params not found for generated link");
 
-            // the departure side is the node with the lower id
+            // the departure side is the BS
+            const bool satDeparts = params->m_nodeIds.first == sat->GetObject<Node>()->GetId();
+            NS_TEST_EXPECT_MSG_EQ(satDeparts, !m_groundBs, "Wrong departure side");
             using M = MatrixBasedChannelModel;
-            const auto& satAz = params->m_angle[m_satelliteFirst ? M::AOD_INDEX : M::AOA_INDEX];
-            const auto& satZen = params->m_angle[m_satelliteFirst ? M::ZOD_INDEX : M::ZOA_INDEX];
-            const auto& utAz = params->m_angle[m_satelliteFirst ? M::AOA_INDEX : M::AOD_INDEX];
+            const auto& satAz = params->m_angle[satDeparts ? M::AOD_INDEX : M::AOA_INDEX];
+            const auto& satZen = params->m_angle[satDeparts ? M::ZOD_INDEX : M::ZOA_INDEX];
+            const auto& utAz = params->m_angle[satDeparts ? M::AOA_INDEX : M::AOD_INDEX];
             NS_TEST_EXPECT_MSG_EQ_TOL(Spread(satAz), 0, 1e-9, "Azimuth spread at the satellite");
             NS_TEST_EXPECT_MSG_EQ_TOL(Spread(satZen), 0, 1e-9, "Zenith spread at the satellite");
             utSpread = std::max(utSpread, Spread(utAz));
@@ -5510,6 +5667,7 @@ class ThreeGppNtnSatelliteSpreadSideTest : public TestCase
     }
 
     bool m_satelliteFirst; ///< whether the satellite node is created before the terminal
+    bool m_groundBs;       ///< whether the BS is the terminal, instead of the satellite
 };
 
 /**
@@ -5674,6 +5832,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppInterUeSpatialConsistencyTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppShadowFadingLspCorrelationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppCoSitedSectorsTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppDepartureSideTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppFloorSpatialConsistencyTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppIndoorLosLspOrderingTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppNlosvLosRayTest(), TestCase::Duration::QUICK);
@@ -5681,8 +5840,14 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppNtnSBandNlosTableTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppNtnSatelliteDepartureSpreadTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppLargeBandwidthZeroSpreadTest(), TestCase::Duration::QUICK);
-    AddTestCase(new ThreeGppNtnSatelliteSpreadSideTest(false), TestCase::Duration::QUICK);
-    AddTestCase(new ThreeGppNtnSatelliteSpreadSideTest(true), TestCase::Duration::QUICK);
+    for (const bool satelliteFirst : {true, false})
+    {
+        for (const bool groundBs : {false, true})
+        {
+            AddTestCase(new ThreeGppNtnSatelliteSpreadSideTest(satelliteFirst, groundBs),
+                        TestCase::Duration::QUICK);
+        }
+    }
     AddTestCase(new ThreeGppNtnLspCorrelationDistanceTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppUmiZsdHeightTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppV2vHighwayNlosTableTest(), TestCase::Duration::QUICK);

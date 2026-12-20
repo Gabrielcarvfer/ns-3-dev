@@ -2604,9 +2604,9 @@ ThreeGppChannelModel::GetThreeGppTable(Ptr<const MobilityModel> aMob,
             table3gpp->m_uLgZSD = -std::numeric_limits<double>::infinity();
             table3gpp->m_sigLgZSD = 0;
         }
-        // The tables are written with the satellite as the departure side, but the
-        // lower node id is the departure side of the generation: the LSPs of a
-        // satellite with the higher id are drawn as tabulated and then swapped.
+        // The tables are written with the satellite as the departure side. If the BS,
+        // which is the departure side of the generation, is the ground terminal, the
+        // LSPs are drawn as tabulated and then swapped.
         if (bIsSatellite)
         {
             table3gpp->m_swapAngleSpreads = true;
@@ -2782,6 +2782,17 @@ ThreeGppChannelModel::AntennaSetupChanged(Ptr<const PhasedArrayModel> aAntenna,
     return changed;
 }
 
+std::pair<Ptr<const MobilityModel>, Ptr<const MobilityModel>>
+ThreeGppChannelModel::GetDepartureAndArrival(Ptr<const MobilityModel> aMob,
+                                             Ptr<const MobilityModel> bMob) const
+{
+    if (aMob->GetObject<Node>()->GetId() > bMob->GetObject<Node>()->GetId())
+    {
+        std::swap(aMob, bMob);
+    }
+    return m_channelConditionModel->GetBsAndUt(aMob, bMob);
+}
+
 Ptr<const MatrixBasedChannelModel::ChannelMatrix>
 ThreeGppChannelModel::GetChannel(Ptr<const MobilityModel> aMob,
                                  Ptr<const MobilityModel> bMob,
@@ -2796,15 +2807,11 @@ ThreeGppChannelModel::GetChannel(Ptr<const MobilityModel> aMob,
     // retrieve the channel condition
     const Ptr<const ChannelCondition> condition =
         m_channelConditionModel->GetChannelCondition(aMob, bMob);
-    // Enforce canonical ordering when selecting scenario parameters.
-    Ptr<const MobilityModel> aMobOrdered = aMob;
-    Ptr<const MobilityModel> bMobOrdered = bMob;
-    if (aMob->GetObject<Node>()->GetId() > bMob->GetObject<Node>()->GetId())
-    {
-        std::swap(aMobOrdered, bMobOrdered);
-    }
+    // The channel is reciprocal: its parameters are the ones of the downlink, whatever
+    // the direction of this call
+    const auto [departureMob, arrivalMob] = GetDepartureAndArrival(aMob, bMob);
     // get the 3GPP parameters
-    const Ptr<const ParamsTable> table3gpp = GetThreeGppTable(aMobOrdered, bMobOrdered, condition);
+    const Ptr<const ParamsTable> table3gpp = GetThreeGppTable(departureMob, arrivalMob, condition);
 
     if (NewChannelParamsNeeded(channelParamsKey, condition, aMob, bMob))
     {
@@ -2813,8 +2820,8 @@ ThreeGppChannelModel::GetChannel(Ptr<const MobilityModel> aMob,
         m_channelParamsMap.insert_or_assign(channelParamsKey,
                                             GenerateChannelParameters(condition,
                                                                       table3gpp,
-                                                                      aMobOrdered,
-                                                                      bMobOrdered,
+                                                                      departureMob,
+                                                                      arrivalMob,
                                                                       aAntenna,
                                                                       bAntenna));
         ScheduleClearCaches();
@@ -4415,30 +4422,20 @@ ThreeGppChannelModel::GenerateChannelParameters(Ptr<const ChannelCondition> chan
                                                 Ptr<const PhasedArrayModel> antennaB) const
 {
     NS_LOG_FUNCTION(this);
-    // Enforce canonical ordering (by node id) for deterministic parameter generation.
-    Ptr<const MobilityModel> aMobOrdered = aMob;
-    Ptr<const MobilityModel> bMobOrdered = bMob;
-    const uint32_t idA = aMob->GetObject<Node>()->GetId();
-    const uint32_t idB = bMob->GetObject<Node>()->GetId();
-    if (idA > idB)
-    {
-        std::swap(aMobOrdered, bMobOrdered);
-    }
 
     // Create new channel parameters instance
     Ptr<ThreeGppChannelParams> channelParams = Create<ThreeGppChannelParams>();
     // Set basic parameters
     channelParams->m_generatedTime = Simulator::Now();
     channelParams->m_frequency = m_frequency;
-    channelParams->m_nodeIds = {aMobOrdered->GetObject<Node>()->GetId(),
-                                bMobOrdered->GetObject<Node>()->GetId()};
+    channelParams->m_nodeIds = {aMob->GetObject<Node>()->GetId(), bMob->GetObject<Node>()->GetId()};
     channelParams->m_losCondition = channelCondition->GetLosCondition();
     channelParams->m_o2iCondition = channelCondition->GetO2iCondition();
     // Angles are generated with aMob as transmitter (departure) and bMob as receiver (arrival).
-    channelParams->m_txSpeed = aMobOrdered->GetVelocity();
-    channelParams->m_rxSpeed = bMobOrdered->GetVelocity();
-    UpdateLinkGeometry(aMobOrdered,
-                       bMobOrdered,
+    channelParams->m_txSpeed = aMob->GetVelocity();
+    channelParams->m_rxSpeed = bMob->GetVelocity();
+    UpdateLinkGeometry(aMob,
+                       bMob,
                        &channelParams->m_dis2D,
                        &channelParams->m_dis3D,
                        &channelParams->m_endpointDisplacement2D,
@@ -4451,8 +4448,7 @@ ThreeGppChannelModel::GenerateChannelParameters(Ptr<const ChannelCondition> chan
     // Step 4: Generate large-scale parameters. LSPs are cross-correlated per the
     // 3GPP table; when InterUeSpatialConsistency is enabled they are additionally
     // spatially correlated between links from the same site (TR 38.901 Sec. 7.6.3.1).
-    const auto [siteMob, termMob] =
-        m_channelConditionModel->GetSiteAndTerminal(aMobOrdered, bMobOrdered);
+    const auto [siteMob, termMob] = m_channelConditionModel->GetSiteAndTerminal(aMob, bMob);
     const LargeScaleParameters lsps = GenerateLSPs(channelCondition, table3gpp, siteMob, termMob);
 
     channelParams->m_DS = lsps.DS;
@@ -4521,8 +4517,8 @@ ThreeGppChannelModel::GenerateChannelParameters(Ptr<const ChannelCondition> chan
                           cPhi,
                           cTheta,
                           lsps,
-                          aMobOrdered,
-                          bMobOrdered,
+                          aMob,
+                          bMob,
                           table3gpp,
                           &channelParams->m_angle);
 
