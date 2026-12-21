@@ -596,6 +596,12 @@ class ThreeGppLspDistributionTestCase : public TestCase
     std::vector<Case> m_cases;    ///< the scenarios and link geometries to check
     NodeContainer m_sites;        ///< one site per sample, for independent fields
     Ptr<MobilityModel> m_termMob; ///< the terminal mobility model
+    /// Distance between the sites of consecutive samples (m), more than the
+    /// CoSitedDistance of the channel condition model, so that no two are co-sited
+    const double m_siteSpacing{10.0};
+    /// Channel condition models without and with the spatial consistency, shared
+    /// by all the checks, so that each finds the site of a node only once
+    std::array<Ptr<ChannelConditionModel>, 2> m_condModels;
 
     static constexpr uint32_t NUM_SAMPLES = 20000; ///< number of links per link state
 };
@@ -621,9 +627,7 @@ ThreeGppLspDistributionTestCase::CheckState(const std::string& scenario,
           << (o2i ? (los ? "O2I (LOS outdoor)" : "O2I (NLOS outdoor)") : (los ? "LOS" : "NLOS"))
           << (spatialConsistency ? ", spatially consistent" : "");
 
-    Ptr<ChannelConditionModel> condModel = CreateObject<AlwaysLosChannelConditionModel>();
-    condModel->SetAttribute("InterUeSpatialConsistency", BooleanValue(spatialConsistency));
-    condModel->SetAttribute("SiteNetDeviceTypes", StringValue("ns3::SimpleNetDevice"));
+    const Ptr<ChannelConditionModel> condModel = m_condModels[spatialConsistency];
     auto model = CreateObject<LspProbeChannelModel>();
     model->SetAttribute("Scenario", StringValue(scenario));
     model->SetAttribute("Frequency", DoubleValue(geometry.fcGHz * 1e9));
@@ -631,18 +635,19 @@ ThreeGppLspDistributionTestCase::CheckState(const std::string& scenario,
     model->AssignStreams(1);
 
     const Ptr<const MobilityModel> site0 = m_sites.Get(0)->GetObject<MobilityModel>();
+    m_termMob->SetPosition(Vector(geometry.d2D, 0, geometry.hUt));
     const auto table = model->GetThreeGppTable(site0, m_termMob, cond);
 
     std::array<std::vector<double>, NUM_LSPS> samples;
     for (uint32_t i = 0; i < NUM_SAMPLES; i++)
     {
         // With the spatial consistency every sample needs its own site, so that
-        // the fields of the samples are independent.
+        // the fields of the samples are independent; the terminal moves with the
+        // site, keeping the geometry of the link.
+        const uint32_t site = spatialConsistency ? i : 0;
+        m_termMob->SetPosition(Vector(geometry.d2D, m_siteSpacing * site, geometry.hUt));
         const auto lsps =
-            model->Draw(cond,
-                        table,
-                        m_sites.Get(spatialConsistency ? i : 0)->GetObject<MobilityModel>(),
-                        m_termMob);
+            model->Draw(cond, table, m_sites.Get(site)->GetObject<MobilityModel>(), m_termMob);
         samples[K].push_back(lsps.kFactor);
         samples[DS].push_back(std::log10(lsps.DS));
         samples[ASD].push_back(std::log10(lsps.ASD));
@@ -723,16 +728,25 @@ ThreeGppLspDistributionTestCase::DoRun()
     Ptr<Node> terminal = CreateObject<Node>();
     m_termMob = CreateObject<ConstantPositionMobilityModel>();
     terminal->AggregateObject(m_termMob);
+    for (bool spatialConsistency : {false, true})
+    {
+        m_condModels[spatialConsistency] = CreateObject<AlwaysLosChannelConditionModel>();
+        m_condModels[spatialConsistency]->SetAttribute("InterUeSpatialConsistency",
+                                                       BooleanValue(spatialConsistency));
+        m_condModels[spatialConsistency]->SetAttribute("SiteNetDeviceTypes",
+                                                       StringValue("ns3::SimpleNetDevice"));
+    }
 
     for (bool spatialConsistency : {false, true})
     {
         for (const auto& [scenario, geometry] : m_cases)
         {
-            for (auto it = m_sites.Begin(); it != m_sites.End(); ++it)
+            // Sites apart, as co-sited ones share their fields (TR 38.901 Sec. 7.5)
+            for (uint32_t i = 0; i < m_sites.GetN(); i++)
             {
-                (*it)->GetObject<MobilityModel>()->SetPosition(Vector(0, 0, geometry.hBs));
+                m_sites.Get(i)->GetObject<MobilityModel>()->SetPosition(
+                    Vector(0, m_siteSpacing * i, geometry.hBs));
             }
-            m_termMob->SetPosition(Vector(geometry.d2D, 0, geometry.hUt));
             std::vector<LinkState> states{LinkState::LOS, LinkState::NLOS};
             if (scenario != "InH-OfficeMixed")
             {
