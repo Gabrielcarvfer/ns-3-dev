@@ -17,6 +17,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // HDF5 include (optional, conditional on SLS_CHAN_HDF5)
@@ -502,7 +503,12 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
 {
   public:
     SlsChanWgpu();
-    ~SlsChanWgpu() override = default;
+
+    /**
+     * Destroy the buffers this instance created: the wrapper handles do not
+     * release themselves, and the shared device outlives every instance.
+     */
+    ~SlsChanWgpu() override;
 
     // Upload topology/config once (or whenever it changes).
     // `nSectorPerSite` is the number of sector cells per radio site; the
@@ -1483,6 +1489,7 @@ class SlsChanWgpu : public ns3::SlsChanDataPlane
     /// @param buf the handle; empty on return
     void dropBuffer(wgpu::Buffer& buf);
     wgpu::Buffer makeBuffer(uint64_t size, wgpu::BufferUsage usage, const void* data = nullptr);
+    std::unordered_set<WGPUBuffer> ownedBuffers_; ///< live makeBuffer buffers, one extra ref each
 
     /**
      * Grow a per-link buffer to at least size bytes. A sparse link table keeps

@@ -646,6 +646,15 @@ SlsChanWgpu::makePipeline(const char* entryPoint)
     return pipe;
 }
 
+SlsChanWgpu::~SlsChanWgpu()
+{
+    for (WGPUBuffer raw : ownedBuffers_)
+    {
+        wgpuBufferDestroy(raw);
+        wgpuBufferRelease(raw);
+    }
+}
+
 // -- Buffer helper -------------------------------------------------------------
 // wgpu::Buffer is a thin handle, not RAII: overwriting a member with a new
 // buffer (or with wgpu::Buffer{}) leaked the old allocation, and the bind groups
@@ -658,6 +667,10 @@ SlsChanWgpu::dropBuffer(wgpu::Buffer& buf)
     if (buf)
     {
         buf.destroy();
+        if (ownedBuffers_.erase(buf) > 0)
+        {
+            buf.release();
+        }
         buf.release();
         buf = wgpu::Buffer{};
     }
@@ -674,6 +687,11 @@ SlsChanWgpu::makeBuffer(uint64_t size, wgpu::BufferUsage usage, const void* data
     desc.mappedAtCreation = false; // no longer needed
 
     wgpu::Buffer buf = device_.createBuffer(desc);
+    if (buf)
+    {
+        buf.addRef();
+        ownedBuffers_.insert(buf);
+    }
 
     if (data)
     {
