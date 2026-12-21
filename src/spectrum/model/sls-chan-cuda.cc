@@ -143,8 +143,7 @@ extern "C" __global__ void deferred_spec_kernel(u32 nReq, u32 numRb, u32 rxtxDis
     const u32 rxtx = nTx ? nRx * nTx : rxtxDispatch;
     const float sc = svit[r * numRb + rb];
     const u32 hBase = m.hOff + rb * rxtx;
-    float2 sumRx[32];
-    for (u32 q = 0; q < min(nRx, 32u); q++) sumRx[q] = make_float2(0.f, 0.f);
+    float pw = 0.f;
     for (u32 s0 = 0; s0 < rxtx; s0 += DH_MAX_RXTX)
     {
         const u32 sn = min(rxtx - s0, DH_MAX_RXTX);
@@ -172,15 +171,13 @@ extern "C" __global__ void deferred_spec_kernel(u32 nReq, u32 numRb, u32 rxtxDis
             out[hBase + s0 + i] = make_float2(acc[i].x * sc, acc[i].y * sc);
             if (psdMode != 0u)
             {
-                const u32 q = (s0 + i) % nRx;
-                if (q < 32u) { sumRx[q].x += acc[i].x; sumRx[q].y += acc[i].y; }
+                // Without precoding the ports add without a common phase.
+                pw += acc[i].x * acc[i].x + acc[i].y * acc[i].y;
             }
         }
     }
     if (psdMode != 0u)
     {
-        float pw = 0.f;
-        for (u32 q = 0; q < min(nRx, 32u); q++) pw += sumRx[q].x * sumRx[q].x + sumRx[q].y * sumRx[q].y;
         const float invNTx = float(nRx) / float(rxtx);
         psd[r * numRb + rb] = pw * invNTx * sc * sc;
     }

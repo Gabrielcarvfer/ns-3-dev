@@ -25,6 +25,9 @@
 #include "ns3/sls-chan-data-plane.h"
 #include "ns3/three-gpp-channel-model-wgpu-mezzanine.h"
 #endif
+#ifdef NS3_CU3GPPCHAN
+#include "../model/sls-chan-cuda.h"
+#endif
 #include "ns3/multi-model-spectrum-channel.h"
 #include "ns3/pointer.h"
 #include "ns3/propagation-delay-model.h"
@@ -12128,6 +12131,127 @@ ThreeGppCudaKFactorTest::DoRun()
     NS_TEST_EXPECT_MSG_EQ_TOL(sd, 3.5, 0.75, "K-factor deviation is not that of UMa LOS");
     Simulator::Destroy();
 }
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * Without precoding, the ports of a link add without a common phase: the
+ * PSD of a resource block is the power of every port product divided by
+ * the transmit ports. The CUDA data plane once summed the transmit ports of
+ * each receive port coherently, which keeps the mean power but makes every
+ * realization fade (about 2 dB low on average, in dB) on multi-port links.
+ */
+class ThreeGppCudaUnprecodedPsdTest : public TestCase
+{
+  public:
+    ThreeGppCudaUnprecodedPsdTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppCudaUnprecodedPsdTest::ThreeGppCudaUnprecodedPsdTest()
+    : TestCase("Check the unprecoded PSD of the CUDA data plane on multi-port links")
+{
+}
+
+void
+ThreeGppCudaUnprecodedPsdTest::DoRun()
+{
+    SlsChanCuda plane;
+    if (!plane.IsReady())
+    {
+        return; // no CUDA device
+    }
+    const uint32_t nRx = 2;
+    const uint32_t nTx = 4;
+    const uint32_t rxtx = nRx * nTx;
+    const uint32_t nClus = 3;
+    const uint32_t numRb = 6;
+    const uint32_t nReq = 2;
+
+    std::vector<std::array<uint32_t, 4>> meta;
+    std::vector<std::complex<float>> lt;
+    std::vector<float> delay;
+    std::vector<std::complex<float>> dop;
+    std::vector<float> svit;
+    std::vector<float> rbf(numRb);
+    for (uint32_t rb = 0; rb < numRb; ++rb)
+    {
+        rbf[rb] = 180e3F * rb;
+    }
+    for (uint32_t r = 0; r < nReq; ++r)
+    {
+        meta.push_back(
+            {r * nClus * rxtx, r * nClus, nClus | (nRx << 8) | (nTx << 16), r * numRb * rxtx});
+        for (uint32_t c = 0; c < nClus; ++c)
+        {
+            const double d = 1e-7 * (1 + c + 2 * r);
+            delay.push_back(float(std::fmod(3.5e9 * d, 1.0)));
+            delay.push_back(float(d));
+            dop.emplace_back(std::polar(1.0F, 0.7F * float(c + r)));
+            for (uint32_t i = 0; i < rxtx; ++i)
+            {
+                // Port products with unrelated phases, as the beams of
+                // different ports see a cluster
+                lt.emplace_back(
+                    std::polar(0.3F + 0.1F * float((i + c) % 3), 2.1F * float(i * (c + 1) + r)));
+            }
+        }
+        for (uint32_t rb = 0; rb < numRb; ++rb)
+        {
+            svit.push_back(0.5F + 0.1F * float(rb));
+        }
+    }
+    std::vector<std::complex<float>> h;
+    std::vector<float> psd;
+    NS_TEST_ASSERT_MSG_EQ(plane.deferredContract(nReq,
+                                                 numRb,
+                                                 rxtx,
+                                                 meta,
+                                                 lt,
+                                                 delay,
+                                                 dop,
+                                                 rbf,
+                                                 svit,
+                                                 h,
+                                                 nullptr,
+                                                 false,
+                                                 false,
+                                                 &psd),
+                          true,
+                          "The CUDA deferred contraction failed");
+    NS_TEST_ASSERT_MSG_EQ(psd.size(), size_t(nReq) * numRb, "One PSD value per request and RB");
+
+    for (uint32_t r = 0; r < nReq; ++r)
+    {
+        for (uint32_t rb = 0; rb < numRb; ++rb)
+        {
+            double pw = 0.0;
+            for (uint32_t i = 0; i < rxtx; ++i)
+            {
+                std::complex<double> acc{0.0, 0.0};
+                for (uint32_t c = 0; c < nClus; ++c)
+                {
+                    const double cyc =
+                        delay[2 * (r * nClus + c)] + rbf[rb] * delay[2 * (r * nClus + c) + 1];
+                    const std::complex<double> ph = std::polar(1.0, -2.0 * M_PI * cyc);
+                    acc += std::complex<double>(lt[(r * nClus + c) * rxtx + i]) * ph *
+                           std::complex<double>(dop[r * nClus + c]);
+                }
+                pw += std::norm(acc);
+            }
+            const double sc = svit[r * numRb + rb];
+            const double expected = pw / nTx * sc * sc;
+            NS_TEST_ASSERT_MSG_EQ_TOL(psd[r * numRb + rb] / expected,
+                                      1.0,
+                                      1e-4,
+                                      "Request " << r << " RB " << rb
+                                                 << ": the unprecoded PSD must add the ports "
+                                                    "without a common phase");
+        }
+    }
+}
 #endif // NS3_CU3GPPCHAN
 
 /**
@@ -12965,6 +13089,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
 #ifdef NS3_CU3GPPCHAN
     AddTestCase(new ThreeGppCudaHostEvaluationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppCudaKFactorTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppCudaUnprecodedPsdTest(), TestCase::Duration::QUICK);
 #endif
     AddTestCase(new ThreeGppBeamChangeInFlightTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppChannelWrapAnglesTest(), TestCase::Duration::QUICK);
