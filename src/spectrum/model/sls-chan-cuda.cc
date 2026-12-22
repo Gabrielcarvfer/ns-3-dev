@@ -123,6 +123,54 @@ extern "C" __global__ void lt_gen_kernel(u32 nReq, u32 maxClus, const u32* meta,
     }
 }
 
+// cir_lt_kernel: lt_gen_kernel on the generator's CIR blocks, one thread per
+// (link, tap); LT(up, sp, t) at ltOff + t * uPorts * sPorts + up + uPorts * sp.
+struct CirLink
+{
+    u64 cir; // device address of the link in its cell's CIR block
+    u32 nTaps;
+    u32 uRows, uCols, uPols, sRows, sCols, sPols;
+    u32 uPorts, sPorts, uPe, sPe;
+    u32 mapOff, wOff, ltOff;
+    u32 nBsAnt, maxTaps;
+};
+
+extern "C" __global__ void cir_lt_kernel(const CirLink* links, u32 nLinks, u32 maxTaps,
+                                         const u32* maps, const float2* w, float2* out)
+{
+    const u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nLinks * maxTaps) return;
+    const CirLink l = links[idx / maxTaps];
+    const u32 t = idx % maxTaps;
+    if (t >= l.nTaps) return;
+    const float2* cir = reinterpret_cast<const float2*>(l.cir);
+    const u32 sMapOff = l.mapOff + l.uPorts * l.uPe;
+    const u32 sWOff = l.wOff + l.uPe;
+    for (u32 up = 0; up < l.uPorts; up++)
+    {
+        for (u32 sp = 0; sp < l.sPorts; sp++)
+        {
+            float2 acc = make_float2(0.f, 0.f);
+            for (u32 k = 0; k < l.uPe; k++)
+            {
+                const u32 ua = aerialElem(maps[l.mapOff + up * l.uPe + k], l.uRows, l.uCols, l.uPols);
+                float2 hs = make_float2(0.f, 0.f);
+                for (u32 j = 0; j < l.sPe; j++)
+                {
+                    const u32 sa =
+                        aerialElem(maps[sMapOff + sp * l.sPe + j], l.sRows, l.sCols, l.sPols);
+                    const float2 h = cir[(u64(ua) * l.nBsAnt + sa) * l.maxTaps + t];
+                    const float2 p = cmul(h, w[sWOff + j]);
+                    hs.x += p.x; hs.y += p.y;
+                }
+                const float2 p = cmul(w[l.wOff + k], hs);
+                acc.x += p.x; acc.y += p.y;
+            }
+            out[l.ltOff + t * l.uPorts * l.sPorts + up + l.uPorts * sp] = acc;
+        }
+    }
+}
+
 // deferred_spec_kernel: one thread per (request, rb).
 struct DhMeta { u32 ltOff, dtOff, nCluster, hOff; };
 #define DH_MAX_RXTX 64u
@@ -412,6 +460,16 @@ struct GatherSrcHost
     uint32_t nUeAnt, nBsAnt, maxTaps, pad;
 };
 
+struct CirLinkHost
+{
+    uint64_t cir;
+    uint32_t nTaps;
+    uint32_t uRows, uCols, uPols, sRows, sCols, sPols;
+    uint32_t uPorts, sPorts, uPe, sPe;
+    uint32_t mapOff, wOff, ltOff;
+    uint32_t nBsAnt, maxTaps;
+};
+
 struct DhMetaHost
 {
     uint32_t ltOff, dtOff, nCluster, hOff;
@@ -536,6 +594,7 @@ struct SlsChanCuda::Impl
     cudaLibrary_t lib{nullptr};
     cudaKernel_t kGather{nullptr};
     cudaKernel_t kLtGen{nullptr};
+    cudaKernel_t kCirLt{nullptr};
     cudaKernel_t kDeferred{nullptr};
     cudaKernel_t kDhGather{nullptr};
     cudaKernel_t kCovBatch{nullptr};
@@ -551,6 +610,7 @@ struct SlsChanCuda::Impl
     DevBuf chanRing;
     DevBuf ltCache;
     DevBuf lgMeta, lgMaps, lgW, gatherSrc;
+    DevBuf lpLinks, lpMaps, lpW, lpLt, lpMeta, lpDelay, lpDop, lpRbf, lpSvit, lpH, lpPsd;
     DevBuf dhMeta, dhLt, dhDelay, dhDop, dhRbf, dhSvit, dhPsd, dhOut;
     DevBuf covChan, covDesc, covNoise, covOut, covSpec;
     DevBuf psMeta, psH, psDelay, psRbf, psTxw, psRxw, psDop, psOut;
@@ -794,7 +854,8 @@ struct SlsChanCuda::Impl
             return Check(cudaLibraryGetKernel(&k, lib, name), name);
         };
         ready = get(kGather, "gather_chan_kernel") && get(kLtGen, "lt_gen_kernel") &&
-                get(kDeferred, "deferred_spec_kernel") && get(kDhGather, "dh_gather_kernel") &&
+                get(kCirLt, "cir_lt_kernel") && get(kDeferred, "deferred_spec_kernel") &&
+                get(kDhGather, "dh_gather_kernel") &&
                 get(kCovBatch, "gen_interf_cov_batch_kernel") &&
                 get(kPairSweep, "pair_sweep_kernel") && get(kPairSweepTx, "pair_sweep_tx_kernel");
         std::fprintf(stderr,
@@ -842,6 +903,111 @@ SlsChanCuda::SetGeneratorCir(const std::vector<const void*>& cellCir,
     m_impl->genUeAnt = nUeAnt;
     m_impl->genBsAnt = nBsAnt;
     m_impl->genMaxTaps = maxTaps;
+}
+
+std::vector<float>
+SlsChanCuda::LinkPowerPerRb(const std::vector<PowerLink>& links,
+                            const std::vector<uint32_t>& maps,
+                            const std::vector<std::complex<float>>& weights,
+                            const std::vector<float>& delayFlat,
+                            const std::vector<float>& rbfRel)
+{
+    Impl& im = *m_impl;
+    const auto nLinks = uint32_t(links.size());
+    const auto numRb = uint32_t(rbfRel.size());
+    if (!im.ready || nLinks == 0 || numRb == 0)
+    {
+        return {};
+    }
+    std::vector<CirLinkHost> cirLinks;
+    std::vector<DhMetaHost> meta;
+    cirLinks.reserve(nLinks);
+    meta.reserve(nLinks);
+    uint32_t ltElems = 0;
+    uint32_t hElems = 0;
+    uint32_t maxTaps = 0;
+    for (const auto& l : links)
+    {
+        const uint32_t ports = l.uPorts * l.sPorts;
+        if (l.cell >= im.cellCir.size() || !im.cellCir[l.cell] || l.uPorts > 0xFF ||
+            l.sPorts > 0xFF || l.nTaps > 0xFF)
+        {
+            return {};
+        }
+        const uint64_t perLink = uint64_t(im.genUeAnt) * im.genBsAnt * im.genMaxTaps;
+        cirLinks.push_back({reinterpret_cast<uint64_t>(im.cellCir[l.cell]) +
+                                l.ut * perLink * sizeof(std::complex<float>),
+                            l.nTaps,
+                            l.uRows,
+                            l.uCols,
+                            l.uPols,
+                            l.sRows,
+                            l.sCols,
+                            l.sPols,
+                            l.uPorts,
+                            l.sPorts,
+                            l.uPe,
+                            l.sPe,
+                            l.mapOff,
+                            l.wOff,
+                            ltElems,
+                            im.genBsAnt,
+                            im.genMaxTaps});
+        meta.push_back({ltElems, l.delayOff, l.nTaps | (l.uPorts << 8) | (l.sPorts << 16), hElems});
+        ltElems += l.nTaps * ports;
+        hElems += numRb * ports;
+        maxTaps = std::max(maxTaps, l.nTaps);
+    }
+    const uint64_t psdBytes = uint64_t(nLinks) * numRb * sizeof(float);
+    if (!im.lpLinks.Upload(cirLinks) || !im.lpMaps.Upload(maps) || !im.lpW.Upload(weights) ||
+        !im.lpMeta.Upload(meta) || !im.lpDelay.Upload(delayFlat) || !im.lpRbf.Upload(rbfRel) ||
+        !im.lpDop.Upload(std::vector<std::complex<float>>(delayFlat.size() / 2, {1.0F, 0.0F})) ||
+        !im.lpSvit.Upload(std::vector<float>(size_t(nLinks) * numRb, 1.0F)) ||
+        !im.lpLt.Ensure(ltElems * sizeof(std::complex<float>)) ||
+        !im.lpH.Ensure(hElems * sizeof(std::complex<float>)) || !im.lpPsd.Ensure(psdBytes))
+    {
+        return {};
+    }
+    uint32_t nLinksArg = nLinks;
+    void* ltArgs[] = {&im.lpLinks.p, &nLinksArg, &maxTaps, &im.lpMaps.p, &im.lpW.p, &im.lpLt.p};
+    if (!im.Launch(im.kCirLt, nLinks * maxTaps, ltArgs))
+    {
+        return {};
+    }
+    uint32_t numRbArg = numRb;
+    uint32_t rxtx = 0; // the links carry their own port counts
+    uint32_t psdMode = 1;
+    void* args[] = {&nLinksArg,
+                    &numRbArg,
+                    &rxtx,
+                    &psdMode,
+                    &im.lpMeta.p,
+                    &im.lpLt.p,
+                    &im.lpDelay.p,
+                    &im.lpDop.p,
+                    &im.lpRbf.p,
+                    &im.lpSvit.p,
+                    &im.lpH.p,
+                    &im.lpPsd.p};
+    if (!im.Launch(im.kDeferred, nLinks * numRb, args))
+    {
+        return {};
+    }
+    std::vector<float> power(size_t(nLinks) * numRb);
+    if (!Check(cudaMemcpy(power.data(), im.lpPsd.p, psdBytes, cudaMemcpyDeviceToHost),
+               "link power read"))
+    {
+        return {};
+    }
+    // The kernel splits the transmit power among the ports
+    for (uint32_t k = 0; k < nLinks; ++k)
+    {
+        for (uint32_t rb = 0; rb < numRb; ++rb)
+        {
+            power[size_t(k) * numRb + rb] *= float(links[k].sPorts);
+        }
+    }
+    return power;
 }
 
 uint64_t

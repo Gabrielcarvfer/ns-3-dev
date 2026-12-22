@@ -50,6 +50,49 @@ class SlsChanCuda : public SlsChanDataPlane
                          uint32_t nBsAnt,
                          uint32_t maxTaps);
 
+    /// A link of the generator evaluated by LinkPowerPerRb
+    struct PowerLink
+    {
+        uint32_t cell{0};   ///< generator cell index
+        uint32_t ut{0};     ///< generator UT index
+        uint32_t nTaps{0};  ///< taps of the link
+        uint32_t uRows{0};  ///< UE panel rows
+        uint32_t uCols{0};  ///< UE panel cols
+        uint32_t uPols{0};  ///< UE polarizations
+        uint32_t sRows{0};  ///< BS panel rows
+        uint32_t sCols{0};  ///< BS panel cols
+        uint32_t sPols{0};  ///< BS polarizations
+        uint32_t uPorts{0}; ///< UE ports
+        uint32_t sPorts{0}; ///< BS ports
+        uint32_t uPe{0};    ///< UE elements per port
+        uint32_t sPe{0};    ///< BS elements per port
+        /// Offset in the maps of the ns-3 element of every (port, element of
+        /// the port), UE ports first
+        uint32_t mapOff{0};
+        uint32_t wOff{0};     ///< offset in the weights of the UE ones, then the BS ones
+        uint32_t delayOff{0}; ///< offset in the delays of the first tap, in taps
+    };
+
+    /**
+     * Power of every resource block of links of the last generator run, read where
+     * the generator left them: sum over the port pairs of
+     * |sum_t exp(-j 2 pi f tau_t) sum_k sum_j uW[k] H_t[u_k, s_j] sW[j]|^2.
+     * The channel hook evaluates receptions in waves instead; this serves the
+     * batches of links that are drawn, evaluated once and dropped.
+     *
+     * @param links the links
+     * @param maps element maps the links point into
+     * @param weights weights of the elements of a port the links point into
+     * @param delayFlat per tap: {fractional phase at the first resource block, delay}
+     * @param rbfRel centre frequencies of the resource blocks relative to the first
+     * @return powers [link * rbfRel.size() + rb], empty on failure
+     */
+    std::vector<float> LinkPowerPerRb(const std::vector<PowerLink>& links,
+                                      const std::vector<uint32_t>& maps,
+                                      const std::vector<std::complex<float>>& weights,
+                                      const std::vector<float>& delayFlat,
+                                      const std::vector<float>& rbfRel);
+
     uint64_t chanRingCapElems() override;
     uint64_t getMaxStorageBufferBindingSize() const override;
     uint64_t ltCacheBytes() const override;

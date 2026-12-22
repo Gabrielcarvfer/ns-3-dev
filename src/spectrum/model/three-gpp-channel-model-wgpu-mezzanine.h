@@ -815,6 +815,41 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     void RunAerialPipeline(RefreshWorkspace& ws);
 
     /**
+     * Generate the links of a workspace with cu3gppchan, leaving the CIR on the
+     * device: configure the generator if the topology changed, hand it the LOS
+     * states and the site and terminal positions, and run it.
+     *
+     * @param ws the per-refresh workspace
+     * @param uncached true for a batch of links that are evaluated once: every run
+     *        draws independent small-scale parameters at the terminal positions, from
+     *        random fields that stay the same between the batches, and the generator is
+     *        kept as long as only the terminals move
+     * @param copyCir whether to copy the CIR of every link to the host
+     * @return wall time of the generator run, in ms
+     */
+    double GenerateAerialLinks(RefreshWorkspace& ws, bool uncached, bool copyCir);
+
+    /**
+     * @param sNodeId node of the site of a link
+     * @param uNodeId node of its terminal
+     * @param cell receives the generator cell index
+     * @param ut receives the generator UT index
+     * @return false if the generator does not know one of the nodes
+     */
+    bool AerialIndex(uint32_t sNodeId, uint32_t uNodeId, uint32_t& cell, uint32_t& ut) const;
+
+    /**
+     * RunUncachedGpuBatch on the cu3gppchan back-end: the generator draws the links and
+     * the CUDA data plane evaluates them on the device, or the host does without it.
+     *
+     * @param ws the workspace of the batch
+     * @param nLinks number of links of the batch
+     * @param numRb number of resource blocks
+     * @return power per link, in the input order, and resource block
+     */
+    std::vector<float> RunAerialUncachedBatch(RefreshWorkspace& ws, size_t nLinks, uint32_t numRb);
+
+    /**
      * Run the full GPU channel pipeline (LSP -> cluster -> matrix ->
      * longTerm -> spectrum) for an explicit, uncached list of links and
      * return the per-link, per-RB beamformed forward power
@@ -1224,6 +1259,8 @@ class ThreeGppChannelModelWgpuMezzanine : public ThreeGppChannelModel
     /// each other's CIR after the first rehash).
     std::unordered_map<uint32_t, uint32_t> m_aerialCellIdxByNode;
     std::unordered_map<uint32_t, uint32_t> m_aerialUtIdxByNode;
+    /// The generator was configured for uncached batches, not for refreshes
+    bool m_aerialUncached{false};
     /// Sim time of the last aerial regeneration (freshness fast-path:
     /// within one refresh period the realization is valid -- parity with
     /// the WGSL Path A which skips work on intra-period refresh calls).

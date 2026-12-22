@@ -133,6 +133,7 @@ struct SlsChanAerial::Impl
     std::vector<AntPanelConfig> panels;
     std::unique_ptr<ExternalConfig> extCfg;
     std::unique_ptr<StatisChanModelFloat, AerialModelDeleter> model;
+    SlsChanAerial::Config cfg; ///< configuration of the model
 
     uint32_t nCells{0};
     uint32_t nUts{0};
@@ -175,6 +176,16 @@ struct SlsChanAerial::Impl
     std::vector<std::vector<uint16_t>> hostNtaps;
     size_t coePerCell{0};
     size_t idxPerCell{0};
+
+    /// Allocate the host mirror of a cell's CIR at its first use
+    /// @param c the cell index
+    void EnsureHostCoe(uint32_t c)
+    {
+        if (hostCoe[c].size() != coePerCell)
+        {
+            hostCoe[c].resize(coePerCell);
+        }
+    }
 
     void FreeDeviceBuffers()
     {
@@ -254,6 +265,9 @@ SlsChanAerial::Configure(const Config& cfg)
     Impl& im = *m_impl;
     im.model.reset();
     im.FreeDeviceBuffers();
+    im.cfg = cfg;
+    im.lastLosOverride.clear();
+    im.lastLinkSites.clear();
 
     im.nCells = static_cast<uint32_t>(cfg.cells.size());
     im.nUts = static_cast<uint32_t>(cfg.uts.size());
@@ -389,7 +403,7 @@ SlsChanAerial::Configure(const Config& cfg)
     im.devCoe.assign(im.nCells, nullptr);
     im.devIdx.assign(im.nCells, nullptr);
     im.devNtaps.assign(im.nCells, nullptr);
-    im.hostCoe.assign(im.nCells, std::vector<std::complex<float>>(im.coePerCell));
+    im.hostCoe.assign(im.nCells, {});
     im.hostIdx.assign(im.nCells, std::vector<uint16_t>(im.idxPerCell));
     im.hostNtaps.assign(im.nCells, std::vector<uint16_t>(im.nUts));
     for (uint32_t c = 0; c < im.nCells; ++c)
@@ -435,6 +449,23 @@ bool
 SlsChanAerial::IsConfigured() const
 {
     return m_impl->model != nullptr;
+}
+
+bool
+SlsChanAerial::CanServe(const Config& cfg) const
+{
+    const auto& own = m_impl->cfg.uts;
+    if (!IsConfigured() || cfg.uts.size() > own.size())
+    {
+        return false;
+    }
+    Config moved = cfg;
+    for (size_t u = 0; u < moved.uts.size(); ++u)
+    {
+        std::copy_n(own[u].pos, 3, moved.uts[u].pos);
+    }
+    moved.uts.insert(moved.uts.end(), own.begin() + cfg.uts.size(), own.end());
+    return moved == m_impl->cfg;
 }
 
 uint32_t
@@ -551,6 +582,7 @@ SlsChanAerial::Run(double timeSec, bool copyCir)
         cudaError_t st = cudaSuccess;
         if (copyCir)
         {
+            im.EnsureHostCoe(c);
             st = cudaMemcpy(im.hostCoe[c].data(),
                             im.devCoe[c],
                             im.coePerCell * sizeof(cuComplex),
@@ -618,6 +650,7 @@ SlsChanAerial::Cir(uint32_t cell, uint32_t ut) const
     const size_t perLink = static_cast<size_t>(im.nUeAnt) * im.nBsAnt * im.maxTaps;
     const size_t base = static_cast<size_t>(ut) * perLink;
     const size_t link = static_cast<size_t>(cell) * im.nUts + ut;
+    im.EnsureHostCoe(cell);
     if (link < im.hostCoeFresh.size() && !im.hostCoeFresh[link])
     {
         const cudaError_t st = cudaMemcpy(im.hostCoe[cell].data() + base,

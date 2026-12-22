@@ -12580,6 +12580,157 @@ ThreeGppCudaUnprecodedPsdTest::DoRun()
         }
     }
 }
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * The CUDA data plane evaluates a batch of uncached links, such as the points of a
+ * radio environment map, on the channels the generator left on the device: the power
+ * of every link and resource block must be that of a host evaluation of the same
+ * channels. Three batches move the terminals, the last one with fewer of them.
+ */
+class ThreeGppCudaUncachedBatchTest : public TestCase
+{
+  public:
+    ThreeGppCudaUncachedBatchTest();
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Evaluate the three batches.
+     *
+     * @param plane value of MEZ_CUDA_PLANE: "1" on the device, "0" on the host
+     * @return the powers of every batch
+     */
+    std::vector<std::vector<float>> Evaluate(const std::string& plane);
+};
+
+ThreeGppCudaUncachedBatchTest::ThreeGppCudaUncachedBatchTest()
+    : TestCase("Check batches of uncached links on the CUDA data plane against the host")
+{
+}
+
+std::vector<std::vector<float>>
+ThreeGppCudaUncachedBatchTest::Evaluate(const std::string& plane)
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    std::map<std::string, std::optional<std::string>> saved;
+    for (const auto& [name, value] :
+         std::map<std::string, std::string>{{"MEZ_BACKEND", "aerial"}, {"MEZ_CUDA_PLANE", plane}})
+    {
+        const char* previous = std::getenv(name.c_str());
+        saved[name] = previous ? std::optional<std::string>(previous) : std::nullopt;
+        setenv(name.c_str(), value.c_str(), 1);
+    }
+    auto channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    for (const auto& [name, value] : saved)
+    {
+        if (value)
+        {
+            setenv(name.c_str(), value->c_str(), 1);
+        }
+        else
+        {
+            unsetenv(name.c_str());
+        }
+    }
+    channel->SetAttribute("Frequency", DoubleValue(3.5e9));
+    channel->SetAttribute("Scenario", StringValue("UMa"));
+    auto condition = CreateObject<ThreeGppUmaChannelConditionModel>();
+    condition->AssignStreams(1);
+    channel->SetAttribute("ChannelConditionModel", PointerValue(condition));
+
+    auto makeEnd = [](uint32_t rows, uint32_t cols, uint32_t hPorts) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantPositionMobilityModel>();
+        node->AggregateObject(mob);
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols),
+                                                                  "NumHorizontalPorts",
+                                                                  UintegerValue(hPorts),
+                                                                  "IsDualPolarized",
+                                                                  BooleanValue(true));
+        return std::make_pair(Ptr<MobilityModel>(mob), Ptr<PhasedArrayModel>(ant));
+    };
+    auto setBeam = [](const Ptr<PhasedArrayModel>& ant, double phase) {
+        PhasedArrayModel::ComplexVector w(ant->GetNumElems());
+        for (size_t e = 0; e < w.GetSize(); ++e)
+        {
+            w[e] = std::polar(1.0 / std::sqrt(double(w.GetSize())), phase * double(e));
+        }
+        ant->SetBeamformingVector(w);
+    };
+    std::vector<std::pair<Ptr<MobilityModel>, Ptr<PhasedArrayModel>>> sites;
+    for (uint32_t s = 0; s < 2; ++s)
+    {
+        sites.push_back(makeEnd(2, 4, 2));
+        sites.back().first->SetPosition(Vector(400.0 * s, 0.0, 25.0));
+        setBeam(sites.back().second, 0.4 + s);
+    }
+    std::vector<std::pair<Ptr<MobilityModel>, Ptr<PhasedArrayModel>>> terminals;
+    for (uint32_t u = 0; u < 12; ++u)
+    {
+        terminals.push_back(makeEnd(1, 2, 1));
+        setBeam(terminals.back().second, 0.3 * u);
+    }
+
+    SpectrumValue5MhzFactory sf;
+    const auto psd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+    std::vector<std::vector<float>> powers;
+    for (const uint32_t nTerminals : {12, 12, 7})
+    {
+        std::vector<ThreeGppChannelModelWgpuMezzanine::UncachedBatchLink> links;
+        for (uint32_t u = 0; u < nTerminals; ++u)
+        {
+            const double k = double(powers.size() * terminals.size() + u);
+            terminals[u].first->SetPosition(Vector(30.0 + 9.0 * k, 40.0 + 5.0 * k, 1.5));
+            for (const auto& site : sites)
+            {
+                ThreeGppChannelModelWgpuMezzanine::UncachedBatchLink link;
+                link.sMob = site.first;
+                link.uMob = terminals[u].first;
+                link.sAnt = site.second;
+                link.uAnt = terminals[u].second;
+                links.push_back(link);
+            }
+        }
+        uint32_t numRb = 0;
+        powers.push_back(channel->ComputeUncachedBatchPerRb(links, psd, numRb));
+        NS_TEST_EXPECT_MSG_EQ(powers.back().size(), links.size() * numRb, "links without power");
+    }
+    Simulator::Destroy();
+    return powers;
+}
+
+void
+ThreeGppCudaUncachedBatchTest::DoRun()
+{
+    if (!SlsChanCuda().IsReady())
+    {
+        return; // no CUDA device
+    }
+    const auto device = Evaluate("1");
+    const auto host = Evaluate("0");
+    for (size_t b = 0; b < host.size(); ++b)
+    {
+        NS_TEST_ASSERT_MSG_EQ(device[b].size(), host[b].size(), "sizes of batch " << b);
+        const float peak = *std::max_element(host[b].begin(), host[b].end());
+        NS_TEST_EXPECT_MSG_GT(peak, 0.0F, "batch " << b << " has no power");
+        for (size_t i = 0; i < host[b].size(); ++i)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(device[b][i],
+                                      host[b][i],
+                                      1e-4F * peak,
+                                      "batch " << b << ", value " << i);
+        }
+    }
+    // The second batch has the terminals of the first one at other positions
+    NS_TEST_EXPECT_MSG_NE(device[0][0], device[1][0], "the channels did not change");
+}
 #endif // NS3_CU3GPPCHAN
 
 /**
@@ -13419,6 +13570,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
     AddTestCase(new ThreeGppCudaHostEvaluationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppCudaKFactorTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppCudaDopplerBetweenRefreshesTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppCudaUncachedBatchTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppCudaUnprecodedPsdTest(), TestCase::Duration::QUICK);
 #endif
     AddTestCase(new ThreeGppBeamChangeInFlightTest(), TestCase::Duration::QUICK);

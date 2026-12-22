@@ -45,9 +45,11 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <sstream>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -292,11 +294,8 @@ ThreeGppChannelModelWgpuMezzanine::ThreeGppChannelModelWgpuMezzanine()
 #ifdef NS3_CU3GPPCHAN
         // MEZ_CUDA_PLANE=0 keeps the WebGPU data plane behind the Aerial
         // generator (the host round trip the CUDA plane exists to remove).
-        static const bool s_cudaPlane = []() {
-            const char* e = std::getenv("MEZ_CUDA_PLANE");
-            return !(e && e[0] == '0');
-        }();
-        if (s_cudaPlane)
+        const char* e = std::getenv("MEZ_CUDA_PLANE");
+        if (!(e && e[0] == '0'))
         {
             auto plane = std::make_shared<SlsChanCuda>();
             if (plane->IsReady())
@@ -9860,10 +9859,28 @@ ThreeGppChannelModelWgpuMezzanine::FillAerialHostValues(uint64_t matrixKey) cons
     return linkPow;
 }
 
-void
-ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
+bool
+ThreeGppChannelModelWgpuMezzanine::AerialIndex(uint32_t sNodeId,
+                                               uint32_t uNodeId,
+                                               uint32_t& cell,
+                                               uint32_t& ut) const
 {
-    SLS_PHASE_SCOPE("Mez::RunAerialPipeline");
+    const auto cIt = m_aerialCellIdxByNode.find(sNodeId);
+    const auto uIt = m_aerialUtIdxByNode.find(uNodeId);
+    if (cIt == m_aerialCellIdxByNode.end() || uIt == m_aerialUtIdxByNode.end())
+    {
+        return false;
+    }
+    cell = cIt->second;
+    ut = uIt->second;
+    return true;
+}
+
+double
+ThreeGppChannelModelWgpuMezzanine::GenerateAerialLinks(RefreshWorkspace& ws,
+                                                       bool uncached,
+                                                       bool copyCir)
+{
     // The aerial adapter is stored type-erased so the header stays
     // CUDA-free; this is the only place that materialises the type.
     auto aerial = std::static_pointer_cast<SlsChanAerial>(m_aerialChannel);
@@ -9877,8 +9894,9 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
                     "MEZ_BACKEND=aerial needs the BS+UE reference antenna configs");
 
     // -- Lazy (re)configuration on topology change --------------------
-    const bool needConfigure = !aerial || !aerial->IsConfigured() || aerial->NCells() != ws.nSite ||
-                               aerial->NUts() != ws.nUt || aerial->NBsAnt() != ws.globalBsAnt ||
+    const bool needConfigure = !aerial || !aerial->IsConfigured() || uncached || m_aerialUncached ||
+                               aerial->NCells() != ws.nSite || aerial->NUts() != ws.nUt ||
+                               aerial->NBsAnt() != ws.globalBsAnt ||
                                aerial->NUeAnt() != ws.globalUeAnt;
     if (needConfigure)
     {
@@ -9921,7 +9939,7 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
             const char* e = std::getenv("MEZ_AERIAL_REDRAW");
             return e && e[0] == '1';
         }();
-        cfg.procedureA = !s_aerialRedraw;
+        cfg.procedureA = !s_aerialRedraw && !uncached;
         cfg.clusterDoppler = !RayDopplerPhaseOn();
         cfg.cells.resize(ws.nSite);
         for (uint32_t c = 0; c < ws.nSite; ++c)
@@ -10000,8 +10018,15 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
         NS_ABORT_MSG_IF(cfg.bsPanel.nAnt != ws.globalBsAnt || cfg.uePanel.nAnt != ws.globalUeAnt,
                         "MEZ_BACKEND=aerial: panel element counts disagree with the workspace");
 
-        aerial = std::make_shared<SlsChanAerial>();
-        NS_ABORT_MSG_IF(!aerial->Configure(cfg), "SlsChanAerial::Configure failed");
+        if (!uncached || !m_aerialUncached || !aerial || !aerial->CanServe(cfg))
+        {
+            // Release the previous generator first: a batch can fill the device
+            aerial.reset();
+            m_aerialChannel.reset();
+            aerial = std::make_shared<SlsChanAerial>();
+            NS_ABORT_MSG_IF(!aerial->Configure(cfg), "SlsChanAerial::Configure failed");
+        }
+        m_aerialUncached = uncached;
         // Freeze THIS refresh's (cid, uid) assignment as the Aerial index
         // space, keyed by stable node ids. Later refreshes re-sweep an
         // unordered map and may assign different cid/uid to the same nodes;
@@ -10020,31 +10045,19 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
     // -- ns-3 owns the LOS decision: force it per link ----------------
     // Setting the override also arms a full LOS/LSP/cluster regeneration,
     // so every refresh redraws the channel (stock UpdatePeriod semantics).
-    // Aerial-index lookup for the current refresh's links (see the maps'
-    // declaration: workspace cid/uid can reshuffle between refreshes).
-    auto aerialIdx = [&](const RuntimeLinkCtx& ctx, uint32_t& aCell, uint32_t& aUt) -> bool {
-        const auto cIt = m_aerialCellIdxByNode.find(ctx.sNodeId);
-        const auto uIt = m_aerialUtIdxByNode.find(ctx.uNodeId);
-        if (cIt == m_aerialCellIdxByNode.end() || uIt == m_aerialUtIdxByNode.end())
-        {
-            return false;
-        }
-        aCell = cIt->second;
-        aUt = uIt->second;
-        return true;
-    };
-
-    std::vector<uint8_t> losInd(static_cast<size_t>(ws.nSite) * ws.nUt,
+    // A batch can have fewer terminals than the generator, whose spare ones are not read.
+    const uint32_t nUt = aerial->NUts();
+    std::vector<uint8_t> losInd(static_cast<size_t>(ws.nSite) * nUt,
                                 0xFF /* SLS_LOS_OVERRIDE_NONE: model draws */);
     for (const auto& ctx : ws.runtimeLinks)
     {
         uint32_t aCell = 0;
         uint32_t aUt = 0;
-        if (!aerialIdx(ctx, aCell, aUt))
+        if (!AerialIndex(ctx.sNodeId, ctx.uNodeId, aCell, aUt))
         {
             continue;
         }
-        const size_t aLinkIdx = static_cast<size_t>(aCell) * ws.nUt + aUt;
+        const size_t aLinkIdx = static_cast<size_t>(aCell) * nUt + aUt;
         if (ctx.condition->GetLosCondition() == ChannelCondition::LOS)
         {
             losInd[aLinkIdx] = 1u;
@@ -10069,18 +10082,18 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
         {
             uint32_t aCell = 0;
             uint32_t aUt = 0;
-            if (aerialIdx(ctx, aCell, aUt))
+            if (AerialIndex(ctx.sNodeId, ctx.uNodeId, aCell, aUt))
             {
                 cellXy[2 * aCell] = ws.cells[ctx.cid].loc[0];
                 cellXy[2 * aCell + 1] = ws.cells[ctx.cid].loc[1];
             }
         }
-        linkSites.resize(static_cast<size_t>(ws.nSite) * ws.nUt * 2);
+        linkSites.resize(static_cast<size_t>(ws.nSite) * nUt * 2);
         for (uint32_t c = 0; c < ws.nSite; ++c)
         {
-            for (uint32_t u = 0; u < ws.nUt; ++u)
+            for (uint32_t u = 0; u < nUt; ++u)
             {
-                const size_t k = (static_cast<size_t>(c) * ws.nUt + u) * 2;
+                const size_t k = (static_cast<size_t>(c) * nUt + u) * 2;
                 linkSites[k] = cellXy[2 * c];
                 linkSites[k + 1] = cellXy[2 * c + 1];
             }
@@ -10089,9 +10102,9 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
         {
             uint32_t aCell = 0;
             uint32_t aUt = 0;
-            if (ctx.sLocPerLinkValid && aerialIdx(ctx, aCell, aUt))
+            if (ctx.sLocPerLinkValid && AerialIndex(ctx.sNodeId, ctx.uNodeId, aCell, aUt))
             {
-                const size_t k = (static_cast<size_t>(aCell) * ws.nUt + aUt) * 2;
+                const size_t k = (static_cast<size_t>(aCell) * nUt + aUt) * 2;
                 linkSites[k] = static_cast<float>(ctx.sLocPerLink.x);
                 linkSites[k + 1] = static_cast<float>(ctx.sLocPerLink.y);
             }
@@ -10100,6 +10113,38 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
     aerial->SetLinkSiteLocations(linkSites);
 
     // -- Generate on the GPU and pull the CIR host mirrors ------------
+    const auto tRun0 = std::chrono::steady_clock::now();
+    {
+        std::vector<float> utXyz(3 * static_cast<size_t>(nUt));
+        for (uint32_t k = 0; k < nUt; ++k)
+        {
+            const uint32_t u = k < ws.nUt ? k : 0;
+            utXyz[3 * k] = static_cast<float>(ws.uts[u].loc.x);
+            utXyz[3 * k + 1] = static_cast<float>(ws.uts[u].loc.y);
+            utXyz[3 * k + 2] = static_cast<float>(ws.uts[u].loc.z);
+        }
+        aerial->SetUtLocations(utXyz);
+    }
+    aerial->Run(Simulator::Now().GetSeconds(), copyCir);
+    const auto tRun1 = std::chrono::steady_clock::now();
+    // The CUDA data plane gathers channel-ring slots from these blocks.
+    if (m_cudaPlane)
+    {
+        std::vector<const void*> cir(aerial->NCells());
+        for (uint32_t c = 0; c < aerial->NCells(); ++c)
+        {
+            cir[c] = aerial->DeviceCir(c);
+        }
+        static_cast<SlsChanCuda*>(m_cudaPlane.get())
+            ->SetGeneratorCir(cir, aerial->NUeAnt(), aerial->NBsAnt(), aerial->MaxTaps());
+    }
+    return std::chrono::duration<double, std::milli>(tRun1 - tRun0).count();
+}
+
+void
+ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
+{
+    SLS_PHASE_SCOPE("Mez::RunAerialPipeline");
     static const bool s_ucTime = []() {
         const char* e = std::getenv("MEZ_UC_TIME");
         return e && e[0] == '1';
@@ -10113,30 +10158,9 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
         return e && e[0] == '1';
     }();
     const bool lazyValues = m_cudaPlane && !s_aerialDiagEager && m_lastAerialRegenTime.has_value();
-    const auto tRun0 = std::chrono::steady_clock::now();
-    {
-        std::vector<float> utXyz(3 * static_cast<size_t>(ws.nUt));
-        for (uint32_t u = 0; u < ws.nUt; ++u)
-        {
-            utXyz[3 * u] = static_cast<float>(ws.uts[u].loc.x);
-            utXyz[3 * u + 1] = static_cast<float>(ws.uts[u].loc.y);
-            utXyz[3 * u + 2] = static_cast<float>(ws.uts[u].loc.z);
-        }
-        aerial->SetUtLocations(utXyz);
-    }
-    aerial->Run(Simulator::Now().GetSeconds(), !lazyValues);
-    const auto tRun1 = std::chrono::steady_clock::now();
-    // The CUDA data plane gathers channel-ring slots from these blocks.
-    if (m_cudaPlane)
-    {
-        std::vector<const void*> cir(aerial->NCells());
-        for (uint32_t c = 0; c < aerial->NCells(); ++c)
-        {
-            cir[c] = aerial->DeviceCir(c);
-        }
-        static_cast<SlsChanCuda*>(m_cudaPlane.get())
-            ->SetGeneratorCir(cir, aerial->NUeAnt(), aerial->NBsAnt(), aerial->MaxTaps());
-    }
+    const double runMs = GenerateAerialLinks(ws, false, !lazyValues);
+    const auto tFill0 = std::chrono::steady_clock::now();
+    auto aerial = std::static_pointer_cast<SlsChanAerial>(m_aerialChannel);
     m_aerialLinkByPair.clear();
 
     // -- Fill the ns-3 caches (mirrors PopulateChannelMaps' full path,
@@ -10157,7 +10181,7 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
     {
         uint32_t aCell = 0;
         uint32_t aUt = 0;
-        if (!aerialIdx(ctx, aCell, aUt))
+        if (!AerialIndex(ctx.sNodeId, ctx.uNodeId, aCell, aUt))
         {
             // Node pair unknown to the Aerial config (e.g. a link that
             // appeared after configure) -- leave it to the CPU fallback.
@@ -10554,12 +10578,240 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
         const auto tEnd = std::chrono::steady_clock::now();
         std::fprintf(stderr,
                      "[MEZ_UC_TIME] aerial run %.1f ms fill %.1f ms (%u links)\n",
-                     std::chrono::duration<double, std::milli>(tRun1 - tRun0).count(),
-                     std::chrono::duration<double, std::milli>(tEnd - tRun1).count(),
+                     runMs,
+                     std::chrono::duration<double, std::milli>(tEnd - tFill0).count(),
                      filled);
     }
     NS_LOG_DEBUG("Aerial pipeline refreshed " << filled << "/" << ws.runtimeLinks.size()
                                               << " links");
+}
+#endif // NS3_CU3GPPCHAN
+
+#ifdef NS3_CU3GPPCHAN
+namespace
+{
+/// Taps per link the generator allocates
+constexpr uint32_t kAerialMaxTaps = 24;
+/// Largest CIR of an uncached batch, in bytes; the generator needs it on the device
+constexpr uint64_t kAerialBatchBytes = 1ULL << 30;
+
+/**
+ * SlsChanCuda::LinkPowerPerRb on the host, in double precision, for a machine whose CUDA
+ * data plane is off.
+ *
+ * @param aerial the generator after its run
+ * @param links the links
+ * @param maps element maps
+ * @param weights antenna weights
+ * @param delayFlat delays of the taps
+ * @param rbfRel relative frequencies of the resource blocks
+ * @return powers [link * rbfRel.size() + rb]
+ */
+std::vector<float>
+AerialLinkPowerOnHost(const SlsChanAerial& aerial,
+                      const std::vector<SlsChanCuda::PowerLink>& links,
+                      const std::vector<uint32_t>& maps,
+                      const std::vector<std::complex<float>>& weights,
+                      const std::vector<float>& delayFlat,
+                      const std::vector<float>& rbfRel)
+{
+    using Cd = std::complex<double>;
+    const size_t numRb = rbfRel.size();
+    // The generator orders the elements polarization first
+    auto element = [](uint32_t e, uint32_t rows, uint32_t cols, uint32_t pols) {
+        const uint32_t plane = rows * cols;
+        const uint32_t pol = (pols > 1 && e >= plane) ? 1 : 0;
+        return (e - pol * plane) * pols + pol;
+    };
+    std::vector<float> power(links.size() * numRb, 0.0F);
+    for (size_t k = 0; k < links.size(); ++k)
+    {
+        const auto& l = links[k];
+        const std::complex<float>* cir = aerial.Cir(l.cell, l.ut);
+        const uint32_t* uMap = maps.data() + l.mapOff;
+        const uint32_t* sMap = uMap + size_t(l.uPorts) * l.uPe;
+        std::vector<Cd> lt(l.nTaps);
+        for (uint32_t port = 0; port < l.uPorts * l.sPorts; ++port)
+        {
+            const uint32_t up = port % l.uPorts;
+            const uint32_t sp = port / l.uPorts;
+            std::fill(lt.begin(), lt.end(), Cd{});
+            for (uint32_t i = 0; i < l.uPe; ++i)
+            {
+                const uint32_t ua = element(uMap[up * l.uPe + i], l.uRows, l.uCols, l.uPols);
+                for (uint32_t j = 0; j < l.sPe; ++j)
+                {
+                    const uint32_t sa = element(sMap[sp * l.sPe + j], l.sRows, l.sCols, l.sPols);
+                    const Cd w = Cd(weights[l.wOff + i]) * Cd(weights[l.wOff + l.uPe + j]);
+                    const auto* h = cir + (size_t(ua) * aerial.NBsAnt() + sa) * aerial.MaxTaps();
+                    for (uint32_t tap = 0; tap < l.nTaps; ++tap)
+                    {
+                        lt[tap] += w * Cd(h[tap]);
+                    }
+                }
+            }
+            for (size_t rb = 0; rb < numRb; ++rb)
+            {
+                Cd h{};
+                for (uint32_t tap = 0; tap < l.nTaps; ++tap)
+                {
+                    const float* d = &delayFlat[2 * (l.delayOff + tap)];
+                    h += lt[tap] * std::polar(1.0, -2 * M_PI * (d[0] + double(rbfRel[rb]) * d[1]));
+                }
+                power[k * numRb + rb] += static_cast<float>(std::norm(h));
+            }
+        }
+    }
+    return power;
+}
+} // namespace
+
+std::vector<float>
+ThreeGppChannelModelWgpuMezzanine::RunAerialUncachedBatch(RefreshWorkspace& ws,
+                                                          size_t nLinks,
+                                                          uint32_t numRb)
+{
+    SLS_PHASE_SCOPE("Mez::RunAerialUncachedBatch");
+    static const bool s_ucTime = []() {
+        const char* e = std::getenv("MEZ_UC_TIME");
+        return e && e[0] == '1';
+    }();
+    auto* cuda = static_cast<SlsChanCuda*>(m_cudaPlane.get());
+    // The next refresh of the live links configures the generator again
+    m_lastAerialRegenTime.reset();
+    const auto tGen0 = std::chrono::steady_clock::now();
+    const double runMs = GenerateAerialLinks(ws, true, false);
+    const auto tEval0 = std::chrono::steady_clock::now();
+    auto aerial = std::static_pointer_cast<SlsChanAerial>(m_aerialChannel);
+
+    // Element maps, one per antenna layout: the ns-3 elements of every port
+    using Layout = std::array<uint32_t, 10>;
+    std::map<Layout, uint32_t> mapOffByLayout;
+    std::vector<uint32_t> maps;
+    std::vector<std::complex<float>> weights;
+    std::vector<float> delayFlat;
+    std::vector<SlsChanCuda::PowerLink> power;
+    std::vector<size_t> inputIdx;
+    std::vector<float> rbfRel(numRb);
+    for (uint32_t rb = 0; rb < numRb; ++rb)
+    {
+        rbfRel[rb] = static_cast<float>(m_batchRbFreqsD[rb] - m_batchRbFreqsD[0]);
+    }
+    auto layoutOf = [](const PhasedArrayModel& ant) {
+        return std::array<uint32_t, 5>{ant.GetNumRows(),
+                                       ant.GetNumColumns(),
+                                       ant.GetNumHorizontalPorts(),
+                                       ant.GetNumVerticalPorts(),
+                                       ant.IsDualPol()};
+    };
+    const auto& bs = ws.antCfgs[0];
+    const auto& ue = ws.antCfgs[1];
+    for (const auto& ctx : ws.runtimeLinks)
+    {
+        SlsChanCuda::PowerLink l;
+        if (!AerialIndex(ctx.sNodeId, ctx.uNodeId, l.cell, l.ut))
+        {
+            continue;
+        }
+        l.nTaps = aerial->Ntaps(l.cell, l.ut);
+        if (l.nTaps == 0)
+        {
+            continue;
+        }
+        l.uRows = ue.antSize[2];
+        l.uCols = ue.antSize[3];
+        l.uPols = ue.antSize[4];
+        l.sRows = bs.antSize[2];
+        l.sCols = bs.antSize[3];
+        l.sPols = bs.antSize[4];
+        l.uPorts = ctx.uAnt->GetNumPorts();
+        l.sPorts = ctx.sAnt->GetNumPorts();
+        l.uPe = ctx.uAnt->GetNumElemsPerPort();
+        l.sPe = ctx.sAnt->GetNumElemsPerPort();
+
+        Layout layout;
+        const auto uLayout = layoutOf(*ctx.uAnt);
+        const auto sLayout = layoutOf(*ctx.sAnt);
+        std::copy(sLayout.begin(),
+                  sLayout.end(),
+                  std::copy(uLayout.begin(), uLayout.end(), layout.begin()));
+        const auto [mapIt, isNew] = mapOffByLayout.try_emplace(layout, uint32_t(maps.size()));
+        if (isNew)
+        {
+            for (const auto& [ant, ports, pe] : {std::make_tuple(ctx.uAnt, l.uPorts, l.uPe),
+                                                 std::make_tuple(ctx.sAnt, l.sPorts, l.sPe)})
+            {
+                for (uint32_t p = 0; p < ports; ++p)
+                {
+                    for (uint32_t e = 0; e < pe; ++e)
+                    {
+                        maps.push_back(ant->ArrayIndexFromPortIndex(p, e));
+                    }
+                }
+            }
+        }
+        l.mapOff = mapIt->second;
+
+        // The weights of a port are at the offsets of its elements from its first one
+        l.wOff = uint32_t(weights.size());
+        const auto& uW =
+            ctx.uBeamVec.GetSize() ? ctx.uBeamVec : ctx.uAnt->GetBeamformingVectorRef();
+        const auto& sW =
+            ctx.sBeamVec.GetSize() ? ctx.sBeamVec : ctx.sAnt->GetBeamformingVectorRef();
+        const uint32_t* uMap = maps.data() + l.mapOff;
+        const uint32_t* sMap = uMap + size_t(l.uPorts) * l.uPe;
+        for (uint32_t e = 0; e < l.uPe; ++e)
+        {
+            weights.emplace_back(uW[uMap[e] - uMap[0]]);
+        }
+        for (uint32_t e = 0; e < l.sPe; ++e)
+        {
+            weights.emplace_back(sW[sMap[e] - sMap[0]]);
+        }
+
+        // Only the delay differences between the taps change the power
+        l.delayOff = uint32_t(delayFlat.size() / 2);
+        const std::vector<SlsChanAerial::TapPath> paths = aerial->TapPaths(l.cell, l.ut);
+        const uint16_t* tapIdx = aerial->TapIdx(l.cell, l.ut);
+        for (uint32_t t = 0; t < l.nTaps; ++t)
+        {
+            const double d = paths.empty() ? (tapIdx[t] - tapIdx[0]) / aerial->SampleRateHz()
+                                           : paths[t].delaySec - paths[0].delaySec;
+            const double cycles = m_batchRbFreqsD[0] * d;
+            delayFlat.push_back(static_cast<float>(cycles - std::floor(cycles)));
+            delayFlat.push_back(static_cast<float>(d));
+        }
+        power.push_back(l);
+        inputIdx.push_back(ctx.inputIdx);
+    }
+
+    std::vector<float> perLink;
+    if (cuda)
+    {
+        perLink = cuda->LinkPowerPerRb(power, maps, weights, delayFlat, rbfRel);
+        NS_ABORT_MSG_IF(perLink.empty(), "the CUDA data plane did not evaluate the batch");
+    }
+    else
+    {
+        perLink = AerialLinkPowerOnHost(*aerial, power, maps, weights, delayFlat, rbfRel);
+    }
+    std::vector<float> result(nLinks * numRb, 0.0F);
+    for (size_t k = 0; k < power.size(); ++k)
+    {
+        std::copy_n(perLink.begin() + k * numRb, numRb, result.begin() + inputIdx[k] * numRb);
+    }
+    if (s_ucTime)
+    {
+        const auto tEnd = std::chrono::steady_clock::now();
+        std::fprintf(stderr,
+                     "[MEZ_UC_TIME] aerial batch: configure %.1f ms run %.1f ms evaluate %.1f ms "
+                     "(%zu links)\n",
+                     std::chrono::duration<double, std::milli>(tEval0 - tGen0).count() - runMs,
+                     runMs,
+                     std::chrono::duration<double, std::milli>(tEnd - tEval0).count(),
+                     power.size());
+    }
+    return result;
 }
 #endif // NS3_CU3GPPCHAN
 
@@ -10598,6 +10850,57 @@ ThreeGppChannelModelWgpuMezzanine::RunUncachedGpuBatch(const std::vector<LinkDes
     }
     const uint32_t numRb = static_cast<uint32_t>(m_batchRbFreqs.size());
 
+#ifdef NS3_CU3GPPCHAN
+    // The generator holds the element channel of the whole batch on the device, so a
+    // batch over the budget runs in parts, cut where the terminal changes: the links of
+    // one terminal belong to one draw.
+    if (m_useAerialBackend)
+    {
+        const uint64_t linkBytes = links[0].sAnt->GetNumElems() * links[0].uAnt->GetNumElems() *
+                                   uint64_t(kAerialMaxTaps) * sizeof(std::complex<float>);
+        const size_t maxLinks = std::max<uint64_t>(1, kAerialBatchBytes / linkBytes);
+        if (links.size() > maxLinks)
+        {
+            std::vector<float> result;
+            size_t first = 0;
+            while (first < links.size())
+            {
+                size_t end = std::min(first + maxLinks, links.size());
+                while (end < links.size() && end > first && links[end].uMob == links[end - 1].uMob)
+                {
+                    --end;
+                }
+                if (end == first)
+                {
+                    end = first + 1;
+                    while (end < links.size() && links[end].uMob == links[first].uMob)
+                    {
+                        ++end;
+                    }
+                }
+                if (first == 0 && end == links.size())
+                {
+                    break; // one terminal: nothing to cut
+                }
+                const std::vector<LinkDescriptor> part(links.begin() + first, links.begin() + end);
+                const std::vector<float> power =
+                    RunUncachedGpuBatch(part, txPsd, numRbOut, txPort0Only);
+                if (power.empty())
+                {
+                    numRbOut = 0;
+                    return {};
+                }
+                result.insert(result.end(), power.begin(), power.end());
+                first = end;
+            }
+            if (!result.empty())
+            {
+                return result;
+            }
+        }
+    }
+#endif
+
     // Fresh caches: every call supplies unique antenna/node pairs, so without
     // this the base maps would grow without bound and stale entries could
     // shadow this batch's results.
@@ -10630,83 +10933,11 @@ ThreeGppChannelModelWgpuMezzanine::RunUncachedGpuBatch(const std::vector<LinkDes
 #ifdef NS3_CU3GPPCHAN
     if (m_useAerialBackend)
     {
-        // cu3gppchan draws this batch's links; the per-RB power is then the
-        // spectrum stage of the CPU model on the CIR taps (see CalcLongTerm and
-        // GenSpectrumChannelMatrix), with the zero Doppler of static terminals.
         NS_ABORT_MSG_IF(m_forceBeamVariants != 0 || txPort0Only,
                         "MEZ_BACKEND=aerial supports the plain uncached batch only");
-        // The batch terminals differ from those of the previous batch even when
-        // their number does not, so the generator is configured again.
-        m_aerialChannel.reset();
-        m_lastAerialRegenTime.reset();
-        RunAerialPipeline(ws);
-        std::vector<float> result(links.size() * numRb, 0.0F);
-        for (const auto& ctx : ws.runtimeLinks)
-        {
-            const auto matIt = m_channelMatrixMap.find(ctx.matrixKey);
-            const auto parIt = m_channelParamsMap.find(ctx.paramsKey);
-            if (matIt == m_channelMatrixMap.end() || parIt == m_channelParamsMap.end())
-            {
-                continue;
-            }
-            if (m_matValuesFilled[ctx.matrixKey] != matIt->second->m_generatedTime)
-            {
-                FillAerialHostValues(ctx.matrixKey);
-            }
-            const auto& h = matIt->second->m_channel;
-            const auto& delays = parIt->second->m_delay;
-            const PhasedArrayModel::ComplexVector& sW =
-                ctx.sBeamVec.GetSize() ? ctx.sBeamVec : ctx.sAnt->GetBeamformingVectorRef();
-            const PhasedArrayModel::ComplexVector& uW =
-                ctx.uBeamVec.GetSize() ? ctx.uBeamVec : ctx.uAnt->GetBeamformingVectorRef();
-            const uint32_t sPorts = ctx.sAnt->GetNumPorts();
-            const uint32_t uPorts = ctx.uAnt->GetNumPorts();
-            const size_t sPe = ctx.sAnt->GetNumElemsPerPort();
-            const size_t uPe = ctx.uAnt->GetNumElemsPerPort();
-            const size_t nTaps = std::min<size_t>(h.GetNumPages(), delays.size());
-            float* out = result.data() + ctx.inputIdx * numRb;
-            for (uint32_t sp = 0; sp < sPorts; ++sp)
-            {
-                const uint16_t s0 = ctx.sAnt->ArrayIndexFromPortIndex(sp, 0);
-                for (uint32_t up = 0; up < uPorts; ++up)
-                {
-                    const uint16_t u0 = ctx.uAnt->ArrayIndexFromPortIndex(up, 0);
-                    // Long term of each tap: uW^T * H * sW over the port's elements,
-                    // with the weights at the element offsets within the port
-                    std::vector<std::complex<double>> lt(nTaps);
-                    for (size_t t = 0; t < nTaps; ++t)
-                    {
-                        std::complex<double> acc{0.0, 0.0};
-                        for (size_t i = 0; i < sPe; ++i)
-                        {
-                            const uint16_t sIdx = ctx.sAnt->ArrayIndexFromPortIndex(sp, i);
-                            std::complex<double> rx{0.0, 0.0};
-                            for (size_t j = 0; j < uPe; ++j)
-                            {
-                                const uint16_t uIdx = ctx.uAnt->ArrayIndexFromPortIndex(up, j);
-                                rx += uW[uIdx - u0] * h(uIdx, sIdx, t);
-                            }
-                            acc += sW[sIdx - s0] * rx;
-                        }
-                        lt[t] = acc;
-                    }
-                    for (uint32_t rb = 0; rb < numRb; ++rb)
-                    {
-                        std::complex<double> hRb{0.0, 0.0};
-                        for (size_t t = 0; t < nTaps; ++t)
-                        {
-                            hRb += lt[t] *
-                                   std::polar(1.0, -2 * M_PI * m_batchRbFreqsD[rb] * delays[t]);
-                        }
-                        out[rb] += static_cast<float>(std::norm(hRb));
-                    }
-                }
-            }
-        }
+        std::vector<float> result = RunAerialUncachedBatch(ws, links.size(), numRb);
         m_batchM = savedBatchM;
         ClearChannelCaches();
-        m_aerialChannel.reset();
-        m_lastAerialRegenTime.reset();
         numRbOut = numRb;
         return result;
     }

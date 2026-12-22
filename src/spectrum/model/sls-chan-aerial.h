@@ -46,6 +46,7 @@ class SlsChanAerial
         uint32_t antSize[5]{};     ///< Mg, Ng, M(rows), N(cols), P
         float antSpacing[4]{};     ///< dgh, dgv, dh, dv (wavelengths)
         float antPolarAngles[2]{}; ///< polarization roll angles (deg)
+        bool operator==(const PanelCfg&) const = default;
     };
 
     struct CellCfg
@@ -53,6 +54,7 @@ class SlsChanAerial
         float pos[3]{};    ///< site position (m)
         float thetaDeg{0}; ///< downtilt (Aerial orientation theta), degrees
         float phiDeg{0};   ///< bearing  (Aerial orientation phi), degrees
+        bool operator==(const CellCfg&) const = default;
     };
 
     struct UtCfg
@@ -70,6 +72,7 @@ class SlsChanAerial
         /// phasing against the ns-3 beamforming vectors.
         float zenithDeg{90.f};
         float bearingDeg{0.f};
+        bool operator==(const UtCfg&) const = default;
     };
 
     struct Config
@@ -110,6 +113,7 @@ class SlsChanAerial
         std::vector<UtCfg> uts;
         PanelCfg bsPanel;
         PanelCfg uePanel;
+        bool operator==(const Config&) const = default;
     };
 
     SlsChanAerial();
@@ -122,6 +126,15 @@ class SlsChanAerial
     /// Returns false (and leaves the object unconfigured) on failure.
     bool Configure(const Config& cfg);
     bool IsConfigured() const;
+
+    /**
+     * Whether this generator can draw the links of a configuration by moving its UTs:
+     * the two differ in the UT positions only, and it has at least as many UTs.
+     *
+     * @param cfg the configuration
+     * @return true if Configure() is not needed
+     */
+    bool CanServe(const Config& cfg) const;
 
     uint32_t NCells() const;
     uint32_t NUts() const;
