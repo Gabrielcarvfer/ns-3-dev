@@ -619,10 +619,12 @@ ThreeGppSpectrumPropagationLossModel::CalcBeamformingGain(
         static thread_local std::vector<double> dopplerPhase;
         {
             SLS_PHASE_SCOPE("PRX::CBG::DopplerLoop");
+            // The rates combine the speed of each end of the matrix with its
+            // angles, and in a reverse evaluation the transmitter is its u end.
             AdvanceClusterDoppler(channelMatrix,
                                   channelParams,
-                                  sSpeed,
-                                  uSpeed,
+                                  isReverse ? uSpeed : sSpeed,
+                                  isReverse ? sSpeed : uSpeed,
                                   doppler,
                                   &dopplerPhase);
         } // PRX::CBG::DopplerLoop

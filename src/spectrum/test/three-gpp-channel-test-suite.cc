@@ -3233,6 +3233,108 @@ class DecliningChannelModel : public ThreeGppChannelModel
 /**
  * @ingroup spectrum-tests
  *
+ * The Doppler phase of a link is accumulated by the evaluations of both of its
+ * directions, so the rate of a cluster must not depend on the direction: a
+ * downlink reception has the same power whether or not an uplink one preceded
+ * it.
+ */
+class ThreeGppReverseDopplerTest : public TestCase
+{
+  public:
+    ThreeGppReverseDopplerTest();
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Evaluate a link downlink at the start and after 10 ms.
+     *
+     * @param uplinkBetween whether to evaluate the uplink in between
+     * @return the PSD of the last downlink reception
+     */
+    Ptr<const SpectrumValue> Evaluate(bool uplinkBetween) const;
+};
+
+ThreeGppReverseDopplerTest::ThreeGppReverseDopplerTest()
+    : TestCase("Check that uplink evaluations keep the Doppler phase of the downlink")
+{
+}
+
+Ptr<const SpectrumValue>
+ThreeGppReverseDopplerTest::Evaluate(bool uplinkBetween) const
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    auto channel = CreateObject<ThreeGppChannelModel>();
+    channel->SetAttribute("Frequency", DoubleValue(3.5e9));
+    channel->SetAttribute("Scenario", StringValue("UMa"));
+    channel->SetAttribute("ChannelConditionModel",
+                          PointerValue(CreateObject<NeverLosChannelConditionModel>()));
+    channel->AssignStreams(1);
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channel);
+
+    auto makeEnd = [](const Vector& pos, const Vector& speed) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantVelocityMobilityModel>();
+        mob->SetPosition(pos);
+        mob->SetVelocity(speed);
+        node->AggregateObject(mob);
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(1),
+                                                                  "NumColumns",
+                                                                  UintegerValue(2));
+        ant->SetBeamformingVector(
+            PhasedArrayModel::ComplexVector(std::vector<std::complex<double>>{1.0, 0.0}));
+        return std::make_pair(Ptr<MobilityModel>(mob), Ptr<PhasedArrayModel>(ant));
+    };
+    const auto site = makeEnd(Vector(0.0, 0.0, 25.0), Vector());
+    const auto terminal = makeEnd(Vector(120.0, 60.0, 1.5), Vector(-10.0, 25.0, 0.0));
+
+    SpectrumValue5MhzFactory sf;
+    auto txPsd = sf.CreateTxPowerSpectralDensity(0.1, 1);
+    auto evaluate = [&](const auto& tx, const auto& rx) {
+        auto params = Create<SpectrumSignalParameters>();
+        params->psd = txPsd->Copy();
+        return spectrumLoss
+            ->CalcRxPowerSpectralDensity(params,
+                                         tx.first,
+                                         rx.first,
+                                         tx.second,
+                                         rx.second,
+                                         tx.second->GetBeamformingVector(),
+                                         rx.second->GetBeamformingVector())
+            ->psd;
+    };
+    Ptr<const SpectrumValue> last;
+    evaluate(site, terminal);
+    if (uplinkBetween)
+    {
+        Simulator::Schedule(MilliSeconds(5), [&]() { evaluate(terminal, site); });
+    }
+    Simulator::Schedule(MilliSeconds(10), [&]() { last = evaluate(site, terminal); });
+    Simulator::Run();
+    Simulator::Destroy();
+    return last;
+}
+
+void
+ThreeGppReverseDopplerTest::DoRun()
+{
+    const auto downlinkOnly = Evaluate(false);
+    const auto bothDirections = Evaluate(true);
+    for (uint32_t rb = 0; rb < downlinkOnly->GetValuesN(); ++rb)
+    {
+        NS_TEST_EXPECT_MSG_EQ_TOL((*bothDirections)[rb],
+                                  (*downlinkOnly)[rb],
+                                  1e-6 * (*downlinkOnly)[rb],
+                                  "an uplink evaluation changed the downlink at RB " << rb);
+    }
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * Inside the channel's own delivery, a model that cannot defer the spectrum
  * matrix must get the same PSD as outside it, without the host first reducing
  * the PSD that only a deferred evaluation uses.
@@ -13036,6 +13138,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
 {
     AddTestCase(new ThreeGppDopplerContinuityTest(false), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppDopplerContinuityTest(true), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppReverseDopplerTest(), TestCase::Duration::QUICK);
     // First: the port-to-element contract every ported evaluation, on the CPU
     // or on a device, is checked against further down.
     AddTestCase(new ThreeGppCalcLongTermPortOffsetTest(), TestCase::Duration::QUICK);

@@ -125,8 +125,8 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
      *
      * @param channelMatrix the channel matrix being evaluated
      * @param channelParams the channel parameters of the link
-     * @param sSpeed velocity of the transmitter
-     * @param uSpeed velocity of the receiver
+     * @param sSpeed velocity of the transmitting end of the channel matrix
+     * @param uSpeed velocity of the receiving end of the channel matrix
      * @param doppler receives the per-cluster Doppler phasors
      * @param rate if not null, receives the Doppler rate of every cluster in rad/s
      */
@@ -143,8 +143,8 @@ class ThreeGppSpectrumPropagationLossModel : public PhasedArraySpectrumPropagati
      *
      * @param channelMatrix the channel matrix being evaluated
      * @param channelParams the channel parameters of the link
-     * @param sSpeed velocity of the transmitter
-     * @param uSpeed velocity of the receiver
+     * @param sSpeed velocity of the transmitting end of the channel matrix
+     * @param uSpeed velocity of the receiving end of the channel matrix
      * @return the per-cluster Doppler phasors
      */
     PhasedArrayModel::ComplexVector ComputeClusterDoppler(
