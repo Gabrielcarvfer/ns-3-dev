@@ -9922,6 +9922,7 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
             return e && e[0] == '1';
         }();
         cfg.procedureA = !s_aerialRedraw;
+        cfg.clusterDoppler = !RayDopplerPhaseOn();
         cfg.cells.resize(ws.nSite);
         for (uint32_t c = 0; c < ws.nSite; ++c)
         {
@@ -10232,21 +10233,43 @@ ThreeGppChannelModelWgpuMezzanine::RunAerialPipeline(RefreshWorkspace& ws)
             params->m_angle[a].assign(nTaps, 0.0);
         }
         const uint32_t nRay = std::max<uint32_t>(ang.nRayPerCluster, 1u);
+        const std::vector<SlsChanAerial::TapPath> tapPath = aerial->TapPaths(aCell, aUt);
+        double firstDelay = 0.0;
+        if (!tapPath.empty())
+        {
+            firstDelay =
+                std::min_element(tapPath.begin(), tapPath.end(), [](const auto& a, const auto& b) {
+                    return a.delaySec < b.delaySec;
+                })->delaySec;
+        }
         for (uint16_t t = 0; t < nTaps; ++t)
         {
             // Rebase to the first tap: cu3gppchan tap indices carry the absolute
             // propagation delay, while ns-3 cluster delays are relative to the
             // first cluster (the CPU model's convention; PRX consumers expect
-            // ~O(100 ns) values, not ~us absolute delays).
-            params->m_delay[t] = static_cast<double>(tapIdx[t] - tapIdx[0]) / sampleRate;
+            // ~O(100 ns) values, not ~us absolute delays). The delay is that of the
+            // strongest path, not of the grid sample, which would move by a whole
+            // step when a drifting cluster crosses it.
+            params->m_delay[t] = tapPath.empty()
+                                     ? static_cast<double>(tapIdx[t] - tapIdx[0]) / sampleRate
+                                     : tapPath[t].delaySec - firstDelay;
             // The angles only feed the per-cluster Doppler term of the PRX and the
-            // beam sweep. The CIR already carries the per-ray Doppler phase, and a
-            // tap is not a cluster, so zenith angles of 0 zero that term for the
-            // horizontally moving UEs and static BSs rather than rotating the taps
-            // a second time.
-            params->m_angle[ZOA_INDEX][t] = 0.0;
-            params->m_angle[ZOD_INDEX][t] = 0.0;
+            // beam sweep: between two refreshes a tap rotates at the rate of the
+            // cluster that carries most of its power.
+            const uint16_t n = tapPath.empty() ? 0 : tapPath[t].cluster;
+            if (n < ang.nCluster)
+            {
+                params->m_angle[AOA_INDEX][t] = ang.aoaDeg[n];
+                params->m_angle[AOD_INDEX][t] = ang.aodDeg[n];
+                params->m_angle[ZOA_INDEX][t] = ang.zoaDeg[n];
+                params->m_angle[ZOD_INDEX][t] = ang.zodDeg[n];
+            }
         }
+        // The CIR carries the Doppler phase up to this refresh, so the
+        // phase of the PRX restarts here.
+        params->m_dopplerPhase.assign(nTaps, 0.0);
+        params->m_dopplerRate.clear();
+        params->m_dopplerPhaseTime = now;
 
         params->m_rayAoaRadian.assign(nTaps, DoubleVector(nRay, 0.0));
         params->m_rayAodRadian.assign(nTaps, DoubleVector(nRay, 0.0));

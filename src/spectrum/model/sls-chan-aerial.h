@@ -101,6 +101,11 @@ class SlsChanAerial
         /// and positions (SetUtLocations) and the Doppler phases stay continuous.
         /// Ignored when continuousFading or frozenFading is set.
         bool procedureA{false};
+        /// Rotate all rays of a cluster at the Doppler rate of the cluster center, as the
+        /// ns-3 channel model does, so that a caller can continue the phases of the taps
+        /// between two runs; otherwise every ray rotates at its own rate. Each cluster or
+        /// sub-cluster then has a tap of its own instead of sharing those of the delay grid.
+        bool clusterDoppler{false};
         std::vector<CellCfg> cells;
         std::vector<UtCfg> uts;
         PanelCfg bsPanel;
@@ -197,6 +202,25 @@ class SlsChanAerial
     };
 
     TapAngles Clusters(uint32_t cell, uint32_t ut) const;
+
+    /// The path that carries most of the power of a CIR tap
+    struct TapPath
+    {
+        uint16_t cluster{0}; ///< cluster of the path
+        double delaySec{0};  ///< delay of the path before the rounding to the tap grid, seconds
+    };
+
+    /**
+     * The strongest path of each CIR tap. The generator spreads each of the two strongest
+     * clusters over the sub-cluster delays of TR 38.901 Table 7.5-5 and, unless
+     * Config::clusterDoppler is set, adds the paths that fall on one sample of the delay
+     * grid.
+     *
+     * @param cell the cell index
+     * @param ut the UT index
+     * @return one path per tap, in the order of TapIdx(); empty before Run()
+     */
+    std::vector<TapPath> TapPaths(uint32_t cell, uint32_t ut) const;
 
   private:
     struct Impl;

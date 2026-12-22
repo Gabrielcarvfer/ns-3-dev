@@ -97,6 +97,28 @@ struct AerialModelDeleter
     }
 };
 
+/**
+ * Select per-cluster or per-ray Doppler, for a generator that offers the choice (the one
+ * ns-3 fetches does).
+ * @param cfg the system-level configuration
+ * @param on whether the rays rotate at the rate of their cluster
+ * @return whether the generator uses per-cluster Doppler, with one tap per path
+ */
+template <typename Cfg>
+bool
+SetClusterDoppler(Cfg& cfg, bool on)
+{
+    if constexpr (requires { cfg.enable_cluster_doppler; })
+    {
+        cfg.enable_cluster_doppler = on ? 1 : 0;
+        return on;
+    }
+    else
+    {
+        return false;
+    }
+}
+
 } // namespace
 
 struct SlsChanAerial::Impl
@@ -118,6 +140,7 @@ struct SlsChanAerial::Impl
     uint32_t nUeAnt{0};
     uint32_t maxTaps{N_MAX_TAPS};
     double sampleRateHz{0.0};
+    bool tapPerPath{false}; ///< every path has a tap of its own, in cluster order
 
     // All-links active sets (identity), passed to every run().
     std::vector<uint16_t> activeCells;
@@ -273,6 +296,7 @@ SlsChanAerial::Configure(const Config& cfg)
     im.sysCfg.enable_per_tti_lsp =
         (cfg.continuousFading || cfg.frozenFading || im.procedureA) ? 0 : 2;
     im.sysCfg.enable_procedure_a = im.procedureA ? 1 : 0;
+    im.tapPerPath = SetClusterDoppler(im.sysCfg, cfg.clusterDoppler);
     im.sysCfg.disable_small_scale_fading = 0;
     // ns-3's propagation-loss models own pathloss + shadowing; the CIR
     // must be pure unit-power fast fading.
@@ -636,6 +660,92 @@ SlsChanAerial::Clusters(uint32_t cell, uint32_t ut) const
     out.powers = c.powers;
     out.xpr = c.xpr;
     return out;
+}
+
+std::vector<SlsChanAerial::TapPath>
+SlsChanAerial::TapPaths(uint32_t cell, uint32_t ut) const
+{
+    const Impl& im = *m_impl;
+    const ClusterParams* cp = im.model ? GetClusterParamsHost(im.model.get()) : nullptr;
+    const LinkParams* lp = im.model ? GetLinkParamsHost(im.model.get()) : nullptr;
+    if (!cp || !lp)
+    {
+        return {};
+    }
+    const size_t linkIdx = static_cast<size_t>(cell) * im.nUts + ut;
+    const ClusterParams& c = cp[linkIdx];
+    const LinkParams& l = lp[linkIdx];
+    const bool o2i = im.utCfg[ut].outdoor_ind == 0;
+    const bool los = l.losInd && !o2i;
+
+    // Cluster delay spread c_DS of TR 38.901 Table 7.5-6, in ns; RMa has no sub-clusters
+    double cDs = 0.0;
+    if (im.sysCfg.scenario == Scenario::UMa)
+    {
+        cDs = o2i ? 11.0
+                  : std::max(0.25, 6.5622 - 3.4084 * std::log10(im.simCfg.center_freq_hz / 1e9));
+    }
+    else if (im.sysCfg.scenario == Scenario::UMi)
+    {
+        cDs = los ? 5.0 : 11.0;
+    }
+
+    const uint16_t nTaps = Ntaps(cell, ut);
+    const uint16_t* tapIdx = TapIdx(cell, ut);
+    std::vector<TapPath> strongest(nTaps);
+    for (uint16_t t = 0; t < nTaps; ++t)
+    {
+        strongest[t].delaySec = tapIdx[t] / im.sampleRateHz;
+    }
+    std::vector<double> strongestPower(nTaps, 0.0);
+    const double offsetSec = im.sysCfg.enable_propagation_delay ? l.d3d / 3.0e8 + l.delta_tau : 0.0;
+    const double kLinear = los ? std::pow(10.0, l.K / 10.0) : 0.0;
+    uint16_t nPaths = 0;
+    auto addPath = [&](uint16_t cluster, double delayNs, double power) {
+        const double delaySec = delayNs * 1e-9 + offsetSec;
+        if (im.tapPerPath)
+        {
+            if (nPaths < nTaps)
+            {
+                strongest[nPaths++] = {cluster, delaySec};
+            }
+            return;
+        }
+        const double idx = delaySec * im.sampleRateHz;
+        // The generator rounds in single precision, so take the nearest tap
+        uint16_t nearest = 0;
+        for (uint16_t t = 1; t < nTaps; ++t)
+        {
+            if (std::abs(tapIdx[t] - idx) < std::abs(tapIdx[nearest] - idx))
+            {
+                nearest = t;
+            }
+        }
+        if (nTaps > 0 && power > strongestPower[nearest])
+        {
+            strongestPower[nearest] = power;
+            strongest[nearest] = {cluster, delaySec};
+        }
+    };
+    if (los && !im.tapPerPath)
+    {
+        addPath(0, c.delays[0], kLinear / (kLinear + 1.0));
+    }
+    for (uint16_t n = 0; n < c.nCluster; ++n)
+    {
+        const double power = c.powers[n] / (kLinear + 1.0);
+        if (n == c.strongest2clustersIdx[0] || n == c.strongest2clustersIdx[1])
+        {
+            addPath(n, c.delays[n], power * 10.0 / 20.0);
+            addPath(n, c.delays[n] + 1.28 * cDs, power * 6.0 / 20.0);
+            addPath(n, c.delays[n] + 2.56 * cDs, power * 4.0 / 20.0);
+        }
+        else
+        {
+            addPath(n, c.delays[n], power);
+        }
+    }
+    return strongest;
 }
 
 } // namespace ns3

@@ -12237,6 +12237,232 @@ ThreeGppCudaKFactorTest::DoRun()
 /**
  * @ingroup spectrum-tests
  *
+ * Every tap of the CUDA generator is one cluster or sub-cluster, and rotates
+ * between two channel refreshes at the Doppler rate of its cluster, so that a link
+ * evaluated just before a refresh resembles the channel that the refresh
+ * generates. A channel held for the whole update period jumps at every refresh.
+ */
+class ThreeGppCudaDopplerBetweenRefreshesTest : public TestCase
+{
+  public:
+    ThreeGppCudaDopplerBetweenRefreshesTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppCudaDopplerBetweenRefreshesTest::ThreeGppCudaDopplerBetweenRefreshesTest()
+    : TestCase("Check that CUDA links evolve between channel refreshes")
+{
+}
+
+void
+ThreeGppCudaDopplerBetweenRefreshesTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    const char* previous = std::getenv("MEZ_BACKEND");
+    const std::string saved = previous ? previous : "";
+    setenv("MEZ_BACKEND", "aerial", 1);
+    auto channel = CreateObject<ThreeGppChannelModelWgpuMezzanine>();
+    if (previous)
+    {
+        setenv("MEZ_BACKEND", saved.c_str(), 1);
+    }
+    else
+    {
+        unsetenv("MEZ_BACKEND");
+    }
+
+    const double frequency = 3.5e9;
+    const Time period = MilliSeconds(4);
+    auto spectrumLoss = CreateObject<ThreeGppSpectrumPropagationLossModel>();
+    spectrumLoss->SetChannelModel(channel);
+    spectrumLoss->SetChannelModelAttribute("Frequency", DoubleValue(frequency));
+    spectrumLoss->SetChannelModelAttribute("Scenario", StringValue("UMa"));
+    spectrumLoss->SetChannelModelAttribute("UpdatePeriod", TimeValue(period));
+    spectrumLoss->SetChannelModelAttribute(
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<ThreeGppUmaChannelConditionModel>(
+            "LinkO2iConditionToAntennaHeight",
+            BooleanValue(true))));
+
+    auto makeEnd = [](const Vector& pos, const Vector& speed, uint32_t rows, uint32_t cols) {
+        auto node = CreateObject<Node>();
+        auto mob = CreateObject<ConstantVelocityMobilityModel>();
+        mob->SetPosition(pos);
+        mob->SetVelocity(speed);
+        node->AggregateObject(mob);
+        auto ant = CreateObjectWithAttributes<UniformPlanarArray>("NumRows",
+                                                                  UintegerValue(rows),
+                                                                  "NumColumns",
+                                                                  UintegerValue(cols));
+        PhasedArrayModel::ComplexVector w(ant->GetNumElems());
+        for (size_t e = 0; e < ant->GetNumElems(); ++e)
+        {
+            w[e] = 1.0 / std::sqrt(double(ant->GetNumElems()));
+        }
+        ant->SetBeamformingVector(w);
+        return std::make_pair(Ptr<MobilityModel>(mob), Ptr<PhasedArrayModel>(ant));
+    };
+    std::vector<std::pair<Ptr<MobilityModel>, Ptr<PhasedArrayModel>>> sites;
+    std::vector<std::pair<Ptr<MobilityModel>, Ptr<PhasedArrayModel>>> terminals;
+    std::vector<MatrixBasedChannelModel::LinkSpec> specs;
+    for (uint32_t s = 0; s < 3; ++s)
+    {
+        const double a = 2.0 * M_PI * s / 3.0;
+        sites.push_back(
+            makeEnd(Vector(300.0 * std::cos(a), 300.0 * std::sin(a), 25.0), Vector(), 2, 2));
+    }
+    // 120 km/h, about 1.6 Doppler periods within an update period
+    const double speed = 120.0 / 3.6;
+    for (uint32_t u = 0; u < 24; ++u)
+    {
+        const double a = 2.0 * M_PI * u / 24.0;
+        const double heading = 2.4 * u;
+        terminals.push_back(
+            makeEnd(Vector(150.0 * std::cos(a), 150.0 * std::sin(a), 1.5),
+                    Vector(speed * std::cos(heading), speed * std::sin(heading), 0.0),
+                    1,
+                    2));
+    }
+    for (const auto& site : sites)
+    {
+        for (const auto& terminal : terminals)
+        {
+            specs.push_back({site.first, terminal.first, site.second, terminal.second});
+        }
+    }
+
+    Bands bands;
+    for (uint32_t rb = 0; rb < 12; ++rb)
+    {
+        BandInfo bi;
+        bi.fl = frequency + rb * 180e3;
+        bi.fc = bi.fl + 90e3;
+        bi.fh = bi.fl + 180e3;
+        bands.push_back(bi);
+    }
+    auto spectrumModel = Create<SpectrumModel>(bands);
+    auto evaluate = [&](const MatrixBasedChannelModel::LinkSpec& spec) {
+        auto params = Create<SpectrumSignalParameters>();
+        params->psd = Create<SpectrumValue>(spectrumModel);
+        (*params->psd) = 1.0;
+        spectrumLoss->CalcRxPowerSpectralDensity(params,
+                                                 spec.a,
+                                                 spec.b,
+                                                 spec.aAntenna,
+                                                 spec.bAntenna,
+                                                 spec.aAntenna->GetBeamformingVector(),
+                                                 spec.bAntenna->GetBeamformingVector());
+    };
+
+    // Frequency response of every element pair of a link at the time of the call,
+    // with and without the Doppler phase accumulated since the last refresh
+    const std::vector<double> tones{0.0, 7e6, 23e6, 61e6};
+    using Response = std::vector<std::vector<std::complex<double>>>;
+    auto response = [&](const MatrixBasedChannelModel::LinkSpec& spec, bool advance) {
+        evaluate(spec);
+        auto matrix = channel->GetChannel(spec.a, spec.b, spec.aAntenna, spec.bAntenna);
+        auto params = channel->GetParams(spec.a, spec.b);
+        auto doppler = spectrumLoss->ComputeClusterDoppler(matrix,
+                                                           params,
+                                                           spec.a->GetVelocity(),
+                                                           spec.b->GetVelocity());
+        const auto& h = matrix->m_channel;
+        Response out;
+        for (const double tone : tones)
+        {
+            std::vector<std::complex<double>> v;
+            for (size_t u = 0; u < h.GetNumRows(); ++u)
+            {
+                for (size_t s = 0; s < h.GetNumCols(); ++s)
+                {
+                    std::complex<double> sum{0.0, 0.0};
+                    for (size_t t = 0; t < h.GetNumPages(); ++t)
+                    {
+                        sum += h(u, s, t) * (advance ? doppler[t] : 1.0) *
+                               std::polar(1.0, -2.0 * M_PI * tone * params->m_delay[t]);
+                    }
+                    v.push_back(sum);
+                }
+            }
+            out.push_back(v);
+        }
+        return out;
+    };
+    // Mean over the tones of the normalized inner product over the element pairs
+    auto coherence = [](const Response& a, const Response& b) {
+        double mean = 0.0;
+        for (size_t f = 0; f < a.size(); ++f)
+        {
+            std::complex<double> dot{0.0, 0.0};
+            double pa = 0.0;
+            double pb = 0.0;
+            for (size_t i = 0; i < a[f].size(); ++i)
+            {
+                dot += std::conj(a[f][i]) * b[f][i];
+                pa += std::norm(a[f][i]);
+                pb += std::norm(b[f][i]);
+            }
+            mean += dot.real() / std::sqrt(pa * pb) / a.size();
+        }
+        return mean;
+    };
+
+    std::vector<Response> held;
+    std::vector<Response> advanced;
+    std::vector<Response> fresh;
+    Simulator::Schedule(Seconds(0), [&]() {
+        channel->PrepareLinks(specs);
+        for (const auto& spec : specs)
+        {
+            evaluate(spec);
+        }
+        channel->EnsureBatchFresh();
+        for (const auto& spec : specs)
+        {
+            evaluate(spec);
+        }
+        channel->EnsureBatchFresh();
+    });
+    Simulator::Schedule(period - MicroSeconds(1), [&]() {
+        for (const auto& spec : specs)
+        {
+            held.push_back(response(spec, false));
+            advanced.push_back(response(spec, true));
+        }
+    });
+    Simulator::Schedule(period + MicroSeconds(1), [&]() {
+        for (const auto& spec : specs)
+        {
+            fresh.push_back(response(spec, true));
+        }
+    });
+    Simulator::Stop(period + MicroSeconds(2));
+    Simulator::Run();
+
+    double meanHeld = 0.0;
+    double meanAdvanced = 0.0;
+    for (size_t l = 0; l < specs.size(); ++l)
+    {
+        meanHeld += coherence(held[l], fresh[l]) / specs.size();
+        meanAdvanced += coherence(advanced[l], fresh[l]) / specs.size();
+    }
+    NS_LOG_INFO("Coherence with the next refresh: held " << meanHeld << ", advanced "
+                                                         << meanAdvanced);
+    // The match is not exact, because the clusters drift. Rays that rotate at their
+    // own rates, or clusters that share a tap, stay below 0.95.
+    NS_TEST_EXPECT_MSG_GT(meanAdvanced,
+                          0.98,
+                          "a CUDA link does not evolve towards the channel of the next refresh");
+    NS_TEST_EXPECT_MSG_LT(meanHeld, 0.5, "the terminals are too slow for this test to tell");
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
  * Without precoding, the ports of a link add without a common phase: the
  * PSD of a resource block is the power of every port product divided by
  * the transmit ports. The CUDA data plane once summed the transmit ports of
@@ -13192,6 +13418,7 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
 #ifdef NS3_CU3GPPCHAN
     AddTestCase(new ThreeGppCudaHostEvaluationTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppCudaKFactorTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppCudaDopplerBetweenRefreshesTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppCudaUnprecodedPsdTest(), TestCase::Duration::QUICK);
 #endif
     AddTestCase(new ThreeGppBeamChangeInFlightTest(), TestCase::Duration::QUICK);

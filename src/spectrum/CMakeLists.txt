@@ -272,14 +272,15 @@ if(NS3_CU3GPPCHAN)
     find_package(Git REQUIRED)
     set(_g3_deps "${CMAKE_BINARY_DIR}/_deps")
     set(_g3_src "${_g3_deps}/gpu3gppchan-src")
-    # ns-3 carries four changes to the generator and a test of them, as one git
+    # ns-3 carries five changes to the generator and a test of them, as one git
     # format-patch series: a per-link site position, so that under wraparound
     # each terminal sees the wrapped copy of a site; per-ray CIR terms shared
     # across the BS antennas, and LSP random fields with the exp(-d/dcor)
     # autocorrelation of eq. 7.4-5 sampled at the terminal position in place of
     # the filtered grids; Procedure A of TR 38.901 Sec. 7.6.3.2 between updates;
-    # the regeneration of a link whose LOS override changes; and a consistency
-    # test of these features.
+    # the regeneration of a link whose LOS override changes; a consistency test
+    # of these features; and CIR taps that ns-3 can rotate between two updates,
+    # one per cluster or sub-cluster and all at the rate of their cluster.
     set(_g3_patch "${CMAKE_CURRENT_SOURCE_DIR}/model/gpu3gppchan-ns3.patch")
     file(MD5 "${_g3_patch}" _g3_patch_md5)
     set(_g3_stamp "${NS3_CU3GPPCHAN_REPOSITORY}@${NS3_CU3GPPCHAN_TAG}+${_g3_patch_md5}")

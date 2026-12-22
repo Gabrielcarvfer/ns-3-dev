@@ -1,7 +1,7 @@
 From 59955944cd188eee52c45b7b71e8891dffbc9f79 Mon Sep 17 00:00:00 2001
 From: Gabriel Ferreira <gabrielcarvfer@gmail.com>
 Date: Thu, 17 Dec 2026 16:06:28 +0100
-Subject: [PATCH 1/5] gpu3GPPChan: Place the site of each link explicitly for
+Subject: [PATCH 1/6] gpu3GPPChan: Place the site of each link explicitly for
  wraparound
 
 ns-3 5G-LENA uses gpu3GPPChan as the generation stage of its system-level TR 38.901 channel, and its hexagonal layouts can use wraparound: the layout is replicated around itself, and each terminal is served and interfered by the closest copy of every site. That copy differs from link to link, so a single position per site cannot give the right distance, angles, LOS probability and pathloss for every link at the layout edge.
@@ -295,7 +295,7 @@ index 902933d..8c0ba3f 100644
 From 4407789fbab72b8a7e5fa411de566b1c19b74b52 Mon Sep 17 00:00:00 2001
 From: Gabriel Ferreira <gabrielcarvfer@gmail.com>
 Date: Fri, 30 Oct 2026 15:54:21 +0100
-Subject: [PATCH 2/5] gpu3GPPChan: Share per-ray CIR terms across BS antennas
+Subject: [PATCH 2/6] gpu3GPPChan: Share per-ray CIR terms across BS antennas
  and fix the LSP random fields
 
 In a system-level simulation the channel of every site-UT link is regenerated at every update period, so the generator's cost is paid many times per run. The CIR change removes repeated work without changing the result beyond float summation order. The LSP random fields had the wrong spatial correlation; their replacement also removes the grids, their memory and their generation.
@@ -2477,7 +2477,7 @@ index 6abd272..2efa218 100755
 From 74ceab49e3406e1dc445d82b2c950d84f66ca6cb Mon Sep 17 00:00:00 2001
 From: Gabriel Ferreira <gabrielcarvfer@gmail.com>
 Date: Sun, 1 Nov 2026 10:03:16 +0100
-Subject: [PATCH 3/5] gpu3GPPChan: Add TR 38.901 procedure A spatial
+Subject: [PATCH 3/6] gpu3GPPChan: Add TR 38.901 procedure A spatial
  consistency to the system-level channel
 
 ns-3 evolves the channel of a moving terminal with Procedure A of TR 38.901 Sec. 7.6.3.2 on the CPU, and needs the GPU generator to do the same so that the two can be used interchangeably and compared. gpu3GPPChan offered two behaviours under mobility, neither of which is Procedure A: redrawing the LSPs and clusters at each update (enable_per_tti_lsp = 2), which turns the channel into an independent realization at every update, or keeping the drop (enable_per_tti_lsp = 0), where the cluster delays and angles stay where they were drawn however far the terminal travels and only the Doppler phases rotate.
@@ -2893,7 +2893,7 @@ index e6d8195..a9371ac 100644
 From ae8aaad0f8b0581fb2fffece2e6107009f2a94e9 Mon Sep 17 00:00:00 2001
 From: Gabriel Ferreira <gabrielcarvfer@gmail.com>
 Date: Sun, 1 Nov 2026 19:16:34 +0100
-Subject: [PATCH 4/5] gpu3GPPChan: Regenerate a link when its LOS override
+Subject: [PATCH 4/6] gpu3GPPChan: Regenerate a link when its LOS override
  changes
 
 ns-3 owns the LOS condition of every link (its channel condition model is itself spatially consistent) and pushes it to the generator with setLosOverride() whenever a terminal crosses a LOS/NLOS boundary. setLosOverride() armed a regeneration, but run() overwrote the armed flags with the per-run update mode, which under Procedure A (enable_per_tti_lsp = 0) regenerates nothing, so a link kept the LSPs and clusters of its constructor-time LOS draw, for example a LOS K-factor and spreads on a link that had become NLOS.
@@ -3046,7 +3046,7 @@ index 5b6626c..9fde54b 100644
 From 46cba44003c043fed5b8a90853e34451df4c7584 Mon Sep 17 00:00:00 2001
 From: Gabriel Ferreira <gabrielcarvfer@gmail.com>
 Date: Thu, 17 Dec 2026 17:00:49 +0100
-Subject: [PATCH 5/5] gpu3GPPChan: Add a consistency test for Procedure A,
+Subject: [PATCH 5/6] gpu3GPPChan: Add a consistency test for Procedure A,
  wraparound, LOS overrides and LSP fields
 
 sls_chan_consistency_test checks the features a system-level simulator drives between run() calls, and the spatially correlated random fields of the large-scale parameters, so that they can be validated on any CUDA machine without the calibration container: it needs no input file, runs in about 20 s, and its exit code is the number of failed checks.
@@ -4158,6 +4158,331 @@ index 0000000..b06befa
 +    std::printf("%d check(s) failed\n", g_failures);
 +    return g_failures;
 +}
+-- 
+2.43.0
+
+
+From c6d443331adfb4170b6e0132ad60f21bdc305083 Mon Sep 17 00:00:00 2001
+From: Gabriel Ferreira <gabrielcarvfer@gmail.com>
+Date: Tue, 22 Dec 2026 05:20:53 +0100
+Subject: [PATCH 6/6] gpu3GPPChan: Let a caller advance the CIR taps between
+ updates
+
+A system-level simulator evaluates a link many times between two run() calls, and has to rotate its taps at their Doppler rates in the meantime. Two properties of the CIR prevented that. Every ray rotates at its own rate, so a tap has no single rate; and paths that fall on one sample of the delay raster share a tap although their clusters rotate at different rates. A tap advanced at the rate of its strongest cluster then jumps at the next run().
+
+With enable_cluster_doppler = 1 all rays of a cluster rotate at the rate of its mean arrival direction, as in the ns-3 model, and every cluster and sub-cluster keeps a tap of its own, in cluster order; at most 20 clusters and four extra sub-clusters fill the 24 taps of the CIR buffers. The LOS ray stays in the tap of the first cluster, which points in the same direction. Taps rotated at the rates of their clusters then reach the next CIR with a coherence of 1.0000 (median over the links of the new check) after 10 ms at 30 km/h.
+
+The option is read from the system-level YAML configuration and defaults to off, which leaves every existing configuration unchanged.
+---
+ testBenches/gpu3GPPChan/src/config_reader.hpp |   3 +
+ .../gpu3GPPChan/src/gpu3gppchanDataset.hpp    |   1 +
+ .../sls_chan_src/sls_chan_small_scale_GPU.cu  |  31 ++++--
+ testBenches/gpu3GPPChan/test/README.md        |   4 +-
+ .../sls_chan_consistency_test.cpp             | 103 +++++++++++++++++-
+ 5 files changed, 126 insertions(+), 16 deletions(-)
+
+diff --git a/testBenches/gpu3GPPChan/src/config_reader.hpp b/testBenches/gpu3GPPChan/src/config_reader.hpp
+index c0b5401..645441c 100644
+--- a/testBenches/gpu3GPPChan/src/config_reader.hpp
++++ b/testBenches/gpu3GPPChan/src/config_reader.hpp
+@@ -136,6 +136,9 @@ public:
+                 if (sl["enable_procedure_a"]) {
+                     system_config.enable_procedure_a = sl["enable_procedure_a"].as<std::uint8_t>();
+                 }
++                if (sl["enable_cluster_doppler"]) {
++                    system_config.enable_cluster_doppler = sl["enable_cluster_doppler"].as<std::uint8_t>();
++                }
+                 system_config.enable_propagation_delay = sl["enable_propagation_delay"].as<uint8_t>();
+                 
+                 // ISAC Configuration (optional, defaults to communication-only mode)
+diff --git a/testBenches/gpu3GPPChan/src/gpu3gppchanDataset.hpp b/testBenches/gpu3GPPChan/src/gpu3gppchanDataset.hpp
+index f4fd786..7d7f238 100644
+--- a/testBenches/gpu3GPPChan/src/gpu3gppchanDataset.hpp
++++ b/testBenches/gpu3GPPChan/src/gpu3gppchanDataset.hpp
+@@ -379,6 +379,7 @@ struct SystemLevelConfig {
+     uint8_t disable_small_scale_fading = 0;  // 0: calculate, 1: disable
+     uint8_t enable_per_tti_lsp = 1;  // 0: disable, 1: update PL/O2I/shadowing, 2: update all
+     uint8_t enable_procedure_a = 0;  // 1: evolve the drop's clusters between run() calls per TR 38.901 7.6.3.2 Procedure A (requires enable_per_tti_lsp = 0, GPU mode)
++    uint8_t enable_cluster_doppler = 0;  // 1: every ray rotates at the eq 7.5-25 Doppler rate of its cluster's mean arrival direction instead of its own, and every cluster or sub-cluster keeps a tap of its own (in cluster order, not merged on the delay raster), for callers that advance the taps between run() calls
+     uint8_t enable_propagation_delay = 1;  // 0: disable propagation delay in CIR generation, 1: enable propagation delay in CIR generation. Propagation delay is link-specific, distance / speed of light
+     
+     // UE Mobility and Wrap-Around configuration
+diff --git a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_small_scale_GPU.cu b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_small_scale_GPU.cu
+index a9371ac..18bf50d 100644
+--- a/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_small_scale_GPU.cu
++++ b/testBenches/gpu3GPPChan/src/sls_chan_src/sls_chan_small_scale_GPU.cu
+@@ -776,7 +776,8 @@ __global__ void procedureAKernel(
+     uint32_t nUT,
+     float tNow,
+     float dt,
+-    uint32_t seed)
++    uint32_t seed,
++    bool clusterDoppler)
+ {
+     const uint32_t siteIdx = blockIdx.x;
+     const uint32_t ueIdx = blockIdx.y * blockDim.x + threadIdx.x;
+@@ -799,8 +800,8 @@ __global__ void procedureAKernel(
+     // Integrate the eq 7.5-25 Doppler phases over the interval with the angles that held in it
+     const float span = tNow - cp.phaseRefTime;
+     for (uint32_t i = 0; i < static_cast<uint32_t>(nCluster) * nRay; ++i) {
+-        const float th = cp.theta_n_m_ZOA[i] * d2r;
+-        const float ph = cp.phi_n_m_AoA[i] * d2r;
++        const float th = (clusterDoppler ? cp.theta_n_ZOA[i / nRay] : cp.theta_n_m_ZOA[i]) * d2r;
++        const float ph = (clusterDoppler ? cp.phi_n_AoA[i / nRay] : cp.phi_n_m_AoA[i]) * d2r;
+         const float rv = sinf(th) * cosf(ph) * vx + sinf(th) * sinf(ph) * vy + cosf(th) * vz;
+         cp.dopplerPhase[i] = fmodf(cp.dopplerPhase[i] + k * rv * span, twoPi);
+     }
+@@ -1125,14 +1126,17 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
+         }
+     }
+ 
+-    // Sorted unique output taps + dense->sparse map (cheap: tapCount <= N_MAX_TAPS = 24)
++    // Sorted unique output taps + dense->sparse map (cheap: tapCount <= N_MAX_TAPS = 24).
++    // With enable_cluster_doppler every dense slot is an output tap of its own: paths that
++    // share a raster tap rotate at different rates and could not be advanced together.
++    const bool mergeTaps = !sysConfig->enable_cluster_doppler;
+     uint16_t unique_taps[N_MAX_TAPS];
+     uint16_t numUniqueTaps = 0;
+     uint16_t denseToSparse[N_MAX_TAPS];
+     for (uint16_t i = 0; i < tapCount; i++) {
+         unique_taps[i] = H_tapIdx[i];
+     }
+-    for (uint16_t i = 0; tapCount > 1 && i < tapCount - 1; i++) {
++    for (uint16_t i = 0; mergeTaps && tapCount > 1 && i < tapCount - 1; i++) {
+         for (uint16_t j = 0; j < tapCount - i - 1; j++) {
+             if (unique_taps[j] > unique_taps[j + 1]) {
+                 uint16_t temp = unique_taps[j];
+@@ -1144,14 +1148,14 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
+     if (tapCount > 0) {
+         numUniqueTaps = 1;
+         for (uint16_t i = 1; i < tapCount; i++) {
+-            if (unique_taps[i] != unique_taps[numUniqueTaps - 1]) {
++            if (!mergeTaps || unique_taps[i] != unique_taps[numUniqueTaps - 1]) {
+                 unique_taps[numUniqueTaps++] = unique_taps[i];
+             }
+         }
+     }
+     for (uint16_t i = 0; i < tapCount; i++) {
+-        denseToSparse[i] = 0;
+-        for (uint16_t j = 0; j < numUniqueTaps; j++) {
++        denseToSparse[i] = mergeTaps ? 0 : i;
++        for (uint16_t j = 0; mergeTaps && j < numUniqueTaps; j++) {
+             if (H_tapIdx[i] == unique_taps[j]) { denseToSparse[i] = j; break; }
+         }
+     }
+@@ -1243,9 +1247,12 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
+                 e[3] = sinf(2.0f * M_PI * dot_rx);
+ 
+                 if (utAntIdx == 0) {
+-                    // Doppler per eq 7.5-25: r_rx (from GCS ray angles) dot GCS velocity
+-                    const float theta_gcs_rad = theta_ZOA_gcs * d2r;
+-                    const float phi_gcs_rad = phi_AOA_gcs * d2r;
++                    // Doppler per eq 7.5-25: r_rx (from GCS ray or cluster angles) dot GCS velocity
++                    const bool clusterDoppler = sysConfig->enable_cluster_doppler != 0;
++                    const float theta_gcs_rad =
++                        (clusterDoppler ? clusterParams[lspReadIdx].theta_n_ZOA[clusterIdx] : theta_ZOA_gcs) * d2r;
++                    const float phi_gcs_rad =
++                        (clusterDoppler ? clusterParams[lspReadIdx].phi_n_AoA[clusterIdx] : phi_AOA_gcs) * d2r;
+                     const float sin_zoa_gcs = sinf(theta_gcs_rad);
+                     const float doppler_phase = 2.0f * M_PI
+                         * (sin_zoa_gcs * cosf(phi_gcs_rad) * utVelocityPolar[0]
+@@ -1448,7 +1455,7 @@ void slsChan<Tscalar, Tcomplex>::procedureAUpdateGPU(float tNow, float dt)
+     const uint32_t numBlocks = (m_topology.nUT + threadsPerBlock - 1) / threadsPerBlock;
+     procedureAKernel<<<dim3(m_topology.nSite, numBlocks), dim3(threadsPerBlock), 0, m_strm>>>(
+         m_d_utParams, m_d_linkParams, m_d_cmnLinkParams, m_d_clusterParams, m_topology.nUT, tNow,
+-        dt, m_randSeed);
++        dt, m_randSeed, m_sysConfig->enable_cluster_doppler != 0);
+     CHECK_CUDAERROR(cudaGetLastError());
+     CHECK_CUDAERROR(cudaMemcpyAsync(m_clusterParams.data(), m_d_clusterParams,
+                                     m_clusterParams.size() * sizeof(ClusterParams),
+diff --git a/testBenches/gpu3GPPChan/test/README.md b/testBenches/gpu3GPPChan/test/README.md
+index 291ff3b..707d491 100644
+--- a/testBenches/gpu3GPPChan/test/README.md
++++ b/testBenches/gpu3GPPChan/test/README.md
+@@ -138,7 +138,7 @@ parameters. It builds with the examples (target `sls_chan_consistency_test`),
+ needs no input file and no container, runs in about 20 s on a laptop GPU, and its exit
+ code is the number of failed checks. `--seed N` changes the drop and `--only NAME` runs
+ one group (`zero_velocity`, `invariants`, `los_tracking`, `step_size`, `statistics`,
+-`site_positions`, `los_regeneration`, `crn_fields`).
++`cluster_doppler`, `site_positions`, `los_regeneration`, `crn_fields`).
+ 
+ The topology is a seven-site UMa cluster (500 m ISD, one sector per site) with 210
+ outdoor UTs moving at 30 km/h. Where possible the expected values come from the geometry
+@@ -156,6 +156,8 @@ the test sets up, not from a second implementation of the equations:
+ | `procA_los_doppler_phase` | The accumulated LOS Doppler phase is the integral of 2 pi / lambda (r . v) dt along the trajectory. |
+ | `procA_step_size` | 10 ms and 5 ms updates over 1 s give the same NLOS cluster directions within 0.02 deg for 99% of the clusters (a cluster close to the UT keeps a larger first-order step error in some drops). |
+ | `procA_spread_statistics` | The delay and arrival angle spread distributions after 2 s match the drop's (two-sample KS at the 1% level). |
++| `cluster_doppler_taps` | With `enable_cluster_doppler` every cluster and sub-cluster has a CIR tap of its own, in cluster order. |
++| `cluster_doppler_continuity` | Those taps, rotated for 10 ms at the Doppler rates of their clusters, reach the CIR of the next update (coherence above 0.99 on at least 98% of the links). |
+ | `wrap_geometry_reference` | Without the override, distances and LOS angles are those of the cell positions. |
+ | `wrap_identity` | Site positions equal to the cells' reproduce the realization bit for bit. |
+ | `wrap_geometry` | With each link at the closest wrapped copy of its site, every link's distances and LOS angles are those of its own copy. |
+diff --git a/testBenches/gpu3GPPChan/test/sls_chan_consistency/sls_chan_consistency_test.cpp b/testBenches/gpu3GPPChan/test/sls_chan_consistency/sls_chan_consistency_test.cpp
+index b06befa..01cc7bf 100644
+--- a/testBenches/gpu3GPPChan/test/sls_chan_consistency/sls_chan_consistency_test.cpp
++++ b/testBenches/gpu3GPPChan/test/sls_chan_consistency/sls_chan_consistency_test.cpp
+@@ -34,9 +34,12 @@
+ #include "gpu3gppchanApi.hpp"
+ #include "sls_chan_src/sls_chan_crn_field.cuh"
+ 
++#include <cuda_runtime.h>
++
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <complex>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -59,6 +62,9 @@ constexpr double kSpeed = 30.0 / 3.6; // UT speed [m/s]
+ constexpr uint32_t kNSite = 7;
+ constexpr uint32_t kNUt = 210;
+ constexpr uint32_t kNLink = kNSite * kNUt;
++constexpr uint32_t kNBsAnt = 4;
++constexpr uint32_t kNUtAnt = 2;
++constexpr uint32_t kMaxTaps = 24;       // N_MAX_TAPS of the CIR buffers
+ 
+ int g_failures = 0;
+ uint32_t g_seed = 1;
+@@ -190,7 +196,7 @@ AntPanelConfig panel(uint16_t nAnt, std::array<uint16_t, 5> size, uint8_t model)
+ // One channel model on the test topology, with the UTs moved along their velocities
+ class Harness {
+ public:
+-    Harness(const Drop& sc, bool procedureA)
++    Harness(const Drop& sc, bool procedureA, bool clusterDoppler = false)
+         : m_sc(sc)
+     {
+         m_sim = SimConfig{};
+@@ -213,6 +219,7 @@ public:
+         m_sys.o2i_building_penetr_loss_ind = 0;
+         m_sys.enable_per_tti_lsp = 0;
+         m_sys.enable_procedure_a = procedureA ? 1 : 0;
++        m_sys.enable_cluster_doppler = clusterDoppler ? 1 : 0;
+ 
+         m_link = LinkLevelConfig{};
+         m_link.velocity[0] = 1.0e-3f;
+@@ -230,7 +237,8 @@ public:
+             ut.velocity[2] = sc.vel[u][2];
+             uts.push_back(ut);
+         }
+-        std::vector<AntPanelConfig> panels{panel(4, {1, 1, 1, 2, 2}, 1), panel(2, {1, 1, 1, 1, 2}, 0)};
++        std::vector<AntPanelConfig> panels{panel(kNBsAnt, {1, 1, 1, 2, 2}, 1),
++                                           panel(kNUtAnt, {1, 1, 1, 1, 2}, 0)};
+         m_ext = ExternalConfig(cells, uts, panels);
+ 
+         m_model.reset(createStatisChanModelFloat(&m_sim, &m_sys, &m_link, &m_ext, g_seed, nullptr));
+@@ -292,6 +300,22 @@ public:
+         return std::vector<LinkParams>(p, p + kNLink);
+     }
+ 
++    // Number of CIR taps of every link of a cell
++    std::vector<uint16_t> taps(uint32_t cell) const
++    {
++        std::vector<uint16_t> n(kNUt);
++        cudaMemcpy(n.data(), m_model->getCirNtaps(cell), n.size() * sizeof(uint16_t), cudaMemcpyDefault);
++        return n;
++    }
++
++    // CIR of every link of a cell, [UT][UT antenna][BS antenna][kMaxTaps]
++    std::vector<std::complex<float>> cir(uint32_t cell) const
++    {
++        std::vector<std::complex<float>> h(size_t(kNUt) * kNUtAnt * kNBsAnt * kMaxTaps);
++        cudaMemcpy(h.data(), m_model->getCirCoe(cell), h.size() * sizeof(h[0]), cudaMemcpyDefault);
++        return h;
++    }
++
+ private:
+     struct Deleter {
+         void operator()(StatisChanModelFloat* m) const { destroyStatisChanModelFloat(m); }
+@@ -691,6 +715,78 @@ void testStatistics()
+               kds, kas, crit));
+ }
+ 
++// With enable_cluster_doppler the taps rotated at the Doppler rates of their clusters must
++// reach the CIR of the next update, so that a caller can advance a link between two updates
++void testClusterDoppler()
++{
++    const Drop sc = makeDrop(true);
++    Harness h(sc, true, true);
++    h.setLos(forced(0));
++    h.run(0.0f);
++    const auto drop = h.clusterSnapshot();
++    std::vector<std::vector<uint16_t>> taps;
++    std::vector<std::vector<std::complex<float>>> before;
++    for (uint32_t c = 0; c < kNSite; ++c) {
++        taps.push_back(h.taps(c));
++        before.push_back(h.cir(c));
++    }
++    const double dt = 0.01;
++    h.run(static_cast<float>(dt));
++
++    const double k = 2.0 * kPi * kFc / kC;
++    uint32_t wrongTaps = 0;
++    std::vector<double> held, advanced;
++    for (uint32_t c = 0; c < kNSite; ++c) {
++        const auto after = h.cir(c);
++        for (uint32_t u = 0; u < kNUt; ++u) {
++            const ClusterParams& cp = drop[c * kNUt + u];
++            // One tap per cluster, three for each of the two strongest, in cluster order
++            std::vector<uint32_t> cluster;
++            for (uint32_t n = 0; n < cp.nCluster; ++n) {
++                const bool strong = n == cp.strongest2clustersIdx[0] || n == cp.strongest2clustersIdx[1];
++                cluster.insert(cluster.end(), strong ? 3 : 1, n);
++            }
++            if (cluster.size() != taps[c][u]) {
++                ++wrongTaps;
++                continue;
++            }
++            std::complex<double> dotHeld{0.0, 0.0}, dotAdv{0.0, 0.0};
++            double pHeld = 0.0, pAdv = 0.0, pAfter = 0.0;
++            for (uint32_t a = 0; a < kNUtAnt * kNBsAnt; ++a) {
++                const size_t base = (size_t(u) * kNUtAnt * kNBsAnt + a) * kMaxTaps;
++                std::complex<double> x{0.0, 0.0}, y{0.0, 0.0}, z{0.0, 0.0};
++                for (uint32_t t = 0; t < cluster.size(); ++t) {
++                    const double zoa = cp.theta_n_ZOA[cluster[t]] * kPi / 180.0;
++                    const double aoa = cp.phi_n_AoA[cluster[t]] * kPi / 180.0;
++                    const double rate = k * std::sin(zoa) *
++                                        (std::cos(aoa) * sc.vel[u][0] + std::sin(aoa) * sc.vel[u][1]);
++                    const std::complex<double> h0(before[c][base + t]);
++                    x += h0;
++                    y += h0 * std::polar(1.0, rate * dt);
++                    z += std::complex<double>(after[base + t]);
++                }
++                dotHeld += std::conj(x) * z;
++                dotAdv += std::conj(y) * z;
++                pHeld += std::norm(x);
++                pAdv += std::norm(y);
++                pAfter += std::norm(z);
++            }
++            held.push_back(std::abs(dotHeld) / std::sqrt(pHeld * pAfter));
++            advanced.push_back(std::abs(dotAdv) / std::sqrt(pAdv * pAfter));
++        }
++    }
++    check(wrongTaps == 0, "cluster_doppler_taps",
++          fmt("every cluster and sub-cluster has a tap of its own (%.0f links differ)", wrongTaps));
++    double low = 0.0;
++    for (const double c : advanced) {
++        low += c < 0.99 ? 1.0 : 0.0;
++    }
++    check(!advanced.empty() && low < 0.02 * advanced.size(), "cluster_doppler_continuity",
++          fmt("taps rotated at the rates of their clusters over 10 ms reach the next CIR (median "
++              "coherence %.5f, %.1f%% of the links below 0.99; without rotation %.3f)",
++              median(advanced), advanced.empty() ? 0.0 : 100.0 * low / advanced.size(), median(held)));
++}
++
+ // ---------------------------------------------------------------------------------------
+ // CRN fields of the large-scale parameters
+ // ---------------------------------------------------------------------------------------
+@@ -937,7 +1033,8 @@ int main(int argc, char** argv)
+     const std::vector<std::pair<const char*, void (*)()>> tests{
+         {"zero_velocity", testZeroVelocity}, {"invariants", testUpdateInvariants},
+         {"los_tracking", testLosTracking},   {"step_size", testStepSize},
+-        {"statistics", testStatistics},      {"site_positions", testSitePositions},
++        {"statistics", testStatistics},      {"cluster_doppler", testClusterDoppler},
++        {"site_positions", testSitePositions},
+         {"los_regeneration", testLosRegeneration}, {"crn_fields", testCrnFields}};
+     for (const auto& t : tests) {
+         if (only.empty() || only == t.first) {
 -- 
 2.43.0
 
