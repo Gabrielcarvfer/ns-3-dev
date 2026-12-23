@@ -633,8 +633,9 @@ fn cal_link_param_kernel(
     if phi_aoa > 180.0 { phi_aoa -= 360.0; }
     // atan2 rather than PI - acos(h_diff / d3d): the f32 acos of some back-ends
     // is off by 1e-4 rad, which tilts the LOS steering vector across a large array.
-    let h_diff    = cell.loc.z - ut.loc.z;
-    let theta_zod = atan2(d2d, -h_diff) * (180.0 / PI);
+    // The difference is taken UT minus cell, not negated: between equal heights it is
+    // +0, whereas the atan2 of Metal returns -90 degrees for (d2d, -0).
+    let theta_zod = atan2(d2d, ut.loc.z - cell.loc.z) * (180.0 / PI);
 
     link_params[link_idx].phi_LOS_AOD   = phi_aod;
     link_params[link_idx].phi_LOS_AOA   = phi_aoa;

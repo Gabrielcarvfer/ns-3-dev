@@ -10501,8 +10501,11 @@ ThreeGppGpuElementExactnessTest::DoRun()
         // links at every range the scenario's tables cover.
         const double az = 2.39996 * double(j);
         const double d = dMin + (dMax - dMin) * std::fmod(0.618034 * double(j + 1), 1.0);
+        // Indoors, one terminal in four is at the height of the site: a zero height
+        // difference is an edge case of the zenith angle.
+        const double z = m_scenario == "InH-OfficeOpen" && j % 4 == 0 ? hBs : 1.5;
         auto mob = CreateObject<ConstantPositionMobilityModel>();
-        mob->SetPosition(Vector(d * std::cos(az), d * std::sin(az), 1.5));
+        mob->SetPosition(Vector(d * std::cos(az), d * std::sin(az), z));
         auto node = CreateObject<Node>();
         node->AggregateObject(mob);
         termMob.push_back(mob);
