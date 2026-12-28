@@ -8070,10 +8070,13 @@ ThreeGppChannelModelWgpuMezzanine::RunSpectrumBatch(RefreshWorkspace& ws, Bucket
             } // end DelayProj + slot loops scope
         } // end chunk loop
 
-        // Record each link's metadata in the flat buffer index.
+        // Record each link's metadata in the flat buffer index. A lite uncached batch
+        // is read by position and drops the index when it ends, so it does not hash the
+        // beams of its links, which costs more than the GPU on large arrays.
         const Time generatedTime = Simulator::Now();
         const uint32_t perSlotStride = nBucketLinks * numRb * static_cast<uint32_t>(rxtxSb);
-        for (uint32_t bi = 0; bi < nBucketLinks; ++bi)
+        const uint32_t nIndexedLinks = ws.liteUncached ? 0 : nBucketLinks;
+        for (uint32_t bi = 0; bi < nIndexedLinks; ++bi)
         {
             const auto& ctx = runtimeLinks[bucketLinkIdxs[bi]];
             // Beam-aware key: the batch computed H with the refresh-time
