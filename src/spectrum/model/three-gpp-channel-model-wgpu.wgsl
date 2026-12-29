@@ -1850,28 +1850,30 @@ fn cal_cluster_ray_kernel(
     // GenerateClusterAngles (three-gpp-channel-model.cc) exactly:
     // - ONE magnitude term per cluster (angle = 2*sqrt(-ln r)/1.4/C_phi for
     //   azimuth, -ln(r)/C_theta for zenith) scales AoA/AoD (resp. ZoA/ZoD)
-    //   jointly, and ONE random sign Xn is SHARED by all four dimensions of
-    //   a cluster (the previous code drew four independent signs, which
-    //   broke the joint departure/arrival angle structure the CPU model
-    //   produces and cost ~5 dB of beamformed gain on multi-cluster pages).
+    //   jointly, and each angle has a random sign Xn of its own (Step 7): a
+    //   common sign would put the clusters on one side of the direct
+    //   direction also above it.
     // - The per-dimension Y_n jitter (sigma = spread/7) stays independent.
     for (var n = 0u; n < n_cluster; n++) {
         let neg_ln = max(-log(powers[n] / max(max_abs_power, 1e-30)), 0.0);
         let az_mag = 2.0 * sqrt(neg_ln) / (1.4 * C_phi_scaled);
         let ze_mag = neg_ln / C_theta_scaled;
-        let xn = select(-1.0, 1.0, rng_uniform(&rng) >= 0.5); // shared sign
-        cray_state[link_idx].xn[n] = xn; // reused by the procedure-A angle update
+        let xn_aoa = select(-1.0, 1.0, rng_uniform(&rng) >= 0.5);
+        let xn_aod = select(-1.0, 1.0, rng_uniform(&rng) >= 0.5);
+        let xn_zoa = select(-1.0, 1.0, rng_uniform(&rng) >= 0.5);
+        let xn_zod = select(-1.0, 1.0, rng_uniform(&rng) >= 0.5);
+        cray_state[link_idx].xn[n] = xn_aoa; // reused by the procedure-A angle update
 
-        phi_n_AoA[n] = wrap_azimuth(lk.ASA * az_mag * xn +
+        phi_n_AoA[n] = wrap_azimuth(lk.ASA * az_mag * xn_aoa +
                                     rng_normal(&rng) * lk.ASA / 7.0 + lk.phi_LOS_AOA);
-        phi_n_AoD[n] = wrap_azimuth(lk.ASD * az_mag * xn +
+        phi_n_AoD[n] = wrap_azimuth(lk.ASD * az_mag * xn_aod +
                                     rng_normal(&rng) * lk.ASD / 7.0 + lk.phi_LOS_AOD);
         // ZoA centers on the LOS inclination for outdoor UEs and on 90 deg
         // for O2I (Eq 7.5-16), matching the CPU model's branch.
         let zoa_base = select(lk.theta_LOS_ZOA, 90.0, is_o2i != 0u);
-        theta_n_ZOA[n] = wrap_zenith(lk.ZSA * ze_mag * xn +
+        theta_n_ZOA[n] = wrap_zenith(lk.ZSA * ze_mag * xn_zoa +
                                      rng_normal(&rng) * lk.ZSA / 7.0 + zoa_base);
-        theta_n_ZOD[n] = wrap_zenith(lk.ZSD * ze_mag * xn +
+        theta_n_ZOD[n] = wrap_zenith(lk.ZSD * ze_mag * xn_zod +
                                      rng_normal(&rng) * lk.ZSD / 7.0 +
                                      lk.theta_LOS_ZOD + lk.mu_offset_ZOD);
     }

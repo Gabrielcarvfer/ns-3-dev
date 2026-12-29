@@ -3740,32 +3740,36 @@ ThreeGppChannelModel::GenerateClusterAngles(Ptr<const ThreeGppChannelParams> cha
 
     for (uint16_t cIndex = 0; cIndex < channelParams->m_reducedClusterNumber; cIndex++)
     {
-        int Xn = 1;
-        if (ScUniform01(ScFieldVarId(3, cIndex, 0)) < 0.5)
-        {
-            Xn = -1;
-        }
+        // Each angle has a sign of its own: with a common one, the clusters on one side of the
+        // direct direction would also be the ones above it.
+        auto drawSign = [&](uint8_t angle) {
+            return ScUniform01(ScFieldVarId(3, cIndex, angle)) < 0.5 ? -1 : 1;
+        };
+        const int signAoa = drawSign(0);
+        const int signAod = drawSign(1);
+        const int signZoa = drawSign(2);
+        const int signZod = drawSign(3);
 
-        clusterAoa[cIndex] = clusterAoa[cIndex] * Xn +
+        clusterAoa[cIndex] = clusterAoa[cIndex] * signAoa +
                              ScNormal(ScFieldVarId(4, cIndex, 0)) * lsps.ASA / 7.0 +
                              RadiansToDegrees(uAngle.GetAzimuth()); //(7.5-11)
-        clusterAod[cIndex] = clusterAod[cIndex] * Xn +
+        clusterAod[cIndex] = clusterAod[cIndex] * signAod +
                              ScNormal(ScFieldVarId(4, cIndex, 1)) * lsps.ASD / 7.0 +
                              RadiansToDegrees(sAngle.GetAzimuth());
         if (channelParams->m_o2iCondition == ChannelCondition::O2I)
         {
-            clusterZoa[cIndex] = clusterZoa[cIndex] * Xn +
+            clusterZoa[cIndex] = clusterZoa[cIndex] * signZoa +
                                  ScNormal(ScFieldVarId(4, cIndex, 2)) * lsps.ZSA / 7.0 + 90;
             //(7.5-16)
         }
         else
         {
-            clusterZoa[cIndex] = clusterZoa[cIndex] * Xn +
+            clusterZoa[cIndex] = clusterZoa[cIndex] * signZoa +
                                  ScNormal(ScFieldVarId(4, cIndex, 2)) * lsps.ZSA / 7.0 +
                                  RadiansToDegrees(uAngle.GetInclination()); //(7.5-16)
         }
         clusterZod[cIndex] =
-            clusterZod[cIndex] * Xn + ScNormal(ScFieldVarId(4, cIndex, 3)) * lsps.ZSD / 7.0 +
+            clusterZod[cIndex] * signZod + ScNormal(ScFieldVarId(4, cIndex, 3)) * lsps.ZSD / 7.0 +
             RadiansToDegrees(sAngle.GetInclination()) + table3gpp->m_offsetZOD; //(7.5-19)
     }
 
