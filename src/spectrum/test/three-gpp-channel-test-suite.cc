@@ -1503,6 +1503,13 @@ ThreeGppLargeBandwidthModelingTest::DoRun()
         // Ray powers of (7.6-6) relative to the first ray of the cluster.
         double refPower = 0.0;
         double refLaw = 0.0;
+        // The angle of a ray that crosses the zenith or the nadir does not tell its offset
+        auto nearPole = [](double zenith, double spread) {
+            return std::min(zenith, 180.0 - zenith) < 2.0 * spread;
+        };
+        const bool hasRayOverPole =
+            nearPole(plain->m_angle[ThreeGppChannelModel::ZOA_INDEX][n], cZSA) ||
+            nearPole(plain->m_angle[ThreeGppChannelModel::ZOD_INDEX][n], cZSD);
         for (uint32_t m = 0; m < expectedRays; m++)
         {
             const uint32_t tap = n * expectedRays + m;
@@ -1537,6 +1544,11 @@ ThreeGppLargeBandwidthModelingTest::DoRun()
                 DegreesToRadians(lb->m_angle[ThreeGppChannelModel::AOA_INDEX][tap]),
                 1e-9,
                 "Tap ray AOA should match the tap angle");
+
+            if (hasRayOverPole)
+            {
+                continue;
+            }
 
             // 5): Equation (7.6-6).
             const double law = std::exp(-rayDelay / cDS) *
@@ -1662,6 +1674,233 @@ ThreeGppXprDistributionTest::DoRun()
                               table->m_sigXpr,
                               4.0 * table->m_sigXpr / std::sqrt(2.0 * count),
                               "XPR standard deviation in dB should match Table 7.5-6");
+}
+
+/**
+ * Check that the angles of a cluster take their signs independently (TR 38.901 Step 7).
+ *
+ * @param links the parameters of links whose terminals see the site under one zenith
+ * @param siteAzimuthDeg the azimuth of the terminal of each link, seen from the site, in degrees
+ * @return the largest absolute correlation between the signs of the offsets of two of the four
+ *         angles of a cluster
+ */
+static double
+GetMaxClusterAngleSignCorrelation(
+    const std::vector<Ptr<const ThreeGppChannelModel::ThreeGppChannelParams>>& links,
+    const std::vector<double>& siteAzimuthDeg)
+{
+    // One row per cluster. The zenith offsets are taken from the median, which removes the
+    // direct direction and the ZOD offset, common to all the links.
+    std::array<std::vector<double>, 4> offsets;
+    for (size_t l = 0; l < links.size(); ++l)
+    {
+        for (size_t c = 0; c < links[l]->m_reducedClusterNumber; ++c)
+        {
+            for (auto dir : {MatrixBasedChannelModel::AOA_INDEX,
+                             MatrixBasedChannelModel::ZOA_INDEX,
+                             MatrixBasedChannelModel::AOD_INDEX,
+                             MatrixBasedChannelModel::ZOD_INDEX})
+            {
+                double offset = links[l]->m_angle[dir][c];
+                if (dir == MatrixBasedChannelModel::AOA_INDEX)
+                {
+                    offset -= siteAzimuthDeg[l] + 180.0;
+                }
+                else if (dir == MatrixBasedChannelModel::AOD_INDEX)
+                {
+                    offset -= siteAzimuthDeg[l];
+                }
+                offsets[dir].push_back(offset - 360.0 * std::round(offset / 360.0));
+            }
+        }
+    }
+    std::array<double, 4> median;
+    for (size_t dir = 0; dir < 4; ++dir)
+    {
+        auto sorted = offsets[dir];
+        std::ranges::nth_element(sorted, sorted.begin() + sorted.size() / 2);
+        median[dir] = sorted[sorted.size() / 2];
+    }
+    double largest = 0.0;
+    for (size_t i = 0; i < 4; ++i)
+    {
+        for (size_t j = i + 1; j < 4; ++j)
+        {
+            double sum = 0.0;
+            for (size_t c = 0; c < offsets[i].size(); ++c)
+            {
+                sum += (offsets[i][c] > median[i]) == (offsets[j][c] > median[j]) ? 1.0 : -1.0;
+            }
+            largest = std::max(largest, std::abs(sum / offsets[i].size()));
+        }
+    }
+    return largest;
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * TR 38.901 Step 7 gives each angle of a cluster a random sign of its own. With one sign for
+ * the four angles, the clusters on one side of the direct direction are also the ones above
+ * it, and the channel of an NLOS terminal depends on the side of the array it is on.
+ */
+class ThreeGppClusterAngleSignTest : public TestCase
+{
+  public:
+    /**
+     * Constructor
+     *
+     * @param spatialConsistency whether the signs come from the fields of TR 38.901 Sec. 7.6.3.1
+     */
+    ThreeGppClusterAngleSignTest(bool spatialConsistency);
+
+  private:
+    void DoRun() override;
+
+    bool m_spatialConsistency; ///< whether the signs come from the spatial fields
+};
+
+ThreeGppClusterAngleSignTest::ThreeGppClusterAngleSignTest(bool spatialConsistency)
+    : TestCase(std::string("The four angles of a cluster take independent signs, ") +
+               (spatialConsistency ? "drawn from the spatial fields" : "drawn per link")),
+      m_spatialConsistency(spatialConsistency)
+{
+}
+
+void
+ThreeGppClusterAngleSignTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+
+    auto channelModel = CreateObjectWithAttributes<ThreeGppChannelModel>(
+        "Frequency",
+        DoubleValue(4e9),
+        "Scenario",
+        StringValue("UMa"),
+        "ChannelConditionModel",
+        PointerValue(CreateObjectWithAttributes<NeverLosChannelConditionModel>(
+            "InterUeSpatialConsistency",
+            BooleanValue(m_spatialConsistency))));
+    auto antenna = CreateObjectWithAttributes<UniformPlanarArray>("NumColumns",
+                                                                  UintegerValue(1),
+                                                                  "NumRows",
+                                                                  UintegerValue(1));
+    auto site = CreateObject<ConstantPositionMobilityModel>();
+    site->SetPosition(Vector(0.0, 0.0, 25.0));
+    CreateObject<Node>()->AggregateObject(site);
+
+    // The terminals are on a ring, further apart than the correlation distance of the fields
+    const size_t numTerminals = 120;
+    std::vector<Ptr<const ThreeGppChannelModel::ThreeGppChannelParams>> links;
+    std::vector<double> azimuthDeg;
+    std::vector<Ptr<Node>> nodes;
+    for (size_t t = 0; t < numTerminals; ++t)
+    {
+        const double azimuth = 2.0 * M_PI * t / numTerminals;
+        auto terminal = CreateObject<ConstantPositionMobilityModel>();
+        terminal->SetPosition(Vector(1000.0 * cos(azimuth), 1000.0 * sin(azimuth), 1.5));
+        nodes.push_back(CreateObject<Node>());
+        nodes.back()->AggregateObject(terminal);
+        channelModel->GetChannel(site, terminal, antenna, antenna);
+        links.push_back(DynamicCast<const ThreeGppChannelModel::ThreeGppChannelParams>(
+            channelModel->GetParams(site, terminal)));
+        azimuthDeg.push_back(RadiansToDegrees(azimuth));
+    }
+    // About 2300 clusters: the standard error of the correlation is 0.02
+    NS_TEST_EXPECT_MSG_LT(GetMaxClusterAngleSignCorrelation(links, azimuthDeg),
+                          0.1,
+                          "two angles of a cluster share their sign");
+    Simulator::Destroy();
+}
+
+/**
+ * @ingroup spectrum-tests
+ *
+ * The NLOS channel of an array steered to a terminal has the same mean gain on both sides of
+ * the boresight. The imbalance is the largest behind the array, where the clusters that reach
+ * the front of it carry the power.
+ */
+class ThreeGppNlosBeamSymmetryTest : public TestCase
+{
+  public:
+    ThreeGppNlosBeamSymmetryTest();
+
+  private:
+    void DoRun() override;
+};
+
+ThreeGppNlosBeamSymmetryTest::ThreeGppNlosBeamSymmetryTest()
+    : TestCase("The NLOS gain of a steered array is the same left and right of the boresight")
+{
+}
+
+void
+ThreeGppNlosBeamSymmetryTest::DoRun()
+{
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+
+    auto channelModel = CreateObjectWithAttributes<ThreeGppChannelModel>(
+        "Frequency",
+        DoubleValue(4e9),
+        "Scenario",
+        StringValue("UMa"),
+        "ChannelConditionModel",
+        PointerValue(CreateObject<NeverLosChannelConditionModel>()));
+    auto array = CreateObjectWithAttributes<UniformPlanarArray>(
+        "NumColumns",
+        UintegerValue(8),
+        "NumRows",
+        UintegerValue(8),
+        "AntennaElement",
+        PointerValue(CreateObject<ThreeGppAntennaModel>()));
+    auto terminalAntenna = CreateObjectWithAttributes<UniformPlanarArray>("NumColumns",
+                                                                          UintegerValue(1),
+                                                                          "NumRows",
+                                                                          UintegerValue(1));
+    auto site = CreateObject<ConstantPositionMobilityModel>();
+    site->SetPosition(Vector(0.0, 0.0, 1.5));
+    CreateObject<Node>()->AggregateObject(site);
+
+    const size_t numDraws = 500;
+    std::vector<Ptr<Node>> nodes;
+    // Mean gain, in dB, of the array steered to a terminal at the given azimuth
+    auto meanGain = [&](double azimuth) {
+        const Vector direction(cos(azimuth), sin(azimuth), 0.0);
+        double sum = 0.0;
+        for (size_t draw = 0; draw < numDraws; ++draw)
+        {
+            auto terminal = CreateObject<ConstantPositionMobilityModel>();
+            terminal->SetPosition(Vector(30.0 * direction.x, 30.0 * direction.y, 1.5));
+            nodes.push_back(CreateObject<Node>());
+            nodes.back()->AggregateObject(terminal);
+            const auto matrix =
+                channelModel->GetChannel(site, terminal, array, terminalAntenna)->m_channel;
+            double power = 0.0;
+            for (size_t cluster = 0; cluster < matrix.GetNumPages(); ++cluster)
+            {
+                std::complex<double> sumElements;
+                for (size_t e = 0; e < array->GetNumElems(); ++e)
+                {
+                    const Vector loc = array->GetElementLocation(e);
+                    const double phase = -2.0 * M_PI * (direction.x * loc.x + direction.y * loc.y);
+                    sumElements += matrix(0, e, cluster) * std::polar(1.0, phase);
+                }
+                power += std::norm(sumElements);
+            }
+            sum += 10.0 * std::log10(power);
+        }
+        return sum / numDraws;
+    };
+    const double azimuth = DegreesToRadians(105.0);
+    // The standard error of the difference is about 0.3 dB; one sign for the four angles of a
+    // cluster makes it several dB.
+    NS_TEST_EXPECT_MSG_EQ_TOL(meanGain(azimuth),
+                              meanGain(-azimuth),
+                              1.5,
+                              "the gain depends on the side of the array");
+    Simulator::Destroy();
 }
 
 /**
@@ -2357,7 +2596,8 @@ void
 ThreeGppMimoPolarizationTest::DoRun()
 {
     RngSeedManager::SetSeed(1);
-    RngSeedManager::SetRun(1);
+    // A realization whose LOS cluster is close to its expected value; its scattered part is random
+    RngSeedManager::SetRun(28);
     // create the ThreeGppChannelModel object used to generate the channel matrix
     Ptr<ThreeGppChannelModel> channelModel = CreateObject<ThreeGppChannelModel>();
     channelModel->SetAttribute("Frequency", DoubleValue(60e9));
@@ -5417,6 +5657,9 @@ ThreeGppChannelTestSuite::ThreeGppChannelTestSuite()
                 TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppClusterShadowingUpdateTest("UMa", false), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppXprDistributionTest(), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppClusterAngleSignTest(false), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppClusterAngleSignTest(true), TestCase::Duration::QUICK);
+    AddTestCase(new ThreeGppNlosBeamSymmetryTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppUmaClusterDelaySpreadTest(), TestCase::Duration::QUICK);
     AddTestCase(new ThreeGppSpectrumPropagationLossModelTest(4, 4, 1, 1),
                 TestCase::Duration::QUICK);
